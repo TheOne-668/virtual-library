@@ -1,122 +1,115 @@
-# Virtual Library — Virtual Media Library
+[中文](README.md) | [English](README.en.md)
 
-Virtual Library registers an existing Emby media library as a virtual film and TV library, so you can browse, classify, and share a clean virtual catalogue without reorganizing the underlying media files.
+# Virtual Library — 虚拟媒体库
 
-**In short:**
+**规则：** 虚拟媒体库是源媒体库之上的一层。改变虚拟视图（分类、播放列表、挂载模式）不会移动或删除底层媒体文件。
 
-- **What it is:** A virtual media library layer built on top of an existing Emby library.
-- **Core value:** Centralized registration, classification, playlists, and a tidy playback catalogue — the source media stays where it is.
-- **Three modes:** Three mounting/mapping modes for different library structures and viewing habits (see "Three-Mode Mapping" below).
-- **Multi-user:** Multi-user support with tiered permissions.
-- **Trial:** Full-feature trial for 3 months.
-- **Install:** `docker pull ghcr.io/theone-668/virtual-library:latest`
-- **Support:** Telegram bot [@VirtualLibrarySupport_bot](https://t.me/VirtualLibrarySupport_bot)
-- **Community:** [Telegram group](https://t.me/+zPvwa6XpIU5mYTk1)
+## 总结：这是什么
 
----
+- **Virtual Library** 是现有 Emby 媒体库之上的一层。它把源媒体登记进虚拟目录，不复制、不移动底层文件。
+- **虚拟媒体库就是播放出口。** 播放器和用户浏览、播放的是虚拟媒体库，而不是源库的原始结构。
+- **同步只增不减。** 源库新增的内容会加入虚拟媒体库；从源库移除的内容不会从虚拟媒体库自动删除。
+- **一个源库，三个模式。** 同一个源媒体库可以用模式 1、模式 2 或模式 3 映射进虚拟媒体库——模式只改变映射/呈现方式，绝不改变源文件。
 
-## System Rules, Illustrated
+## 系统规则图解
 
-This section explains how the system is put together and the rules that govern sync, classification, modes, playback, users, and authorization. It contains no private addresses, accounts, or keys.
+本节说明系统如何组成，以及同步、分类、播放列表、三种模式、播放、用户和授权所遵循的规则。
 
-### 1. Basic Composition
+### 1. 基本构成
 
 ```mermaid
 flowchart LR
-    A["Source media library<br/>(existing Emby library)"] --> B["Virtual Library<br/>registration & sync"]
-    B --> C["Classification & playlists<br/>(virtual views)"]
-    B --> D["Three-mode mapping"]
-    C --> E["Playback outlet<br/>(virtual library players browse)"]
+    A["源媒体库<br/>(现有 Emby 媒体库)"] --> B["Virtual Library<br/>登记与同步"]
+    B --> C["分类与播放列表<br/>(虚拟视图)"]
+    B --> D["三模式映射"]
+    C --> E["播放出口<br/>(播放器浏览的虚拟媒体库)"]
     D --> E
-    F["Users & permissions"] --> E
-    G["Authorization / trial"] --> B
+    F["用户与权限"] --> E
+    G["授权 / 试用"] --> B
 ```
 
-| Component | Role |
+| 组成 | 作用 |
 |---|---|
-| Source media library | The existing Emby library that holds the actual media. Virtual Library reads/registers it; it does not replace it. |
-| Registration & sync | Registers source items into the virtual library and keeps the virtual catalogue up to date. |
-| Classification & playlists | Virtual views over the registered items — categories and playlists organize entries without copying media. |
-| Three-mode mapping | Maps the source structure into the virtual structure, in one of three modes. |
-| Playback outlet | The virtual library that players and users actually browse and play from. |
-| Users & permissions | Who can view, manage, and administer the virtual library. |
-| Authorization / trial | Controls how long full features remain available and under what authorization. |
+| 源媒体库 | 存放实际媒体的现有 Emby 媒体库。Virtual Library 从中读取/登记；它绝不移动、复制或删除源文件。 |
+| 登记与同步 | 把源库条目登记进虚拟媒体库，并保持虚拟目录同步（只增不减——见下文）。 |
+| 分类与播放列表 | 对已登记条目的虚拟视图——分类和播放列表整理条目，不触碰源文件。 |
+| 三模式映射 | 按三种模式之一，把源库结构映射为虚拟结构。 |
+| 播放出口 | 播放器和用户实际浏览、播放的虚拟媒体库。 |
+| 用户与权限 | 谁可以查看、管理虚拟媒体库，以及管理整个系统。 |
+| 授权 / 试用 | 控制完整功能可用多久、需要什么授权。 |
 
-**Rule:** The virtual library is a layer over the source library. Changing the virtual view (classification, playlist, mode) does not move or delete the underlying media files.
-
-### 2. Sync Is Append-Only (Additions Only)
+### 2. 同步只增不减（仅新增）
 
 ```mermaid
 flowchart LR
-    A["New item appears<br/>in source library"] -->|"sync adds it"| B["Virtual library<br/>gains the item"]
-    C["Item removed<br/>from source library"] -->|"sync does NOT<br/>auto-delete"| B
+    A["源媒体库新增<br/>条目"] -->|"同步"| B["条目登记进<br/>虚拟媒体库"]
+    C["源媒体库移除<br/>条目"] -->|"同步不会<br/>自动删除"| B
 ```
 
-- **Additions propagate:** When new media is added to the source library, sync registers it into the virtual library.
-- **Sync never subtracts:** Sync does not automatically delete virtual entries just because a source item was removed. This append-only rule prevents accidental catalogue loss from a source-side mistake.
-- **Stale entries:** Because of the rule above, an entry whose source media is gone may remain visible until it is cleaned up deliberately. Treat removals as a manual review step, not an automatic sync result.
+- **新增自动同步。** 源媒体库出现新条目时，同步会把它登记进虚拟媒体库。
+- **移除不会自动删除。** 源媒体库中的条目被移除时，同步不会删除对应的虚拟条目。
+- **手动清理。** 已失效的虚拟条目（其源媒体已不存在）必须手动检查并清理。
+- **原因：** 这样可以避免源媒体库暂时不可用或部分重建时，意外丢失虚拟目录。
 
-### 3. Classification and Playlists
+### 3. 分类与播放列表是虚拟视图
 
 ```mermaid
 flowchart TD
-    A["Registered virtual entries"] --> B["Category playlists"]
-    A --> C["Curated / smart playlists"]
-    B --> D["One shared catalogue,<br/>many virtual views"]
+    A["已登记条目<br/>(虚拟目录)"] --> B["分类"]
+    A --> C["播放列表"]
+    B --> D["可浏览的虚拟视图"]
     C --> D
 ```
 
-- Categories and playlists are **virtual views** over the same registered entries — organizing an item into a playlist does not copy or move the media.
-- Classification keeps the playback catalogue browsable even when the source library is large or messy.
-- The same entry can appear in a category view and in a playlist at the same time; membership in one view does not remove it from another.
+- 分类和播放列表只作用于**虚拟目录**。
+- 重新整理分类或播放列表，绝不移动、复制或删除源媒体文件。
+- 同一个已登记条目可以同时出现在多个分类/播放列表中。
 
-### 4. Three-Mode Mapping
+### 4. 三种模式——一个源库，三个映射
 
-Each mode is a different mapping from the source library structure to the virtual library structure. The underlying media is the same in all three modes; what changes is how it is mapped and presented.
-
-| Mode | Source library | Mapping | Virtual library / playback outlet |
+| 模式 | 源媒体库 | 映射 | 虚拟媒体库 / 播放出口 |
 |---|---|---|---|
-| Mode 1 | Existing Emby library | Registration mapping (Mode 1) | Virtual catalogue presented in Mode 1 layout |
-| Mode 2 | Existing Emby library | Registration mapping (Mode 2) | Virtual catalogue presented in Mode 2 layout |
-| Mode 3 | Existing Emby library | Registration mapping (Mode 3) | Virtual catalogue presented in Mode 3 layout |
+| 模式 1 | 现有 Emby 媒体库 | 登记映射（模式 1） | 按模式 1 布局呈现的虚拟目录 |
+| 模式 2 | 现有 Emby 媒体库 | 登记映射（模式 2） | 按模式 2 布局呈现的虚拟目录 |
+| 模式 3 | 现有 Emby 媒体库 | 登记映射（模式 3） | 按模式 3 布局呈现的虚拟目录 |
 
-**Rule:** Choose the mode that matches your source structure and viewing habits. Switching modes changes the mapping/presentation, not the underlying media.
+**规则：** 模式只改变源结构在虚拟媒体库中的映射和呈现方式。三种模式下底层媒体相同；改变的是映射和呈现方式。
 
-### 5. Playback Outlet
+### 5. 播放出口
 
 ```mermaid
 flowchart LR
-    A["User browses<br/>virtual library"] --> B["Picks an entry<br/>(category / playlist)"] --> C["Playback resolves<br/>to the source item"] --> D["Plays"]
+    A["用户浏览<br/>虚拟媒体库"] --> B["选择条目<br/>(分类 / 播放列表)"] --> C["播放解析到<br/>源条目"] --> D["播放"]
 ```
 
-- Users browse and play from the **virtual** library — the playback outlet — not by navigating the raw source structure.
-- Playback of a virtual entry resolves back to the corresponding source media item.
-- If a virtual entry is stale (see "Sync Is Append-Only"), playback may fail until the entry is reviewed/cleaned up.
+- 用户浏览和播放的是**虚拟**媒体库——即播放出口——而不是源库的原始结构。
+- 虚拟条目的播放会解析回对应的源媒体条目。
+- 如果虚拟条目已失效（见“同步只增不减”），播放可能失败，直到该条目被检查/清理。
 
-### 6. Multi-User and Permissions
+### 6. 多用户与权限
 
-- Virtual Library supports multiple users.
-- Access is governed by a tiered permission system: different permission levels allow different operations (viewing, managing the catalogue, and administering the system).
-- Each user sees and can use the playback outlet according to their permission level.
+- Virtual Library 支持多用户。
+- 访问由分级权限系统控制：不同权限级别允许不同操作（查看、管理目录、管理整个系统）。
+- 每个用户按其权限级别查看和使用播放出口。
 
-### 7. Authorization and Trial Rules
+### 7. 授权与试用规则
 
-- **Trial:** Virtual Library offers a **full-feature trial for 3 months** — all features are available during the trial period.
-- **After the trial:** Continued full use requires authorization. Contact support to arrange authorization before the trial ends.
-- **Support:** [@VirtualLibrarySupport_bot](https://t.me/VirtualLibrarySupport_bot)
-- **Community:** [Telegram group](https://t.me/+zPvwa6XpIU5mYTk1)
+- **试用：** Virtual Library 提供**完整功能试用 3 个月**——试用期内全部功能可用。
+- **试用之后：** 继续完整使用需要授权。请在试用结束前联系客服办理授权。
+- **客服：** [@VirtualLibrarySupport_bot](https://t.me/VirtualLibrarySupport_bot)
+- **社区：** [Telegram 群组](https://t.me/+zPvwa6XpIU5mYTk1)
 
-No authorization keys, accounts, or private addresses are published in this README.
+本 README 不公布任何授权密钥、账号或私人地址。
 
 ---
 
-## Install
+## 安装
 
 ```bash
 docker pull ghcr.io/theone-668/virtual-library:latest
 ```
 
-## Support and Community
+## 支持与社区
 
-- Support bot: [@VirtualLibrarySupport_bot](https://t.me/VirtualLibrarySupport_bot)
-- Community group: https://t.me/+zPvwa6XpIU5mYTk1
+- 客服机器人：[@VirtualLibrarySupport_bot](https://t.me/VirtualLibrarySupport_bot)
+- 社区群组：https://t.me/+zPvwa6XpIU5mYTk1
