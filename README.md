@@ -1,5 +1,7 @@
 [中文](README.md) | [English](README.en.md)
 
+![Virtual Library 架构图](docs/images/architecture.jpg)
+
 ## Virtual Library｜项目特色
 
 不只是一个虚拟媒体库，更是一套独立、持久、可扩展的个人影视资源资产管理系统。
