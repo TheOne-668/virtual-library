@@ -39,7 +39,9 @@ jobs:
       - name: Load and tag image
         run: |
           docker load -i image.tar.gz
-          docker tag "ghcr.io/theone-668/virtual-library:${{ steps.req.outputs.version }}" \
+          docker tag "virtual-library:${{ steps.req.outputs.version }}-dist" \
+            "ghcr.io/theone-668/virtual-library:${{ steps.req.outputs.version }}"
+          docker tag "virtual-library:${{ steps.req.outputs.version }}-dist" \
             "ghcr.io/theone-668/virtual-library:latest"
           docker images ghcr.io/theone-668/virtual-library
 
