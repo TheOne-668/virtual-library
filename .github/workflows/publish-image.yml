@@ -34,13 +34,13 @@ jobs:
               f.write(f"version={r['version']}\n")
               f.write(f"sha256={r['sha256']}\n")
           PY
-          echo "${{ steps.req.outputs.sha256 }}   image.tar.gz" | sha256sum -c -
+          echo "$(jq -r .sha256 publish-request.json)  image.tar.gz" | sha256sum -c -
 
       - name: Load and tag image
         run: |
           docker load -i image.tar.gz
           docker tag "ghcr.io/theone-668/virtual-library:${{ steps.req.outputs.version }}" \
-                     "ghcr.io/theone-668/virtual-library:latest"
+            "ghcr.io/theone-668/virtual-library:latest"
           docker images ghcr.io/theone-668/virtual-library
 
       - name: Log in to GHCR with GITHUB_TOKEN
