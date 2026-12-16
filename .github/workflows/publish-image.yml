@@ -38,11 +38,22 @@ jobs:
 
       - name: Load and tag image
         run: |
+          # 不假设 tar 内标签名：2.4.30 是 virtual-library:<版本>-dist，
+          # 2.4.31 已是 ghcr.io/...:<版本> + latest。直接读 manifest.json 的 RepoTags。
+          SRC="$(python3 - <<'PY'
+          import json, tarfile
+          with tarfile.open("image.tar.gz", "r:gz") as tf:
+              manifest = json.load(tf.extractfile("manifest.json"))
+          tags = manifest[0].get("RepoTags") or []
+          if not tags:
+              raise SystemExit("manifest.json has no RepoTags")
+          print(tags[0])
+          PY
+          )"
+          echo "Loaded image source tag: $SRC"
           docker load -i image.tar.gz
-          docker tag "virtual-library:${{ steps.req.outputs.version }}-dist" \
-            "ghcr.io/theone-668/virtual-library:${{ steps.req.outputs.version }}"
-          docker tag "virtual-library:${{ steps.req.outputs.version }}-dist" \
-            "ghcr.io/theone-668/virtual-library:latest"
+          docker tag "$SRC" "ghcr.io/theone-668/virtual-library:${{ steps.req.outputs.version }}"
+          docker tag "$SRC" "ghcr.io/theone-668/virtual-library:latest"
           docker images ghcr.io/theone-668/virtual-library
 
       - name: Log in to GHCR with GITHUB_TOKEN
