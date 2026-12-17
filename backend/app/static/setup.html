@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Virtual Library · 首次配置向导</title>
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#0b0b0f;color:#f5f5f7;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif}
+.wrap{max-width:760px;margin:0 auto;padding:40px 20px 80px}h1{font-size:30px;margin:0 0 6px}.sub{color:#a1a1aa;margin-bottom:24px}
+.steps{display:flex;gap:6px;margin-bottom:22px;flex-wrap:wrap}.dot{flex:1;min-width:52px;text-align:center;font-size:11px;color:#71717a;padding:8px 2px;border-radius:10px;background:#1c1c1e}
+.dot.on{color:#fff;background:#0a84ff}.dot.done{color:#30d158}
+.card{background:#1c1c1e;border:1px solid #2c2c2e;border-radius:18px;padding:26px}h2{margin:0 0 8px;font-size:21px}.hint{color:#a1a1aa;font-size:14px;line-height:1.65;margin-bottom:18px}
+label{display:block;font-size:13px;color:#d4d4d8;margin:14px 0 6px}input{width:100%;background:#111113;border:1px solid #3a3a3c;border-radius:10px;color:#fff;padding:12px 14px;font-size:15px}
+input:focus{outline:2px solid #0a84ff;border-color:transparent}.row{display:flex;gap:10px;margin-top:22px;flex-wrap:wrap}
+button{border:0;border-radius:11px;padding:12px 20px;font-size:15px;cursor:pointer;background:#2c2c2e;color:#fff}
+button.primary{background:#0a84ff}button:disabled{opacity:.45;cursor:default}.msg{margin-top:14px;font-size:14px;line-height:1.6;white-space:pre-wrap}
+.err{color:#ff6961}.ok{color:#30d158}.tag{display:inline-block;font-size:11px;padding:2px 8px;border-radius:99px;background:#3a2b00;color:#ffd60a;vertical-align:2px;margin-left:8px}
+.tag.opt{background:#123524;color:#30d158}code{background:#111113;padding:2px 7px;border-radius:6px;word-break:break-all}
+.bar{height:8px;background:#2c2c2e;border-radius:99px;overflow:hidden;margin:14px 0}.bar i{display:block;height:100%;background:#0a84ff;width:0;transition:width .4s}
+ul{line-height:1.9;color:#d4d4d8;padding-left:20px}
+</style></head><body><div class="wrap">
+<h1>Virtual Library</h1><div class="sub">首次配置向导 · 基本盘 Emby 与网络代理都不强制填，可跳过、之后在设置页补</div>
+<div class="steps" id="dots"></div><div class="card" id="card"></div>
+</div><script>
+const TITLES=['部署检查','网络代理','连 Emby','连 MoviePilot','TMDB','Trakt','媒体库映射','首次同步','完成'];
+let step=0;const V={};
+const $=id=>document.getElementById(id);
+async function api(path,body){const r=await fetch(path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
+ const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||('请求失败 '+r.status));return d;}
+function dots(){$('dots').innerHTML=TITLES.map((t,i)=>`<div class="dot ${i===step?'on':i<step?'done':''}">${i+1}. ${t}</div>`).join('');}
+function msg(t,ok){const m=$('msg');if(m){m.textContent=t;m.className='msg '+(ok?'ok':'err');}}
+function nav(back,next,nextLabel,skip){return `<div class="row">${back?'<button onclick="go(step-1)">上一步</button>':''}
+ ${skip?'<button onclick="go(step+1)">跳过此步</button>':''}<button class="primary" id="nextBtn" onclick="${next}">${nextLabel||'下一步'}</button></div><div class="msg" id="msg"></div>`;}
+function field(id,label,ph,type){return `<label>${label}</label><input id="${id}" type="${type||'text'}" placeholder="${ph||''}" value="${(V[id]||'').replace(/"/g,'&quot;')}">`;}
+function grab(ids){ids.forEach(id=>{const e=$(id);if(e)V[id]=e.value.trim();});}
+async function go(n){step=Math.max(0,Math.min(8,n));dots();await render();window.scrollTo({top:0});}
+async function render(){
+ const c=$('card');
+ if(step===0){c.innerHTML=`<h2>部署检查</h2><div class="hint" id="dep">正在检查服务与数据库…</div>
+  <ul><li>数据库密码、API Token 已由 compose 自动生成（.env 里可改）</li><li>默认：全量同步 6 小时、排序混合推荐、午夜常规隔离、映射一级 12 项</li><li>请勿把本服务直接暴露公网</li></ul>${nav(false,'go(1)','开始配置')}`;
+  try{const s=await api('/api/v1/setup/status');$('dep').innerHTML=`服务正常 · 版本 ${s.version} · 当前库内 ${s.works||0} 部影视资源 · API Token ${s.configured.api_token_generated?'已生成':'未生成（内网免登）'}`;}
+  catch(e){$('dep').textContent='检查失败：'+e.message;}}
+ if(step===1){c.innerHTML=`<h2>网络代理<span class="tag opt">可选</span></h2><div class="hint">TMDB 元数据、海报、Trakt 等外网请求走代理；国内直连不通时在这里填。填了先测试连通并立即保存生效，后面的 TMDB 测试与首次同步直接走代理。局域网 Emby/MoviePilot 会自动绕过代理（NO_PROXY 留空自动绕过本机/局域网/Tailscale）。没有代理可跳过，之后在「设置与维护 → 同步与配置 → 网络代理」补。<b>没填的影响：TMDB 元数据、海报、Trakt 等外网资源信息获取可能失败或很慢，海报墙补图会受影响。</b></div>
+  ${field('http_proxy','代理地址（HTTP 代理）','http://192.168.1.10:7899')}
+  ${field('https_proxy','HTTPS 代理（留空与上面相同）','http://192.168.1.10:7899')}
+  ${field('no_proxy','不走代理 NO_PROXY（可留空，自动绕过局域网）','localhost,127.0.0.1,192.168.0.0/16')}
+  ${nav(true,'testProxy()','测试代理并继续',true)}`;}
+ if(step===2){c.innerHTML=`<h2>连接基本盘 Emby<span class="tag opt">可选</span></h2><div class="hint">你的主 Emby 服务器，填了自动登记为基本盘源并同步你的库。API Key 在 Emby 后台 → 高级 → API 密钥新建。同机部署地址可用 <code>http://host.docker.internal:8096</code>。<b>不强制填，可跳过</b>：跳过后库为空，之后在设置页补填基本盘再同步。<b>没填的影响：海报墙与资源信息获取会受影响——没有你自己库的海报、播放线路与新片同步。</b></div>
+  ${field('emby_new_host','Emby 地址（可留空跳过）','http://192.168.1.10:8096')}${field('emby_new_apikey','Emby API Key（可留空跳过）','粘贴 API Key','password')}
+  ${nav(true,'testEmby()','测试连接并继续',true)}`;}
+ if(step===3){c.innerHTML=`<h2>连接 MoviePilot<span class="tag opt">可选</span></h2><div class="hint">订阅中心同步与推送订阅用。没有 MP 可跳过。</div>
+  ${field('mp_base_url','MoviePilot 地址','http://host.docker.internal:3001')}${field('mp_api_token','MoviePilot API Token','','password')}
+  ${nav(true,'testMp()','测试连接并继续',true)}`;}
+ if(step===4){c.innerHTML=`<h2>TMDB API Key<span class="tag opt">可选</span></h2><div class="hint">中文元数据与海报补全用。在 themoviedb.org 设置 → API 申请。缺了只是元数据补全受影响。</div>
+  ${field('tmdb_api_key','TMDB API Key','','password')}${nav(true,'testTmdb()','测试并继续',true)}`;}
+ if(step===5){c.innerHTML=`<h2>Trakt 授权<span class="tag opt">可选</span></h2><div class="hint">观看历史与评分同步。需要你自己的 Trakt 应用 Client ID（trakt.tv/oauth/applications 新建，Redirect URI 填 <code>urn:ietf:wg:oauth:2.0:oob</code>）。也可跳过，之后在设置页授权。</div>
+  ${field('trakt_client_id','Trakt Client ID')}<div class="row"><button onclick="traktStart()">发起设备授权</button></div>
+  <div id="traktBox" class="hint" style="margin-top:14px"></div>${nav(true,'go(6)','继续',true)}`;}
+ if(step===6){c.innerHTML=`<h2>媒体库映射</h2><div class="hint">默认一级 12 项：追看、我的、订阅中心、自定义片单与八大类（电影/电视剧/动漫/综艺/纪录片/演唱会/儿童片/午夜剧场），地区二级子片单，午夜常规隔离。顺序、平铺/合集、二级升主之后在「映射设置」随时调。</div>
+  ${field('emby_server_name','虚拟服名称','Virtual Library')}${field('emby_username','播放器登录用户名','owner')}
+  ${field('emby_password','播放器登录密码（可留空，内网免密）','','password')}${nav(true,'saveMapping()','使用默认映射继续')}`;}
+ if(step===7){const hasEmby=!!(V.emby_new_host&&V.emby_new_apikey);c.innerHTML=`<h2>首次同步</h2><div class="hint">${hasEmby?'保存配置并开始从基本盘 Emby 全量同步。库大时需要几分钟，可先进入管理台，同步后台继续。':'未配置基本盘 Emby：将跳过首次同步，库暂为空。海报墙与资源信息获取会受影响，之后在设置页补填基本盘 Emby 即自动登记并同步。'}${(!V.http_proxy&&!V.https_proxy)?'<br>未配置网络代理：TMDB 元数据、海报等外网资源信息获取可能失败或很慢，之后可在设置页补。':''}</div>
+  <div class="bar"><i id="bar"></i></div><div class="hint" id="syncMsg">尚未开始</div>
+  ${nav(true,'finishSync()',hasEmby?'保存并开始同步':'保存并完成（跳过同步）')}`;}
+ if(step===8){const o=location.origin;c.innerHTML=`<h2>完成 🎉</h2><div class="hint">在 Vidora / SenPlayer / Infuse 添加 Emby 服务器，三档各一个地址：</div>
+  <ul><li>常规（隐藏午夜）：<code>${o}/regular</code></li><li>全库（含午夜）：<code>${o}/full</code></li>
+  <li>午夜剧场：<code>${o}/midnight</code></li><li>用户名：<code>${V.emby_username||'owner'}</code>，密码：${V.emby_password?'你刚设置的密码':'留空'}</li></ul>
+  <div class="row"><button class="primary" onclick="location.href='/'">进入管理台</button></div>`;}
+}
+async function testProxy(){grab(['http_proxy','https_proxy','no_proxy']);
+ if(!V.http_proxy&&!V.https_proxy)return go(2);
+ $('nextBtn').disabled=true;msg('正在测试代理连通（探测 TMDB）…',true);
+ try{const d=await api('/api/v1/setup/test-proxy',{http_proxy:V.http_proxy,https_proxy:V.https_proxy,no_proxy:V.no_proxy});
+  if(!V.https_proxy)V.https_proxy=V.http_proxy;
+  msg('代理连通，已保存生效',true);setTimeout(()=>go(2),700);}
+ catch(e){msg(e.message);$('nextBtn').disabled=false;}}
+async function testEmby(){grab(['emby_new_host','emby_new_apikey']);
+ if(!V.emby_new_host&&!V.emby_new_apikey)return go(3);
+ if(!V.emby_new_host||!V.emby_new_apikey)return msg('Emby 地址和 API Key 要么都填、要么都留空跳过（跳过后海报墙/资源信息获取会受影响，之后可在设置页补）');
+ $('nextBtn').disabled=true;msg('正在测试连接…',true);
+ try{const d=await api('/api/v1/setup/test-emby',{base_url:V.emby_new_host,api_key:V.emby_new_apikey});
+  msg(`连接成功：${d.server_name||'Emby'} ${d.version||''}${d.libraries!=null?' · '+d.libraries+' 个媒体库':''}`,true);setTimeout(()=>go(3),700);}
+ catch(e){msg(e.message);$('nextBtn').disabled=false;}}
+async function testMp(){grab(['mp_base_url','mp_api_token']);if(!V.mp_base_url&&!V.mp_api_token)return go(4);
+ $('nextBtn').disabled=true;msg('正在测试连接…',true);
+ try{const d=await api('/api/v1/setup/test-moviepilot',{base_url:V.mp_base_url,api_key:V.mp_api_token});
+  msg('连接成功'+(d.subscriptions!=null?' · '+d.subscriptions+' 条订阅':''),true);setTimeout(()=>go(4),700);}
+ catch(e){msg(e.message);$('nextBtn').disabled=false;}}
+async function testTmdb(){grab(['tmdb_api_key']);if(!V.tmdb_api_key)return go(5);
+ $('nextBtn').disabled=true;msg('正在测试…',true);
+ try{await api('/api/v1/setup/test-tmdb',{api_key:V.tmdb_api_key});msg('TMDB Key 有效',true);setTimeout(()=>go(5),600);}
+ catch(e){msg(e.message);$('nextBtn').disabled=false;}}
+async function traktStart(){grab(['trakt_client_id']);const b=$('traktBox');
+ if(!V.trakt_client_id){b.textContent='先填 Client ID，或跳过此步之后在设置页授权。';return;}
+ b.textContent='正在发起授权…';
+ try{await api('/api/v1/trakt/config',{client_id:V.trakt_client_id,client_secret:'',username:'',auto_sync:true});
+  const d=await api('/api/v1/trakt/device/start',{});
+  b.innerHTML=`打开 <a href="${d.verification_url}" target="_blank" style="color:#0a84ff">${d.verification_url}</a> 输入验证码 <b style="font-size:20px;color:#fff">${d.user_code}</b><br>授权后后台自动完成同步，可直接下一步。`;}
+ catch(e){b.textContent='发起失败：'+e.message;}}
+function saveMapping(){grab(['emby_server_name','emby_username','emby_password']);go(7);}
+async function finishSync(){$('nextBtn').disabled=true;const values={};
+ ['http_proxy','https_proxy','no_proxy','emby_new_host','emby_new_apikey','mp_base_url','mp_api_token','tmdb_api_key','emby_server_name','emby_username','emby_password']
+  .forEach(k=>{if(V[k])values[k]=V[k];});
+ try{const done=await api('/api/v1/setup/complete',{values,start_sync:true});
+  if(done.warnings&&done.warnings.length)msg(done.warnings.join('\n'));
+  if(!done.emby_configured){$('bar').style.width='100%';$('syncMsg').textContent='配置已保存，未配置基本盘 Emby 已跳过同步，之后在设置页补填';setTimeout(()=>go(8),1600);return;}
+  $('syncMsg').textContent='配置已保存，同步进行中…'+(done.server_name?' 基本盘已登记：'+done.server_name:'');
+  const t=setInterval(async()=>{try{const s=await api('/api/v1/setup/sync-status');
+    const st=s.state||s.status||'';$('bar').style.width=(s.running?55:100)+'%';
+    $('syncMsg').textContent=s.running?'同步进行中（可先完成，管理台里看进度）':'同步已结束或已排队';
+    if(!s.running){clearInterval(t);setTimeout(()=>go(8),600);}}catch(e){clearInterval(t);go(8);}},2500);
+  setTimeout(()=>{clearInterval(t);if(step===7)go(8);},20000);}
+ catch(e){msg(e.message);$('nextBtn').disabled=false;}}
+go(0);
+</script></body></html>

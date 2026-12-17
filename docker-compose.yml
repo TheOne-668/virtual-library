@@ -1,0 +1,88 @@
+name: virtual-library
+
+services:
+  vl-db:
+    image: postgres:18-alpine
+    container_name: vl-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: virtual_library
+      POSTGRES_USER: vlib
+      POSTGRES_PASSWORD: ${VL_DB_PASSWORD:?请先运行 ./install.sh 自动生成 .env，或手动填写 VL_DB_PASSWORD}
+    volumes:
+      - ./data/db:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vlib -d virtual_library"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  vl-app:
+    image: ${VL_IMAGE:-ghcr.io/theone-668/virtual-library:latest}
+    build: ./backend
+    container_name: vl-app
+    restart: unless-stopped
+    depends_on:
+      vl-db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://vlib:${VL_DB_PASSWORD}@vl-db:5432/virtual_library
+      VL_API_TOKEN: ${VL_API_TOKEN:-}
+      VL_EMBY_USERNAME: ${VL_EMBY_USERNAME:-owner}
+      VL_EMBY_PASSWORD: ${VL_EMBY_PASSWORD:-}
+      VL_EMBY_SERVER_NAME: ${VL_EMBY_SERVER_NAME:-Virtual Library}
+      VL_VIRTUAL_MEDIA_SOURCE: "true"
+      EMBY_NEW_HOST: ${EMBY_NEW_HOST:-http://host.docker.internal:8096}
+      EMBY_NEW_APIKEY: ${EMBY_NEW_APIKEY:-}
+      TMDB_API_KEY: ${TMDB_API_KEY:-}
+      VL_TRAKT_CLIENT_ID: ${VL_TRAKT_CLIENT_ID:-}
+      MP_BASE_URL: ${MP_BASE_URL:-http://host.docker.internal:3001}
+      MP_API_TOKEN: ${MP_API_TOKEN:-}
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      NO_PROXY: localhost,127.0.0.1,vl-db,host.docker.internal,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,100.64.0.0/10
+      VL_POSTER_DIR: /data/posters
+      VL_BACKUP_DIR: /data/backups
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - ./data/posters:/data/posters
+      - ./data/backups:/data/backups
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "${VL_PORT:-18097}:8000"
+
+  vl-worker:
+    image: ${VL_IMAGE:-ghcr.io/theone-668/virtual-library:latest}
+    build: ./backend
+    container_name: vl-worker
+    restart: unless-stopped
+    depends_on:
+      vl-db:
+        condition: service_healthy
+      vl-app:
+        condition: service_started
+    environment:
+      DATABASE_URL: postgresql+psycopg://vlib:${VL_DB_PASSWORD}@vl-db:5432/virtual_library
+      VL_API_TOKEN: ${VL_API_TOKEN:-}
+      EMBY_NEW_HOST: ${EMBY_NEW_HOST:-http://host.docker.internal:8096}
+      EMBY_NEW_APIKEY: ${EMBY_NEW_APIKEY:-}
+      TMDB_API_KEY: ${TMDB_API_KEY:-}
+      VL_TRAKT_CLIENT_ID: ${VL_TRAKT_CLIENT_ID:-}
+      MP_BASE_URL: ${MP_BASE_URL:-http://host.docker.internal:3001}
+      MP_API_TOKEN: ${MP_API_TOKEN:-}
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      NO_PROXY: localhost,127.0.0.1,vl-db,host.docker.internal,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,100.64.0.0/10
+      VL_POSTER_DIR: /data/posters
+      VL_BACKUP_DIR: /data/backups
+      VL_SYNC_INTERVAL_HOURS: ${VL_SYNC_INTERVAL_HOURS:-6}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - ./data/posters:/data/posters
+      - ./data/backups:/data/backups
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      disable: true
+    command: ["python", "-c", "from app.worker import main; main()"]

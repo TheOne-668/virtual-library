@@ -1,0 +1,487 @@
+"""Virtual Library 永久数据模型（v1.0.0-p1）。
+
+核心铁律：
+1. 内部永久 work_id 与外部 ID（TMDB/IMDb/Douban/Emby）解耦，收藏/片单/观看记录只绑 work_id。
+2. 只增不减：任何外服删片或取消收藏永不自动删除，仅标记 stale；手动删除进三级墓碑防回流。
+3. size_bytes / bitrate 全用 BigInteger，杜绝 32 位 2.14GB 溢出。
+4. 逐入口 resource_versions 完整保留，不压扁；Work 保留派生汇总字段支持 23 万条级毫秒分页。
+"""
+import uuid
+from datetime import datetime, timezone
+
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    JSON,
+    String,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+JSONB_ = JSONB().with_variant(JSON, "sqlite")
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def new_uuid() -> uuid.UUID:
+    return uuid.uuid4()
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Work(Base):
+    __tablename__ = "works"
+    __table_args__ = (
+        Index("ix_works_cat_type_seen", "primary_category", "media_type", "last_seen_at"),
+        Index("ix_works_tmdb_type", "tmdb_id", "media_type"),
+    )
+    work_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    media_type: Mapped[str] = mapped_column(String(16), index=True)  # movie | tv
+    canonical_title: Mapped[str] = mapped_column(String(512), default="", index=True)
+    original_title: Mapped[str] = mapped_column(String(512), default="")
+    sort_title: Mapped[str] = mapped_column(String(512), default="", index=True)
+    year: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    overview: Mapped[str] = mapped_column(Text, default="")
+    poster_path: Mapped[str] = mapped_column(String(1024), default="")
+    backdrop_path: Mapped[str] = mapped_column(String(1024), default="")
+    rating: Mapped[float | None] = mapped_column(Float, nullable=True)
+    genres: Mapped[list] = mapped_column(JSONB_, default=list)
+    origin_country: Mapped[list] = mapped_column(JSONB_, default=list)
+    meta_json: Mapped[dict] = mapped_column(JSONB_, default=dict)  # critic_rating/official_rating/premiere_date/status/runtime_ticks/taglines/studios/people
+    tmdb_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    imdb_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    douban_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    identity_status: Mapped[str] = mapped_column(String(16), default="provisional")  # confirmed | provisional | conflict
+
+    # 自动二级分类（彻底摆脱手动建库）
+    primary_category: Mapped[str] = mapped_column(String(64), default="未分类", index=True)
+    category_source: Mapped[str] = mapped_column(String(16), default="auto")  # auto | library | manual
+    category_locked: Mapped[bool] = mapped_column(Boolean, default=False)
+    # 手动锁定二级地区（韩国/日本/港台/大陆/东南亚/欧美/其他）；空=按自动地区判定
+    sub_category: Mapped[str] = mapped_column(String(64), default="")
+
+    # 派生汇总（加速 Emby 协议层与海报墙分页）
+    asset_status: Mapped[str] = mapped_column(String(32), default="owned", index=True)  # owned | intent | suspected_missing
+    best_quality: Mapped[str] = mapped_column(String(128), default="")
+    season_count: Mapped[int] = mapped_column(Integer, default=0)
+    episode_count: Mapped[int] = mapped_column(Integer, default=0)
+    intake_tags: Mapped[list] = mapped_column(JSONB_, default=list)
+    emby_primary_item_id: Mapped[str] = mapped_column(String(128), default="")
+    is_favorite: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    is_played: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    playback_position_ticks: Mapped[int] = mapped_column(BigInteger, default=0)
+    last_played_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    # 个人评分与重刷体系（1~10 整数分 + 独立重刷标记 + 重刷次数 + 情景短签 + 一句话短评）
+    personal_rating: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    rewatch_worthy: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    rewatch_count: Mapped[int] = mapped_column(Integer, default=0)
+    personal_tags: Mapped[list] = mapped_column(JSONB_, default=list)
+    personal_note: Mapped[str] = mapped_column(Text, default="")
+    is_pinned: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    pinned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    merged_into_work_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("works.work_id"), nullable=True
+    )
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class ExternalId(Base):
+    __tablename__ = "external_ids"
+    __table_args__ = (
+        UniqueConstraint("provider", "provider_scope", "external_id", "source_key", name="uq_external_id"),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    work_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("works.work_id"), index=True)
+    provider: Mapped[str] = mapped_column(String(32), index=True)  # tmdb | imdb | douban | emby
+    provider_scope: Mapped[str] = mapped_column(String(32), default="")  # movie | tv | ""
+    external_id: Mapped[str] = mapped_column(String(128), index=True)
+    source_key: Mapped[str] = mapped_column(String(128), default="")
+    is_primary: Mapped[bool] = mapped_column(Boolean, default=True)
+    confidence: Mapped[float] = mapped_column(Float, default=1.0)
+    valid_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    valid_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class Episode(Base):
+    __tablename__ = "episodes"
+    __table_args__ = (UniqueConstraint("work_id", "season_number", "episode_number", name="uq_episode"),)
+    episode_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    work_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("works.work_id"), index=True)
+    season_number: Mapped[int] = mapped_column(Integer)
+    episode_number: Mapped[int] = mapped_column(Integer)
+    title: Mapped[str] = mapped_column(String(512), default="")
+    overview: Mapped[str] = mapped_column(Text, default="")
+    meta_json: Mapped[dict] = mapped_column(JSONB_, default=dict)  # premiere_date/community_rating/runtime_ticks
+    best_quality: Mapped[str] = mapped_column(String(128), default="")
+    is_played: Mapped[bool] = mapped_column(Boolean, default=False)
+    playback_position_ticks: Mapped[int] = mapped_column(BigInteger, default=0)
+    last_played_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    identity_status: Mapped[str] = mapped_column(String(16), default="provisional")
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class Source(Base):
+    __tablename__ = "sources"
+    source_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    kind: Mapped[str] = mapped_column(String(32), default="emby")  # emby | emby_favorites | mp | trakt | douban | imdb
+    name: Mapped[str] = mapped_column(String(128), unique=True)
+    base_url: Mapped[str] = mapped_column(String(512), default="")
+    secret_ref: Mapped[str] = mapped_column(String(128), default="env:EMBY_NEW_APIKEY")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    config_json: Mapped[dict] = mapped_column(JSONB_, default=dict)
+    health_status: Mapped[str] = mapped_column(String(32), default="unknown")
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class SourceLibrary(Base):
+    __tablename__ = "source_libraries"
+    __table_args__ = (UniqueConstraint("source_id", "emby_library_id", name="uq_source_library"),)
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    source_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("sources.source_id"), index=True)
+    emby_library_id: Mapped[str] = mapped_column(String(128))
+    name: Mapped[str] = mapped_column(String(256), default="")
+    collection_type: Mapped[str] = mapped_column(String(64), default="")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    last_complete_scan_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ResourceVersion(Base):
+    __tablename__ = "resource_versions"
+    __table_args__ = (
+        UniqueConstraint("source_id", "emby_item_id", "media_source_id", name="uq_resource_version"),
+        Index("ix_rv_work_avail", "work_id", "availability"),
+    )
+    resource_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    source_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("sources.source_id"), index=True)
+    source_library_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("source_libraries.id"), nullable=True)
+    emby_item_id: Mapped[str] = mapped_column(String(128), index=True)
+    emby_series_id: Mapped[str] = mapped_column(String(128), default="")
+    media_source_id: Mapped[str] = mapped_column(String(256), default="")
+    work_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("works.work_id"), nullable=True, index=True)
+    path_hash: Mapped[str] = mapped_column(String(64), default="")
+    file_name: Mapped[str] = mapped_column(String(1024), default="")
+    container: Mapped[str] = mapped_column(String(32), default="")
+    size_bytes: Mapped[int] = mapped_column(BigInteger, default=0)
+    bitrate: Mapped[int] = mapped_column(BigInteger, default=0)
+    width: Mapped[int] = mapped_column(Integer, default=0)
+    height: Mapped[int] = mapped_column(Integer, default=0)
+    video_codec: Mapped[str] = mapped_column(String(32), default="")
+    dynamic_range: Mapped[str] = mapped_column(String(32), default="SDR")
+    source_type: Mapped[str] = mapped_column(String(32), default="")
+    high_bitrate: Mapped[bool] = mapped_column(Boolean, default=False)
+    quality_signals: Mapped[dict] = mapped_column(JSONB_, default=dict)
+    audio_summary: Mapped[dict] = mapped_column(JSONB_, default=dict)
+    subtitle_summary: Mapped[dict] = mapped_column(JSONB_, default=dict)
+    emby_date_created: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    missing_streak: Mapped[int] = mapped_column(Integer, default=0)
+    availability: Mapped[str] = mapped_column(String(32), default="current", index=True)
+    provenance: Mapped[str] = mapped_column(String(32), default="emby_observed")
+    raw_hash: Mapped[str] = mapped_column(String(64), default="")
+
+
+class ResourceEpisodeLink(Base):
+    __tablename__ = "resource_episode_links"
+    __table_args__ = (UniqueConstraint("resource_id", "episode_id", name="uq_resource_episode"),)
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    resource_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("resource_versions.resource_id"), index=True)
+    episode_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("episodes.episode_id"), index=True)
+    link_type: Mapped[str] = mapped_column(String(32), default="primary")
+    part_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+class IntakeRecord(Base):
+    """多端收藏/入库轨迹：记录每部作品来自哪些入口（Vidora收藏/MP订阅/Emby/Trakt/豆瓣/IMDb）。"""
+    __tablename__ = "intake_records"
+    __table_args__ = (UniqueConstraint("work_id", "intake_kind", "intake_key", name="uq_intake_record"),)
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    work_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("works.work_id"), index=True)
+    intake_kind: Mapped[str] = mapped_column(String(32), index=True)  # emby_library | emby_favorite | vidora_favorite | mp_subscribe | trakt | douban | imdb | manual
+    intake_key: Mapped[str] = mapped_column(String(256), default="")
+    label: Mapped[str] = mapped_column(String(256), default="")
+    detail: Mapped[dict] = mapped_column(JSONB_, default=dict)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class Tombstone(Base):
+    __tablename__ = "tombstones"
+    tombstone_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    scope: Mapped[str] = mapped_column(String(16))  # work | episode | resource
+    work_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("works.work_id"), nullable=True, index=True)
+    episode_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("episodes.episode_id"), nullable=True)
+    resource_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("resource_versions.resource_id"), nullable=True)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    actor: Mapped[str] = mapped_column(String(64), default="owner")
+    active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    restored_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    restored_by: Mapped[str] = mapped_column(String(64), default="")
+
+
+class SyncRun(Base):
+    __tablename__ = "sync_runs"
+    run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    source_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("sources.source_id"), nullable=True)
+    trigger: Mapped[str] = mapped_column(String(32), default="manual")
+    dry_run: Mapped[bool] = mapped_column(Boolean, default=False)
+    status: Mapped[str] = mapped_column(String(32), default="running")
+    complete: Mapped[bool] = mapped_column(Boolean, default=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    counts: Mapped[dict] = mapped_column(JSONB_, default=dict)
+    error: Mapped[str] = mapped_column(Text, default="")
+
+
+class SyncLibraryRun(Base):
+    __tablename__ = "sync_library_runs"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("sync_runs.run_id"), index=True)
+    library_name: Mapped[str] = mapped_column(String(256), default="")
+    expected: Mapped[int] = mapped_column(Integer, default=0)
+    received: Mapped[int] = mapped_column(Integer, default=0)
+    complete: Mapped[bool] = mapped_column(Boolean, default=False)
+    counts: Mapped[dict] = mapped_column(JSONB_, default=dict)
+    error: Mapped[str] = mapped_column(Text, default="")
+
+
+class IdentityReview(Base):
+    __tablename__ = "identity_review_queue"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    kind: Mapped[str] = mapped_column(String(64), index=True)
+    detail: Mapped[dict] = mapped_column(JSONB_, default=dict)
+    status: Mapped[str] = mapped_column(String(16), default="open", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class AuditEvent(Base):
+    __tablename__ = "audit_events"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    kind: Mapped[str] = mapped_column(String(64), index=True)
+    actor: Mapped[str] = mapped_column(String(64), default="system")
+    detail: Mapped[dict] = mapped_column(JSONB_, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class LegacyImportMap(Base):
+    __tablename__ = "legacy_import_map"
+    entry_key: Mapped[str] = mapped_column(String(512), primary_key=True)
+    work_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("works.work_id"), nullable=True)
+    episode_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("episodes.episode_id"), nullable=True)
+    batch: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SubscriptionIntent(Base):
+    __tablename__ = "subscription_intents"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    work_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("works.work_id"), nullable=True)
+    tmdb_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    media_type: Mapped[str] = mapped_column(String(16), default="")
+    status: Mapped[str] = mapped_column(String(32), default="")
+    detail: Mapped[dict] = mapped_column(JSONB_, default=dict)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class Favorite(Base):
+    __tablename__ = "favorites"
+    work_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("works.work_id"), primary_key=True)
+    note: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class Collection(Base):
+    __tablename__ = "collections"
+    collection_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    # 多用户（v2.4.15）：NULL = 超级管理员存量片单；其余用户片单记 owner，互不可见
+    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
+    name: Mapped[str] = mapped_column(String(256))
+    description: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class CollectionItem(Base):
+    __tablename__ = "collection_items"
+    __table_args__ = (UniqueConstraint("collection_id", "work_id", name="uq_collection_item"),)
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    collection_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("collections.collection_id"), index=True)
+    work_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("works.work_id"), index=True)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    note: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class WatchState(Base):
+    __tablename__ = "watch_state"
+    work_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("works.work_id"), primary_key=True)
+    status: Mapped[str] = mapped_column(String(32), default="unwatched")
+    progress_seconds: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class WatchEvent(Base):
+    __tablename__ = "watch_events"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    # 多用户（v2.4.15）：NULL = 超级管理员存量事件；其余用户事件记 user_id
+    user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
+    work_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("works.work_id"), index=True)
+    episode_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("episodes.episode_id"), nullable=True)
+    kind: Mapped[str] = mapped_column(String(32))
+    detail: Mapped[dict] = mapped_column(JSONB_, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class PosterCache(Base):
+    __tablename__ = "poster_cache"
+    work_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("works.work_id"), primary_key=True)
+    source: Mapped[str] = mapped_column(String(32), default="")
+    path: Mapped[str] = mapped_column(String(1024), default="")
+    status: Mapped[str] = mapped_column(String(16), default="pending")
+    fetched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AppState(Base):
+    __tablename__ = "app_state"
+    key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    value: Mapped[dict] = mapped_column(JSONB_, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class BaseSource(Base):
+    """基本盘构成源登记（v2.3.106 初始源叠加基本盘，老板定）。
+
+    role=initial：当前库冻结快照，可隐藏/删除；role=base：持续同步的基本盘源
+    （Emby 服或 Trakt Collection）。稳定 source_key，改名只改显示名。
+    删除留 deleted_at 墓碑，成员名单保留作审计、防同步加回。
+    """
+
+    __tablename__ = "base_sources"
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    source_key: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(256), default="")
+    kind: Mapped[str] = mapped_column(String(32), default="none")  # initial_snapshot | emby | trakt_collection | none
+    role: Mapped[str] = mapped_column(String(16), default="base")  # initial | base
+    visible: Mapped[bool] = mapped_column(Boolean, default=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    ref_source_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sources.source_id"), nullable=True
+    )
+    config_json: Mapped[dict] = mapped_column(JSONB_, default=dict)
+    last_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class WorkSourceMembership(Base):
+    """作品在某个基本盘构成源里的成员资格：一部作品在几个源里就有几行。
+
+    真正基本盘 = 可见源成员的并集（按内部 work_id 去重，只显示一部）。
+    """
+
+    __tablename__ = "work_source_membership"
+    __table_args__ = (
+        UniqueConstraint("work_id", "base_source_id", name="uq_work_source_membership"),
+        Index("ix_wsm_source", "base_source_id"),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    work_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("works.work_id"), index=True)
+    base_source_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("base_sources.id"), index=True)
+    external_ref: Mapped[str] = mapped_column(String(256), default="")
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class VlUser(Base):
+    """多用户账户（v2.4.15；v2.4.17 三级权限，老板定）。
+
+    超级管理员唯一（默认 owner），存量个人数据归超级管理员不迁移；管理员管普通
+    用户与日常同步配置、不能动超级管理员；管理员与普通用户个人数据走 overlay 隔离。
+    密码只存 PBKDF2 哈希，不可查看原文，只能重设（老板 2026-12-16 定）。
+    """
+
+    __tablename__ = "vl_users"
+    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    username: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    display_name: Mapped[str] = mapped_column(String(128), default="")
+    password_hash: Mapped[str] = mapped_column(String(256), default="")
+    role: Mapped[str] = mapped_column(String(16), default="user")  # super_admin | admin | user
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class VlSession(Base):
+    """登录会话（Web cookie / 播放器 AccessToken 共用）：只存 token 的 sha256。"""
+
+    __tablename__ = "vl_sessions"
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("vl_users.user_id"), index=True)
+    kind: Mapped[str] = mapped_column(String(16), default="web")  # web | emby
+    device: Mapped[str] = mapped_column(String(256), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class UserWorkState(Base):
+    """普通用户对一部作品的个人状态 overlay（收藏/评分/已看/进度/置顶/追看手动标记）。
+
+    管理员不走此表（沿用 works 个人字段，零迁移）；普通用户读时 overlay 到作品副本，
+    写时只写本表，绝不污染共享基本盘与管理员数据。
+    """
+
+    __tablename__ = "user_work_state"
+    __table_args__ = (Index("ix_uws_user_fav", "user_id", "is_favorite"),)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("vl_users.user_id"), primary_key=True)
+    work_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("works.work_id"), primary_key=True, index=True)
+    is_favorite: Mapped[bool] = mapped_column(Boolean, default=False)
+    favorite_intent: Mapped[str] = mapped_column(String(16), default="")  # want | loved
+    favorite_suppressed: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_played: Mapped[bool] = mapped_column(Boolean, default=False)
+    playback_position_ticks: Mapped[int] = mapped_column(BigInteger, default=0)
+    last_played_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    personal_rating: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    rewatch_worthy: Mapped[bool] = mapped_column(Boolean, default=False)
+    rewatch_count: Mapped[int] = mapped_column(Integer, default=0)
+    personal_tags: Mapped[list] = mapped_column(JSONB_, default=list)
+    personal_note: Mapped[str] = mapped_column(Text, default="")
+    is_pinned: Mapped[bool] = mapped_column(Boolean, default=False)
+    pinned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    queue_manual: Mapped[bool] = mapped_column(Boolean, default=False)
+    queue_override: Mapped[str] = mapped_column(String(16), default="")  # dismissed | snoozed
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class UserEpisodeState(Base):
+    """普通用户单集已看/进度 overlay（管理员沿用 episodes 字段）。"""
+
+    __tablename__ = "user_episode_state"
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("vl_users.user_id"), primary_key=True)
+    episode_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("episodes.episode_id"), primary_key=True, index=True)
+    is_played: Mapped[bool] = mapped_column(Boolean, default=False)
+    playback_position_ticks: Mapped[int] = mapped_column(BigInteger, default=0)
+    last_played_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

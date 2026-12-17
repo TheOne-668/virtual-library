@@ -1,0 +1,553 @@
+"""Virtual Library 后台 Worker：心跳 + 定时礼貌同步（有人播放自动让路）+ 定时全量 JSONL 资产备份。"""
+import json
+import os
+import signal
+import uuid
+import time
+from datetime import datetime, timezone
+
+from sqlalchemy import select
+
+from .connectors.emby import EmbyConnector
+from .core import config
+from .db.session import (
+    Session,
+    _get_collections_mode_orders,
+    _stored_midnight_mode,
+    get_backup_settings,
+    get_collections_order,
+    get_emby_views_settings,
+    get_favorite_persons,
+    get_provider_settings,
+    get_smart_playlists,
+    init_db,
+)
+from .models.schema import AppState, Collection, CollectionItem, Source, Tombstone, Work
+from .services.mp_sync import sync_mp_subscriptions
+from .services.runtime_config import apply_runtime_config
+from .services.stream_resolver import run_targeted_watch_probe
+from .services.sync_engine import batch_intake_items, sync_emby_favorites_source, sync_emby_source
+from .services.trakt_sync import effective_trakt_credentials, get_trakt_settings_raw, sync_trakt_account
+
+STOP = False
+
+
+def _stop(*_):
+    global STOP
+    STOP = True
+
+
+def prune_old_backups(max_keep: int = 3) -> int:
+    """仅清理超出上限的自动快照 vl-assets-*.jsonl，绝不触碰历史冷备份文件。"""
+    keep = max(1, int(max_keep or 3))
+    if not config.BACKUP_DIR.exists():
+        return 0
+    files = sorted(
+        config.BACKUP_DIR.glob("vl-assets-*.jsonl"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    removed = 0
+    for old in files[keep:]:
+        try:
+            old.unlink()
+            removed += 1
+        except Exception:
+            pass
+    return removed
+
+
+def list_backup_files() -> list:
+    """列出备份目录下所有 JSONL 快照（含自动快照与历史冷备），按时间倒序。"""
+    if not config.BACKUP_DIR.exists():
+        return []
+    out = []
+    for p in sorted(config.BACKUP_DIR.glob("*.jsonl"), key=lambda x: x.stat().st_mtime, reverse=True):
+        st = p.stat()
+        out.append(
+            {
+                "name": p.name,
+                "size_bytes": int(st.st_size),
+                "modified_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
+                "is_legacy": not p.name.startswith("vl-assets-"),
+            }
+        )
+    return out
+
+
+def _merge_collections_order_state(s, value) -> bool:
+    """恢复「我的片单」三模式编排：只补空缺，绝不覆盖现有编排（v2.4.47）。
+
+    新备份带 mode_orders：逐模式仅当现有该模式 order/hidden 皆空时套用。
+    旧备份只有 order：仅当三模式现有编排全空时种子写入，避免打掉 hidden/其他模式。
+    """
+    if not isinstance(value, dict):
+        return False
+    current = _get_collections_mode_orders(s)
+    changed = False
+    raw_modes = value.get("mode_orders")
+    if isinstance(raw_modes, dict) and raw_modes:
+        for mode, mv in raw_modes.items():
+            if mode not in current or not isinstance(mv, dict):
+                continue
+            if current[mode]["order"] or current[mode]["hidden"]:
+                continue
+            current[mode] = {
+                "order": [str(x) for x in (mv.get("order") or []) if str(x).strip()],
+                "hidden": [str(x) for x in (mv.get("hidden") or []) if str(x).strip()],
+            }
+            changed = changed or bool(current[mode]["order"] or current[mode]["hidden"])
+    else:
+        order = [str(x) for x in (value.get("order") or []) if str(x).strip()]
+        hidden = [str(x) for x in (value.get("hidden") or []) if str(x).strip()]
+        if (order or hidden) and not any(v["order"] or v["hidden"] for v in current.values()):
+            for mode in current:
+                current[mode] = {"order": list(order), "hidden": list(hidden)}
+            changed = True
+    if changed:
+        cur = current[_stored_midnight_mode(s)]
+        s.merge(AppState(key="collections_order",
+                         value={"order": cur["order"], "hidden": cur["hidden"],
+                                "mode_orders": current}))
+    return changed
+
+
+def restore_portable_backup(filename: str) -> dict:
+    """从便携 JSONL 快照增量安全恢复（只增不减合并，不删除现有作品）。
+
+    v2.4.47 补全：个人标注（收藏/已看/评分/重刷/标签/备注/置顶/分类锁定）、
+    asset_status 原值、自定义片单及成员、删除墓碑、三模式编排。
+    合并语义：只补缺失/取并集，旧备份标注不覆盖现有更新的标注。
+    """
+    safe_name = config.BACKUP_DIR / filename
+    if not filename or "/" in filename or "\\" in filename or ".." in filename or not safe_name.exists():
+        return {"ok": False, "error": "备份文件不存在"}
+    items = []
+    work_objs = []
+    collections = []
+    tombstones = []
+    extra_states = {}
+    skipped_lines = 0
+    with safe_name.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                skipped_lines += 1
+                continue
+            kind = obj.get("kind")
+            if kind == "work" and obj.get("title"):
+                work_objs.append(obj)
+                items.append(
+                    {
+                        "media_type": obj.get("media_type") or "movie",
+                        "title": obj.get("title"),
+                        "year": obj.get("year"),
+                        "tmdb_id": obj.get("tmdb_id") or "",
+                        "imdb_id": obj.get("imdb_id") or "",
+                        "category": obj.get("category") or "",
+                        # 旧备份没导 asset_status 时维持原口径 owned；新备份按原值
+                        "asset_status": obj.get("asset_status") or "owned",
+                        "mark_favorite": bool(obj.get("is_favorite")),
+                        "mark_played": bool(obj.get("is_played")),
+                    }
+                )
+            elif kind == "collection" and obj.get("name"):
+                collections.append(obj)
+            elif kind == "tombstone":
+                tombstones.append(obj)
+            elif kind == "app_state" and obj.get("key") in (
+                "collections_order",
+                "smart_playlists",
+                "favorite_persons",
+                "emby_views_settings",
+                "provider_settings",
+            ):
+                extra_states[obj["key"]] = obj.get("value")
+    if not items and not extra_states and not collections:
+        return {"ok": False, "error": "快照中未解析出可恢复作品（仅支持 vl-assets-*.jsonl 便携快照）",
+                "skipped_lines": skipped_lines}
+    res = batch_intake_items(items=items, intake_kind="backup_restore", intake_label=f"快照恢复:{filename}") if items else {"created": 0, "updated": 0}
+
+    # 旧 work_id -> 恢复后 work_id 映射（同 ID 命中优先，其次 TMDB/IMDb/标题+年份）
+    id_map = {}
+    annotations_applied = 0
+    collections_restored = 0
+    collection_items_added = 0
+    tombstones_restored = 0
+    with Session() as s:
+        for obj in work_objs:
+            w = None
+            old_id = str(obj.get("work_id") or "")
+            if old_id:
+                try:
+                    w = s.get(Work, uuid.UUID(old_id))
+                except Exception:
+                    w = None
+            if w is None and obj.get("tmdb_id"):
+                w = s.scalar(select(Work).where(Work.tmdb_id == str(obj["tmdb_id"]),
+                                                Work.media_type == (obj.get("media_type") or "movie")))
+            if w is None and obj.get("imdb_id"):
+                w = s.scalar(select(Work).where(Work.imdb_id == str(obj["imdb_id"])))
+            if w is None:
+                q = select(Work).where(Work.canonical_title == obj.get("title"))
+                if obj.get("year"):
+                    q = q.where(Work.year == obj["year"])
+                w = s.scalar(q)
+            if w is None:
+                continue
+            if old_id:
+                id_map[old_id] = w.work_id
+            # 个人标注只补缺失/取并集，不覆盖现有
+            touched = False
+            if obj.get("is_favorite") and not w.is_favorite:
+                w.is_favorite = True; touched = True
+            if obj.get("is_played") and not w.is_played:
+                w.is_played = True; touched = True
+            if obj.get("personal_rating") is not None and w.personal_rating is None:
+                w.personal_rating = int(obj["personal_rating"]); touched = True
+            if obj.get("rewatch_worthy") and not w.rewatch_worthy:
+                w.rewatch_worthy = True; touched = True
+            if int(obj.get("rewatch_count") or 0) > int(w.rewatch_count or 0):
+                w.rewatch_count = int(obj["rewatch_count"]); touched = True
+            tags = [str(t) for t in (obj.get("personal_tags") or []) if str(t).strip()]
+            if tags:
+                merged = list(dict.fromkeys(list(w.personal_tags or []) + tags))
+                if merged != list(w.personal_tags or []):
+                    w.personal_tags = merged; touched = True
+            if obj.get("personal_note") and not (w.personal_note or ""):
+                w.personal_note = str(obj["personal_note"]); touched = True
+            if obj.get("is_pinned") and not w.is_pinned:
+                w.is_pinned = True; touched = True
+            if obj.get("category_locked") and not w.category_locked:
+                w.category_locked = True
+                if obj.get("category"):
+                    w.primary_category = str(obj["category"])
+                if obj.get("sub_category"):
+                    w.sub_category = str(obj["sub_category"])
+                w.category_source = str(obj.get("category_source") or "manual")
+                touched = True
+            if touched:
+                annotations_applied += 1
+        # 自定义片单及成员（按稳定 ID 优先、其次同名超管片单；成员只增不减）
+        for col_obj in collections:
+            col = None
+            cid = str(col_obj.get("collection_id") or "")
+            if cid:
+                try:
+                    col = s.get(Collection, uuid.UUID(cid))
+                except Exception:
+                    col = None
+            if col is None:
+                col = s.scalar(select(Collection).where(Collection.name == col_obj["name"],
+                                                       Collection.owner_user_id.is_(None)))
+            if col is None:
+                col = Collection(name=str(col_obj["name"]),
+                                 description=str(col_obj.get("description") or ""))
+                s.add(col)
+                s.flush()
+                collections_restored += 1
+            existing = set(s.scalars(select(CollectionItem.work_id).where(
+                CollectionItem.collection_id == col.collection_id)).all())
+            for idx, old_wid in enumerate(col_obj.get("work_ids") or []):
+                wid = id_map.get(str(old_wid))
+                if wid and wid not in existing:
+                    s.add(CollectionItem(collection_id=col.collection_id, work_id=wid,
+                                         sort_order=idx))
+                    existing.add(wid)
+                    collection_items_added += 1
+        # 删除墓碑（目标库已有活跃墓碑不重复建；作品不存在则跳过）
+        for tb in tombstones:
+            wid = id_map.get(str(tb.get("work_id") or ""))
+            if not wid:
+                continue
+            exists = s.scalar(select(Tombstone).where(
+                Tombstone.work_id == wid, Tombstone.scope == (tb.get("scope") or "work"),
+                Tombstone.active.is_(True)))
+            if not exists:
+                s.add(Tombstone(scope=str(tb.get("scope") or "work"), work_id=wid,
+                                reason=str(tb.get("reason") or "快照恢复"), actor="backup_restore",
+                                active=True))
+                tombstones_restored += 1
+        # app_state：collections_order 走只补空缺合并，其余维持整体恢复
+        states_restored = 0
+        for k, v in extra_states.items():
+            if not isinstance(v, dict):
+                continue
+            if k == "collections_order":
+                if _merge_collections_order_state(s, v):
+                    states_restored += 1
+            else:
+                s.merge(AppState(key=k, value=v))
+                states_restored += 1
+        s.commit()
+    return {"ok": True, "file": filename, "states_restored": states_restored,
+            "annotations_applied": annotations_applied,
+            "collections_restored": collections_restored,
+            "collection_items_added": collection_items_added,
+            "tombstones_restored": tombstones_restored,
+            "skipped_lines": skipped_lines, **res}
+
+
+def _collections_order_export(s) -> dict:
+    """导出三模式完整编排（order+hidden+mode_orders），不再只导当前模式 order。"""
+    modes = _get_collections_mode_orders(s)
+    cur = modes[_stored_midnight_mode(s)]
+    return {"order": cur["order"], "hidden": cur["hidden"], "mode_orders": modes}
+
+
+def export_portable_backup() -> str:
+    """导出人类可读的便携 JSONL 资产快照，确保极端情况下一键 100% 恢复个人影视资产。"""
+    config.BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    fp = config.BACKUP_DIR / f"vl-assets-{ts}.jsonl"
+    tmp_fp = config.BACKUP_DIR / f".vl-assets-{ts}.jsonl.tmp"
+    try:
+        with Session() as s:
+            works = s.scalars(select(Work)).all()
+            tombstones = s.scalars(select(Tombstone).where(Tombstone.active.is_(True))).all()
+            with tmp_fp.open("w", encoding="utf-8") as fh:
+                for w in works:
+                    fh.write(
+                        json.dumps(
+                            {
+                                "kind": "work",
+                                "work_id": str(w.work_id),
+                                "media_type": w.media_type,
+                                "title": w.canonical_title,
+                                "year": w.year,
+                                "tmdb_id": w.tmdb_id,
+                                "imdb_id": w.imdb_id,
+                                "category": w.primary_category,
+                                "sub_category": getattr(w, "sub_category", "") or "",
+                                "category_source": w.category_source,
+                                "asset_status": w.asset_status,
+                                "category_locked": w.category_locked,
+                                "is_favorite": w.is_favorite,
+                                "is_played": w.is_played,
+                                "personal_rating": w.personal_rating,
+                                "rewatch_worthy": bool(w.rewatch_worthy),
+                                "rewatch_count": int(w.rewatch_count or 0),
+                                "personal_tags": list(w.personal_tags or []),
+                                "personal_note": w.personal_note or "",
+                                "is_pinned": bool(w.is_pinned),
+                                "intake_tags": w.intake_tags,
+                                "episode_count": w.episode_count,
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+                for tb in tombstones:
+                    fh.write(
+                        json.dumps(
+                            {
+                                "kind": "tombstone",
+                                "scope": tb.scope,
+                                "work_id": str(tb.work_id) if tb.work_id else None,
+                                "reason": tb.reason,
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+                # 全状态防灾快照：自定义片单 + 成员 + 智能规则片单 + 收藏人物 + 映射设置 + 供源策略（绝不含任何密钥）
+                for col in s.scalars(select(Collection)).all():
+                    c_wids = [
+                        str(x)
+                        for x in s.scalars(
+                            select(CollectionItem.work_id)
+                            .where(CollectionItem.collection_id == col.collection_id)
+                            .order_by(CollectionItem.sort_order.asc(), CollectionItem.created_at.asc())
+                        ).all()
+                    ]
+                    fh.write(
+                        json.dumps(
+                            {
+                                "kind": "collection",
+                                "collection_id": str(col.collection_id),
+                                "name": col.name,
+                                "description": col.description or "",
+                                "work_ids": c_wids,
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+                for st_key, st_val in (
+                    ("collections_order", _collections_order_export(s)),
+                    ("smart_playlists", {"items": get_smart_playlists(s)}),
+                    ("favorite_persons", {"items": get_favorite_persons(s)}),
+                    ("emby_views_settings", get_emby_views_settings(s)),
+                    ("provider_settings", get_provider_settings(s)),
+                ):
+                    fh.write(
+                        json.dumps({"kind": "app_state", "key": st_key, "value": st_val}, ensure_ascii=False) + "\n"
+                    )
+            os.replace(tmp_fp, fp)  # 原子落盘：半截文件不进备份列表、不占保留名额
+            cfg = get_backup_settings(s)
+            cfg["last_backup_at"] = datetime.now(timezone.utc).isoformat()
+            cfg["last_backup_file"] = fp.name
+            prune_old_backups(cfg.get("max_keep", 3))
+            s.merge(AppState(key="backup_settings", value=cfg))
+            s.commit()
+    except BaseException:
+        # 导出失败不残留 .tmp 隐藏垃圾文件（v2.4.50）；成功时 tmp 已被 replace 走，unlink 无操作
+        tmp_fp.unlink(missing_ok=True)
+        raise
+    return str(fp)
+
+
+def main() -> None:
+    from .services.base_filter import _enabled as _bf_enabled
+    _bf_enabled.set(False)  # worker 同步/备份豁免初始源隐藏过滤
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    init_db()
+    apply_runtime_config()
+    try:  # 基本盘补登记（v2.4.34，同 app 启动口径）
+        from .services.base_sources import ensure_base_sources
+        with Session() as _s:
+            ensure_base_sources(_s)
+    except Exception:
+        pass
+    # 启动时从数据库读取上次成功同步与备份时间，避免每次重启立刻重复跑同步
+    last_sync = 0.0
+    last_backup_ts = 0.0
+    with Session() as s:
+        from .models.schema import Source
+        src = s.scalar(select(Source).where(Source.name == config.SOURCE_NAME))
+        if src and src.last_success_at:
+            last_sync = src.last_success_at.timestamp()
+        bcfg0 = get_backup_settings(s)
+        if bcfg0.get("last_backup_at"):
+            try:
+                last_backup_ts = datetime.fromisoformat(str(bcfg0["last_backup_at"])).timestamp()
+            except Exception:
+                last_backup_ts = 0.0
+    interval_sec = config.SYNC_INTERVAL_HOURS * 3600
+    # MP 订阅中心：每小时同步（事件触发走 webhook 及时同步，见 mp_sync）
+    last_mp_sync = 0.0
+    with Session() as s:
+        mp_src = s.scalar(select(Source).where(Source.name == "MoviePilot订阅中心"))
+        if mp_src and mp_src.last_success_at:
+            last_mp_sync = mp_src.last_success_at.timestamp()
+    mp_interval_sec = config.MP_SYNC_INTERVAL_MINUTES * 60
+
+    while not STOP:
+      try:
+          try:
+              apply_runtime_config()
+          except Exception:
+              pass
+          interval_sec = config.SYNC_INTERVAL_HOURS * 3600
+          mp_interval_sec = config.MP_SYNC_INTERVAL_MINUTES * 60
+          now = datetime.now(timezone.utc)
+          with Session() as s:
+              s.merge(AppState(key="worker_heartbeat", value={"at": now.isoformat(), "version": config.VERSION}))
+              bcfg = get_backup_settings(s)
+              s.commit()
+
+          # 礼貌定时同步：每 N 小时跑一次；若 Emby 有人播放则推迟 10 分钟让路
+          if config.EMBY_NEW_APIKEY and (time.time() - last_sync) >= interval_sec:
+              busy = 0
+              try:
+                  conn = EmbyConnector()
+                  try:
+                      busy = conn.active_playback_count()
+                  finally:
+                      conn.close()
+              except Exception:
+                  busy = 0
+              if busy == 0:
+                  sync_res = sync_emby_source(source_name=config.SOURCE_NAME, trigger="scheduled")
+                  # 集信息补全：连载剧未播集/播出日/简介/标题（TMDB，限量防打爆）
+                  try:
+                      from .services.tmdb_enricher import backfill_all_episode_metadata, backfill_chinese_metadata
+                      backfill_chinese_metadata(limit=200)
+                      backfill_all_episode_metadata(limit=120)
+                  except Exception:
+                      pass
+                  # 顺便静默拉取所有启用的外部 Emby 收藏源（每个约 1 秒）
+                  with Session() as s:
+                      fav_srcs = s.scalars(
+                          select(Source).where(Source.kind == "emby_favorites", Source.enabled.is_(True))
+                      ).all()
+                  for fs in fav_srcs:
+                      try:
+                          sync_emby_favorites_source(str(fs.source_id))
+                      except Exception:
+                          pass
+                  # 若已配置 Trakt（含内置应用）且开启自动同步，顺便增量拉取 Trakt 观看历史/想看/收藏/片单
+                  with Session() as s:
+                      tcfg = get_trakt_settings_raw(s)
+                  tcid, _, _ = effective_trakt_credentials(tcfg)
+                  if tcfg.get("auto_sync", True) and tcid and (tcfg.get("access_token") or tcfg.get("username")):
+                      try:
+                          sync_trakt_account()
+                      except Exception:
+                          pass
+                  # v2.4.47：失败/被跳过不当成功——10 分钟后重试，不吞掉整个同步周期
+                  if isinstance(sync_res, dict) and (sync_res.get("error") or sync_res.get("status") == "skipped"):
+                      last_sync = time.time() - interval_sec + 600
+                  else:
+                      last_sync = time.time()
+              else:
+                  last_sync = time.time() - interval_sec + 600
+
+          # MP 订阅每小时同步（轻量，不让路播放；失败下轮重试）
+          if config.MP_API_TOKEN and (time.time() - last_mp_sync) >= mp_interval_sec:
+              mp_res = None
+              try:
+                  mp_res = sync_mp_subscriptions(trigger="scheduled")
+              except Exception:
+                  mp_res = None
+              # MP 同步失败同样不当成功：10 分钟后重试
+              if isinstance(mp_res, dict) and mp_res.get("ok"):
+                  last_mp_sync = time.time()
+              else:
+                  last_mp_sync = time.time() - mp_interval_sec + 600
+
+          # 定向「活跃盯源」轻巡检（待观看/观看中/订阅未入库/缺源橙点/勾选片单，绝不扫全库）
+          try:
+              with Session() as s:
+                  ps = get_provider_settings(s)
+              wt_hours = int(ps.get("watch_interval_hours") or 0)
+              if ps.get("watch_enabled", True) and wt_hours > 0:
+                  last_wt = 0.0
+                  if ps.get("last_watch_probe_at"):
+                      try:
+                          last_wt = datetime.fromisoformat(str(ps["last_watch_probe_at"]).replace("Z", "+00:00")).timestamp()
+                      except Exception:
+                          last_wt = 0.0
+                  if (time.time() - last_wt) >= wt_hours * 3600:
+                      with Session() as s:
+                          run_targeted_watch_probe(s, max_items=60, force=False)
+          except Exception:
+              pass
+
+          # 按设置开关与频次自动备份便携 JSONL 快照
+          if bcfg.get("enabled"):
+              b_interval = max(1, int(bcfg.get("interval_hours") or 24)) * 3600
+              if (time.time() - last_backup_ts) >= b_interval:
+                  try:
+                      export_portable_backup()
+                      last_backup_ts = time.time()
+                  except Exception:
+                      pass
+
+          for _ in range(30):
+              if STOP:
+                  break
+              time.sleep(1)
+
+
+      except Exception:
+        # v2.4.47：单轮异常不退出 worker，下一轮继续（心跳/备份/盯源不全停）
+        time.sleep(5)
+
+if __name__ == "__main__":
+    main()

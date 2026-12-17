@@ -1,0 +1,10 @@
+# 构建上下文瘦身（v2.4.30）：历史备份碎片与缓存不进镜像
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/*.bak*
+.pytest_cache
+**/.pytest_cache
+*.egg-info
+
+.env
