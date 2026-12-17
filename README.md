@@ -125,7 +125,7 @@ docker compose up -d
 ```bash
 # 隔离容器里跑全量测试（conftest 把数据库指向临时 sqlite，不碰真实库）
 docker run --rm -v "$PWD:/src" -w /src/backend python:3.12-slim \
-  sh -c "pip install -q -r requirements.txt && cd /src && python -m pytest tests -q"
+  sh -c "pip install -q -r requirements.txt && cd /src && PYTHONPATH=backend python -m pytest tests -q"
 ```
 
 贡献方式见 [CONTRIBUTING.md](CONTRIBUTING.md)。
