@@ -105,7 +105,7 @@ Data lives in `./data` and survives upgrades; run a manual backup in the admin U
 
 ```bash
 docker run --rm -v "$PWD:/src" -w /src/backend python:3.12-slim \
-  sh -c "pip install -q -r requirements.txt && cd /src && python -m pytest tests -q"
+  sh -c "pip install -q -r requirements.txt && cd /src && PYTHONPATH=backend python -m pytest tests -q"
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).
