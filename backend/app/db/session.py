@@ -106,17 +106,51 @@ def get_virtual_media_source_enabled(session) -> bool:
     return config.VIRTUAL_MEDIA_SOURCE
 
 
-def get_backup_settings(session) -> dict:
+def normalize_backup_destinations(raw) -> list:
+    """备份目的地（v2.4.83）：本地目录 / WebDAV 网盘，可多处同时备份。
+    密码只存密文 password_enc，对外只暴露 has_password。"""
+    out = []
+    for d in raw or []:
+        if not isinstance(d, dict):
+            continue
+        dtype = str(d.get("type") or "local").lower()
+        if dtype not in ("local", "webdav"):
+            continue
+        target = str(d.get("target") or "").strip()
+        if not target:
+            continue
+        out.append({
+            "id": str(d.get("id") or "")[:64],
+            "name": str(d.get("name") or ("本地目录" if dtype == "local" else "WebDAV 网盘"))[:60],
+            "type": dtype,
+            "enabled": bool(d.get("enabled", True)),
+            "target": target[:500],
+            "username": str(d.get("username") or "")[:200],
+            "password_enc": str(d.get("password_enc") or ""),
+            "last_status": str(d.get("last_status") or "")[:300],
+            "last_at": d.get("last_at"),
+        })
+    return out[:10]
+
+
+def public_backup_destinations(raw) -> list:
+    return [{**d, "password_enc": "", "has_password": bool(d.get("password_enc"))}
+            for d in normalize_backup_destinations(raw)]
+
+
+def get_backup_settings(session, public: bool = True) -> dict:
     row = session.get(AppState, "backup_settings")
-    if row and isinstance(row.value, dict):
-        return {
-            "enabled": bool(row.value.get("enabled", True)),
-            "interval_hours": max(1, int(row.value.get("interval_hours", 24) or 24)),
-            "max_keep": max(1, int(row.value.get("max_keep", 3) or 3)),
-            "last_backup_at": row.value.get("last_backup_at"),
-            "last_backup_file": row.value.get("last_backup_file", ""),
-        }
-    return {"enabled": True, "interval_hours": 24, "max_keep": 3, "last_backup_at": None, "last_backup_file": ""}
+    v = row.value if row and isinstance(row.value, dict) else {}
+    dests = normalize_backup_destinations(v.get("destinations"))
+    return {
+        "enabled": bool(v.get("enabled", True)),
+        "interval_hours": max(1, int(v.get("interval_hours", 24) or 24)),
+        "max_keep": max(1, int(v.get("max_keep", 3) or 3)),
+        "last_backup_at": v.get("last_backup_at"),
+        "last_backup_file": v.get("last_backup_file", ""),
+        "destinations": public_backup_destinations(dests) if public else dests,
+        "last_results": v.get("last_results") or [],
+    }
 
 
 DEFAULT_DISPLAY_MODES = {
@@ -211,6 +245,49 @@ def _normalize_display_modes(raw) -> dict:
     return out
 
 
+# v2.4.80：午夜地区默认序已改为大陆/港台/韩国/日本/欧美/东南亚/其他。
+# 旧编排保存时会把当时的完整默认序落库，后续只改生成默认值会被旧 order 覆盖，
+# 播放器仍显示东南亚在欧美前。仅迁移与历史默认序完全一致的地区子序列，
+# 质感/自定义片单等非地区项原位保留；真正手动排过的其他地区顺序不擅自改。
+_MIDNIGHT_REGION_ORDER = (
+    "mid_region_cn", "mid_region_hktw", "mid_region_kr", "mid_region_jp",
+    "mid_region_western", "mid_region_sea", "mid_region_other",
+)
+_MIDNIGHT_LEGACY_REGION_ORDERS = (
+    # v2.4.75 及以前：韩国/日本/港台/大陆/东南亚/欧美/其他
+    ("mid_region_kr", "mid_region_jp", "mid_region_hktw", "mid_region_cn",
+     "mid_region_sea", "mid_region_western", "mid_region_other"),
+    # v2.4.76 统一序：大陆/港台/欧美/韩国/日本/东南亚/其他
+    ("mid_region_cn", "mid_region_hktw", "mid_region_western", "mid_region_kr",
+     "mid_region_jp", "mid_region_sea", "mid_region_other"),
+    # v2.4.78 误序：大陆/港台/东南亚/韩国/日本/欧美/其他
+    ("mid_region_cn", "mid_region_hktw", "mid_region_sea", "mid_region_kr",
+     "mid_region_jp", "mid_region_western", "mid_region_other"),
+    # v2.3.54 前数字 ID：日本/韩国/香港/欧美/其他（香港已并入港台）
+    ("mid_region_0", "mid_region_1", "mid_region_2", "mid_region_3", "mid_region_4"),
+)
+
+
+def _migrate_midnight_region_order(order: list) -> list:
+    region_ids = set(_MIDNIGHT_REGION_ORDER) | {
+        item for legacy in _MIDNIGHT_LEGACY_REGION_ORDERS for item in legacy
+    }
+    legacy_seq = tuple(item for item in order if item in region_ids)
+    if legacy_seq not in _MIDNIGHT_LEGACY_REGION_ORDERS:
+        return order
+    # 逐槽替换：质感/自定义片单等非地区项位置完全保留；数字旧 ID 只有
+    # 5 个槽，新增地区补在最后一个旧地区槽后。
+    replacement = iter(_MIDNIGHT_REGION_ORDER)
+    migrated = []
+    for item in order:
+        if item in region_ids:
+            migrated.append(next(replacement))
+        else:
+            migrated.append(item)
+    migrated.extend(replacement)
+    return migrated
+
+
 def _normalize_sublist_settings(raw) -> dict:
     out: dict = {}
     if isinstance(raw, dict):
@@ -218,6 +295,8 @@ def _normalize_sublist_settings(raw) -> dict:
             v = raw.get(k)
             if isinstance(v, dict):
                 order = list(dict.fromkeys(str(x).strip() for x in (v.get("order") or []) if str(x).strip()))
+                if k == "midnight":
+                    order = _migrate_midnight_region_order(order)
                 hidden = list(dict.fromkeys(str(x).strip() for x in (v.get("hidden") or []) if str(x).strip()))
                 out[k] = {"order": order, "hidden": hidden}
     return out

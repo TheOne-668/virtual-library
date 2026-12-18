@@ -449,6 +449,28 @@ body{
 .batch-bar.on{display:flex}
 
 /* ========== Bento 卡片 / 控制台 / 片单 ========== */
+.bk-cols{display:grid;grid-template-columns:minmax(0,7fr) minmax(0,5fr);gap:14px;align-items:stretch}.bk-mod{background:rgba(255,255,255,.022);border:1px solid var(--border2);border-radius:13px;padding:14px 16px;display:flex;flex-direction:column;min-width:0;transition:border-color .16s ease,background .16s ease}.bk-mod:hover{border-color:var(--border-hi);background:rgba(255,255,255,.032)}.bk-mod-head{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-bottom:10px;margin-bottom:10px;border-bottom:1px solid var(--border);font-size:13.5px;font-weight:700;color:var(--text)}.bk-mod-head .bk-head-l{display:flex;align-items:center;gap:6px;min-width:0}.bk-mod-head .bk-count{font-size:12px;font-weight:400;color:var(--muted)}@media(max-width:980px){.bk-cols{grid-template-columns:1fr}}
+.bk-dest{border:1px solid var(--border2);border-radius:11px;padding:12px 13px;margin-bottom:10px;background:rgba(255,255,255,.018)}
+.bk-dest-head{display:flex;align-items:center;gap:8px;margin-bottom:11px}
+.bk-dest-head .sp{flex:1}
+.bk-dest-toggle{display:flex;align-items:center;gap:6px;cursor:pointer;user-select:none}
+.bk-dest-arrow{display:inline-block;transition:transform .16s ease;color:var(--muted);font-size:11px}
+.bk-dest.collapsed .bk-dest-arrow{transform:rotate(-90deg)}
+.bk-dest.collapsed .bk-dest-body{display:none}
+.bk-dest.collapsed .bk-dest-head{margin-bottom:0}
+.bk-field{margin-bottom:10px}.bk-field:last-child{margin-bottom:0}
+.bk-field label{display:block;font-size:12px;font-weight:600;color:var(--text2);margin:0 0 5px 1px}
+.bk-field .hint{font-size:11.5px;color:var(--muted);line-height:1.55;margin-top:4px}
+.bk-input{width:100%;box-sizing:border-box;height:var(--ctrl-h);background:rgba(255,255,255,.045);border:1px solid var(--border2);color:var(--text);border-radius:9px;padding:0 11px;font-size:12.5px;outline:none}
+.bk-input:focus{border-color:var(--accent);background:var(--card2)}
+.bk-input::placeholder{color:var(--muted);opacity:.75}
+.bk-2col{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.bk-dest-row{display:flex;gap:10px;flex-wrap:wrap}
+.bk-dest-row .bk-name{flex:0 0 calc(25% - 5px);min-width:90px}
+.bk-dest-row .bk-target{flex:1 1 260px;min-width:220px}
+@media(max-width:560px){.bk-dest-row .bk-name,.bk-dest-row .bk-target{flex:1 1 100%}}
+@media(max-width:560px){.bk-2col{grid-template-columns:1fr}}
+.bk-save-status{font-size:12px;color:var(--muted);white-space:nowrap}
 .card{
   background:var(--card-solid);border:1px solid var(--border);
   border-radius:15px;padding:22px 24px;margin-bottom:18px;
@@ -1344,7 +1366,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
         <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:6px">
           <div>
             <h2 style="margin:0">基本盘构成 <span class="note" id="baseSourcesBadge" style="font-weight:400;margin-left:6px"></span></h2>
-            <div class="note" style="margin-top:3px">真正基本盘 = 初始源（当前库冻结快照，可隐藏/删除）叠加基本盘源（Trakt Collection 或一台 Emby 服，持续同步），重叠作品只显示一部；收藏、评分、片单、历史不受源叠加影响。</div>
+            <div class="note" style="margin-top:3px">真正基本盘 = 初始源（内置，当前库冻结快照，可隐藏/删除）叠加基本盘源（Trakt Collection 或一台 Emby 服，持续同步），重叠作品只显示一部；收藏、评分、片单、历史不受源叠加影响。</div>
           </div>
           <button class="btn ghost sm" onclick="syncBaseSource()">立即同步基本盘源</button>
         </div>
@@ -1465,9 +1487,9 @@ button.pvst-loading{opacity:.65;pointer-events:none}
           </div>
         </div>
         <div class="sc-chain">
-          <span class="note" style="font-weight:600;color:var(--text2);margin-right:2px">多级排序链：</span>
-          <div id="sortChainBar" style="display:flex;align-items:center;flex-wrap:wrap;gap:6px;flex:1"></div>
-          <div style="display:flex;gap:5px;flex-wrap:wrap">
+          <div style="position:relative;display:flex;align-items:center;justify-content:center;text-align:center;flex:none;align-self:stretch;padding:0 2px"><span class="note" style="font-weight:600;color:var(--text2);white-space:nowrap">多级排序链：</span><span class="mt" id="sortStrategyTag" style="position:absolute;left:50%;top:calc(50% + 14px);transform:translateX(-50%);white-space:nowrap">自定义</span></div>
+          <div id="sortChainBar" style="display:flex;align-items:center;align-content:center;flex-wrap:wrap;gap:6px;flex:1;align-self:center"></div>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;align-content:center;justify-content:center;align-self:center">
             <button class="btn ghost sm" onclick="applySortPreset('server')">预设：服优先</button>
             <button class="btn ghost sm" onclick="applySortPreset('quality')">预设：画质优先</button>
             <button class="btn ghost sm" onclick="applySortPreset('hybrid')">预设：混合（推荐）</button>
@@ -1588,6 +1610,9 @@ button.pvst-loading{opacity:.65;pointer-events:none}
       </div>
       <div class="card">
         <h2>防灾自动备份与快照管理（便携 JSONL · 含评分/重刷/短评）</h2>
+        <div class="bk-cols"><div class="bk-mod"><div class="bk-mod-head"><span class="bk-head-l"><svg class="fold-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>快照列表</span><span class="bk-count" id="bkFileCount"></span></div>
+        <div id="bkFiles"></div>
+        </div><div class="bk-mod"><div class="bk-mod-head"><span class="bk-head-l"><svg class="fold-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>备份设置与目的地</span></div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px">
           <label class="note" style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="bkEnabled" onchange="saveBackupCfg()"> 启用自动备份</label>
           <select id="bkInterval" class="sel" onchange="saveBackupCfg()">
@@ -1598,10 +1623,19 @@ button.pvst-loading{opacity:.65;pointer-events:none}
             <option value="1">最多保留 1 份</option><option value="3">最多保留 3 份（推荐）</option>
             <option value="5">最多保留 5 份</option><option value="7">最多保留 7 份</option><option value="10">最多保留 10 份</option>
           </select>
+          <span class="bk-save-status" id="bkSaveStatus">选择即自动保存</span>
           <button class="btn ghost sm" id="bkRunBtn" onclick="runBackupNow()">立即手动备份</button>
+          <label class="btn ghost sm" style="cursor:pointer">导入备份恢复<input type="file" id="bkImportFile" accept=".jsonl" style="display:none" onchange="importBackupFile(this)"></label>
           <span class="note" id="bkStatus"></span>
         </div>
-        <div id="bkFiles"></div>
+        <div class="note" style="margin-bottom:8px">备份目的地（可多处同时备份，本地快照始终保留）：本地目录填容器内绝对路径（需在 compose 挂载该目录）；网盘走 WebDAV（CD2/115/123 等网盘的 WebDAV 入口地址+账号密码，密码加密存储不回显）。恢复：列表里点「增量恢复」，或「导入备份恢复」上传以前下载的 .jsonl 快照；均为只增不减合并，不删除现有作品。重装前先下载一份快照，装好后导入恢复即可。</div>
+        <div id="bkDests"></div>
+        <div style="display:flex;gap:8px;margin:8px 0">
+          <button class="btn ghost sm" onclick="addBkDest('local')">＋本地目录</button>
+          <button class="btn ghost sm" onclick="addBkDest('webdav')">＋网盘 WebDAV</button>
+          <button class="btn sm" id="bkDestSaveBtn" onclick="saveBkDests()">保存目的地</button>
+        </div>
+        </div></div>
       </div>
     </section>
 
@@ -2127,7 +2161,7 @@ function toast(msg){
 async function api(url,opt={}){
   const _isSave=!!_saveBtn&&(Date.now()-_saveBtnAt<20000)&&((opt.method||'GET').toUpperCase()!=='GET');
   let r;
-  try{r=await fetch(url,{headers:{'Content-Type':'application/json',...(opt.headers||{})},...opt});}
+  try{r=await fetch(url,{headers:{'Content-Type':'application/json',...(opt.headers||{})},...opt,cache:'no-store'});}
   catch(e){if(_isSave)saveFeedback(false);throw e;}
   if(!r.ok){let d='HTTP '+r.status;try{const j=await r.json();if(j.detail)d=j.detail;}catch(_){}if(_isSave)saveFeedback(false);throw new Error(d);}
   if(_isSave)saveFeedback(true);
@@ -3278,10 +3312,15 @@ async function loadDashboard(){
   }).join('')||'<div class="note">暂无来源</div>';
 
   const bk=d.backup_settings||{};
-  document.getElementById('bkEnabled').checked=bk.enabled!==false;
-  document.getElementById('bkInterval').value=String(bk.interval_hours||24);
-  document.getElementById('bkMaxKeep').value=String(bk.max_keep||3);
+  if(Date.now()-(window._bkSavedAt||0)>=10000){
+    document.getElementById('bkEnabled').checked=bk.enabled!==false;
+    document.getElementById('bkInterval').value=String(bk.interval_hours||24);
+    document.getElementById('bkMaxKeep').value=String(bk.max_keep||3);
+    window._bkPrev={enabled:bk.enabled!==false,interval_hours:Number(bk.interval_hours||24),max_keep:Number(bk.max_keep||3)};
+  }
   document.getElementById('bkStatus').textContent=bk.last_backup_at?`上次备份：${new Date(bk.last_backup_at).toLocaleString('zh-CN')}`:'尚未备份';
+  window._bkDests=bk.destinations||[];renderBkDests();
+  document.getElementById('bkFileCount').textContent=(d.backup_files||[]).length+' 份';
   document.getElementById('bkFiles').innerHTML=(d.backup_files||[]).map(f=>`
     <div class="row">
       <div><b>${esc(f.name)}</b> ${f.is_legacy?'<span class="mt">历史冷备</span>':''} <span class="note">· ${fmtSize(f.size_bytes)} · ${new Date(f.modified_at).toLocaleString('zh-CN')}</span></div>
@@ -4526,12 +4565,13 @@ function renderBaseSources(d){
   const badge=document.getElementById('baseSourcesBadge');
   if(badge)badge.textContent=`并集 ${fmt(d.union_visible||0)} 部 · 重叠 ${fmt(d.overlap||0)} 部`+(d.hidden_works?` · 已隐藏 ${fmt(d.hidden_works)} 部`:'');
   const iniBtns=ini.deleted?'<span class="note">已删除（墓碑保留）</span>'
-    :`<button class="btn ghost sm" onclick="toggleInitialSource(${ini.visible?'false':'true'})">${ini.visible?'隐藏初始源':'显示初始源'}</button>
-      <button class="btn danger sm" onclick="deleteInitialSource()">删除初始源</button>`;
+    :`<button class="btn ghost sm" onclick="toggleInitialSource(${ini.visible?'false':'true'})">${ini.visible?'隐藏初始源（内置）':'显示初始源（内置）'}</button>
+      <button class="btn danger sm" onclick="deleteInitialSource()">删除初始源（内置）</button>`;
   const opts=(d.emby_sources||[]).map(x=>`<option value="emby:${x.id}" ${base.kind==='emby'&&base.ref_source_id===x.id?'selected':''}>Emby · ${esc(x.name)}</option>`).join('');
+  const extra=Math.max(0,(d.total_works||0)-(d.union_visible||0));
   el.innerHTML=`<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px">
     <div style="padding:12px 14px;background:var(--card2);border:1px solid var(--border);border-radius:10px">
-      <div style="font-weight:700;color:var(--text)">${esc(ini.name||'初始源')}</div>
+      <div style="font-weight:700;color:var(--text)">${esc(ini.name||'初始源（内置）')}</div>
       <div class="note" style="margin:4px 0 10px">默认 ${fmt(ini.default_count||ini.count||0)} 部 · 开启后成功显示 ${fmt(ini.shown_count||0)} 部 · ${ini.deleted?'已删除':(ini.visible?'显示中':'已隐藏，只属它的作品全站消失（含播放），重新开启即恢复显示')}</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">${iniBtns}</div>
     </div>
@@ -4549,7 +4589,7 @@ function renderBaseSources(d){
       </div>
     </div>
   </div>
-  <div class="note" style="margin-top:8px">全库 ${fmt(d.total_works||0)} 部 · 可见并集 ${fmt(d.union_visible||0)} 部 · 两源重叠 ${fmt(d.overlap||0)} 部。基本盘管成员资格，供源池管播放线路，同一台 Emby 可兼任。</div>`;
+  <div class="note" style="margin-top:8px">全库 ${fmt(d.total_works||0)} 部 · 可见并集 ${fmt(d.union_visible||0)} 部 · 两源重叠 ${fmt(d.overlap||0)} 部。${extra?`差额 ${fmt(extra)} 部是后续新增、未进初始源与基本盘源的数据库记录。`:''}基本盘管成员资格，供源池管播放线路，同一台 Emby 可兼任。</div>`;
 }
 async function toggleInitialSource(visible){
   if(!visible&&!confirm('隐藏初始源？只属于初始源的作品将从列表、搜索、计数和播放器全部消失（含播放）；收藏、评分、历史保留，重新显示即恢复。'))return;
@@ -4936,7 +4976,7 @@ function renderSortChainBar(){
       <span>${esc(SORT_DIM_LABEL[k]||k)}</span>
       <button ${i===0?'disabled':''} onclick="moveSortDim(${i},-1)" title="前移优先级">←</button>
       <button ${i===_sortChain.length-1?'disabled':''} onclick="moveSortDim(${i},1)" title="后移优先级">→</button>
-    </span>`).join('')+`<div style="flex-basis:100%;margin-top:2px"><span class="mt">${{server_first:'服优先',quality_first:'画质优先',hybrid:'混合：同档比服',custom:'自定义'}[_sortStrategy]||_sortStrategy}</span></div>`;
+    </span>`).join('')+'';const _st=document.getElementById('sortStrategyTag');if(_st)_st.textContent={server_first:'服优先',quality_first:'画质优先',hybrid:'混合：同档比服',custom:'自定义'}[_sortStrategy]||_sortStrategy;
 }
 async function moveSortDim(idx,delta){
   const to=idx+delta;if(to<0||to>=_sortChain.length)return;
@@ -5618,22 +5658,150 @@ async function disconnectTrakt(){
   toast('已解绑 Trakt 授权');await loadDashboard();
 }
 
+let _bkSaveTimer=null;
 async function saveBackupCfg(){
-  await api('/api/v1/settings/backup',{method:'POST',body:JSON.stringify({
+  const payload={
     enabled:document.getElementById('bkEnabled').checked,
     interval_hours:Number(document.getElementById('bkInterval').value)||24,
     max_keep:Number(document.getElementById('bkMaxKeep').value)||3,
-  })});
-  toast('备份设置已保存');await loadDashboard();
+  };
+  const st=document.getElementById('bkSaveStatus');
+  const setSt=(txt,color)=>{if(st){st.textContent=txt;st.style.color=color||'';}};
+  clearTimeout(_bkSaveTimer);setSt('保存中…','#f59e0b');
+  try{
+    const r=await api('/api/v1/settings/backup',{method:'POST',body:JSON.stringify(payload)});
+    if(!r||r.enabled!==payload.enabled||Number(r.interval_hours)!==payload.interval_hours||Number(r.max_keep)!==payload.max_keep)throw new Error('服务器回读不一致');
+    document.getElementById('bkEnabled').checked=r.enabled!==false;
+    document.getElementById('bkInterval').value=String(r.interval_hours);
+    document.getElementById('bkMaxKeep').value=String(r.max_keep);
+    window._bkPrev={enabled:r.enabled!==false,interval_hours:Number(r.interval_hours),max_keep:Number(r.max_keep)};
+    window._bkSavedAt=Date.now();
+    try{await loadDashboard();}catch(_){}
+    setSt(`\u2713 已保存：${r.enabled?'自动备份开':'自动备份关'} · 每 ${r.interval_hours} 小时 · 保留 ${r.max_keep} 份`,'#34d399');
+    toast('备份设置已保存');
+    _bkSaveTimer=setTimeout(()=>setSt('选择即自动保存',''),5000);
+  }catch(e){
+    const prev=window._bkPrev;
+    if(prev){document.getElementById('bkEnabled').checked=prev.enabled;document.getElementById('bkInterval').value=String(prev.interval_hours);document.getElementById('bkMaxKeep').value=String(prev.max_keep);}
+    setSt('保存失败，已恢复原设置：'+(e.message||e),'#f87171');
+    toast('备份设置保存失败');
+  }
 }
 async function runBackupNow(){
-  const btn=document.getElementById('bkRunBtn');btn.disabled=true;
-  try{await api('/api/v1/backups/run',{method:'POST'});toast('手动备份快照已生成');await loadDashboard();}finally{btn.disabled=false;}
+  const btn=document.getElementById('bkRunBtn');const orig=btn.textContent;
+  btn.disabled=true;btn.textContent='备份中…';
+  try{
+    const r=await api('/api/v1/backups/run',{method:'POST'});
+    await loadDashboard();
+    btn.textContent='✓ 备份成功';btn.style.color='#34d399';btn.style.borderColor='#34d399';
+    toast('手动备份快照已生成：'+((r.file||'').split('/').pop()||''));
+    setTimeout(()=>{btn.textContent=orig;btn.style.color='';btn.style.borderColor='';},5000);
+  }catch(e){
+    btn.textContent='备份失败';btn.style.color='#f87171';btn.style.borderColor='#f87171';
+    toast('手动备份失败：'+(e.message||e));
+    setTimeout(()=>{btn.textContent=orig;btn.style.color='';btn.style.borderColor='';},5000);
+  }finally{btn.disabled=false;}
 }
 async function restoreBackup(name){
   if(!confirm(`确认从快照 ${name} 执行增量安全恢复？（只增不减合并，不删除现有作品）`))return;
   const r=await api(`/api/v1/backups/${encodeURIComponent(name)}/restore`,{method:'POST'});
   toast(r.ok?`恢复完成：新增 ${r.created}、合并 ${r.updated}`:'恢复失败：'+r.error);
+  await loadDashboard();await loadWorks();
+}
+window._bkExpandedIds=window._bkExpandedIds||new Set();
+function toggleBkDest(el,i){
+  const card=el.closest('.bk-dest');if(!card)return;
+  card.classList.toggle('collapsed');
+  const d=(window._bkDests||[])[i];
+  if(d&&d.id){if(card.classList.contains('collapsed'))window._bkExpandedIds.delete(d.id);else window._bkExpandedIds.add(d.id);}
+}
+function renderBkDests(){
+  const el=document.getElementById('bkDests');if(!el)return;
+  el.innerHTML=(window._bkDests||[]).map((d,i)=>{
+    const isDav=d.type==='webdav';
+    const collapsed=!!(d.id&&!(window._bkExpandedIds&&window._bkExpandedIds.has(d.id)));
+    return `
+    <div class="bk-dest${collapsed?' collapsed':''}">
+      <div class="bk-dest-head">
+        <span class="bk-dest-toggle" onclick="toggleBkDest(this,${i})" title="点击折叠/展开"><span class="bk-dest-arrow">▾</span><span class="mt">${isDav?'网盘 WebDAV':'本地目录'}</span><span class="note">${esc(d.name||'')}</span></span>
+        ${d.last_status?`<span class="note" style="font-size:11.5px;color:${d.last_status.startsWith('连通正常')||d.last_status.startsWith('成功')?'#4ade80':(d.last_status.startsWith('连通失败')||d.last_status.startsWith('失败')?'#f87171':'var(--muted)')}">${esc(d.last_status)}</span>`:''}
+        <label class="note" style="display:flex;align-items:center;gap:4px;cursor:pointer"><input type="checkbox" ${d.enabled?'checked':''} onchange="_bkDests[${i}].enabled=this.checked">启用</label>
+        <span class="sp"></span>
+        <button class="btn danger sm" onclick="_bkDests.splice(${i},1);renderBkDests()">删除</button>
+      </div>
+      <div class="bk-dest-body">
+      <div class="bk-dest-row">
+        <div class="bk-field bk-name">
+          <label>名称</label>
+          <input class="bk-input" placeholder="${isDav?'如：115 网盘备份':'如：NAS 本地备份'}" value="${esc(d.name||'')}" onchange="_bkDests[${i}].name=this.value">
+        </div>
+      ${isDav?`
+        <div class="bk-field bk-target">
+          <label>WebDAV 地址</label>
+          <input class="bk-input" placeholder="如：https://example.com/dav/VirtualLibrary/" value="${esc(d.target||'')}" onchange="_bkDests[${i}].target=this.value">
+          <div class="hint">填 CD2 / 115 / 123 等网盘的 WebDAV 入口里备份文件夹的地址，快照会上传到这个文件夹。</div>
+        </div>
+      </div>
+      <div class="bk-2col">
+        <div class="bk-field">
+          <label>账号</label>
+          <input class="bk-input" placeholder="网盘登录账号" value="${esc(d.username||'')}" onchange="_bkDests[${i}].username=this.value">
+        </div>
+        <div class="bk-field">
+          <label>密码</label>
+          <input class="bk-input" type="password" placeholder="${d.has_password?'密码已存，留空不改':'网盘登录密码（或应用密码）'}" onchange="_bkDests[${i}].password=this.value">
+        </div>
+      </div>
+      <div class="hint" style="font-size:11.5px;color:var(--muted);margin-top:2px">密码加密存储、不回显；改完点下方「保存目的地」生效。</div>
+      `:`
+        <div class="bk-field bk-target">
+          <label>目录路径（容器内绝对路径）</label>
+          <input class="bk-input" placeholder="如：/data/backups2" value="${esc(d.target||'')}" onchange="_bkDests[${i}].target=this.value">
+          <div class="hint">宿主机目录需先在 compose 里挂载到这个路径，快照会复制到该目录；改完点下方「保存目的地」生效。</div>
+        </div>
+      </div>
+      `}
+      ${d.last_status?`<div class="note" style="margin-top:8px;color:${d.last_status.startsWith('连通正常')||d.last_status.startsWith('成功')?'#4ade80':(d.last_status.startsWith('连通失败')||d.last_status.startsWith('失败')?'#f87171':'var(--muted)')}">${esc(d.last_status)}</div>`:''}
+      </div>
+    </div>`;}).join('')||'<div class="note" style="margin-bottom:8px">暂无额外目的地（只备份到本地快照目录）。点下方按钮添加本地目录或网盘 WebDAV，可多处同时备份。</div>';
+}
+function addBkDest(type){window._bkDests=window._bkDests||[];_bkDests.push({id:'',name:type==='webdav'?'网盘':'本地',type,enabled:true,target:'',username:'',password:''});renderBkDests();}
+async function saveBkDests(){
+  const btn=document.getElementById('bkDestSaveBtn');
+  if(btn){btn.disabled=true;btn.textContent='保存并监测连通性…';}
+  try{
+    const r=await api('/api/v1/settings/backup',{method:'POST',body:JSON.stringify({
+      enabled:document.getElementById('bkEnabled').checked,
+      interval_hours:Number(document.getElementById('bkInterval').value)||24,
+      max_keep:Number(document.getElementById('bkMaxKeep').value)||3,
+      destinations:(window._bkDests||[]).map(d=>({id:d.id||'',name:d.name||'',type:d.type,enabled:!!d.enabled,target:d.target||'',username:d.username||'',password:d.password||''})),
+    })});
+    if(r){
+      document.getElementById('bkEnabled').checked=r.enabled!==false;document.getElementById('bkInterval').value=String(r.interval_hours);document.getElementById('bkMaxKeep').value=String(r.max_keep);window._bkPrev={enabled:r.enabled!==false,interval_hours:Number(r.interval_hours),max_keep:Number(r.max_keep)};window._bkSavedAt=Date.now();
+      // v2.4.91/92：已保存目的地默认折叠，保存成功后自动折叠（本地/WebDAV 都折叠）；
+      // 手动展开状态按目的地 id 记住，loadDashboard 重渲染后不乱跳。
+      window._bkExpandedIds=window._bkExpandedIds||new Set();
+      (r.destinations||[]).forEach(d=>{if(d.id)window._bkExpandedIds.delete(d.id);});
+      if(Array.isArray(r.destinations)){window._bkDests=r.destinations;renderBkDests();}
+    }
+    const _pr=(r&&r.probe_results)||[];
+    const _bad=_pr.filter(x=>x.ok===false),_ok=_pr.filter(x=>x.ok===true);
+    if(btn){btn.textContent=_bad.length?'保存成功·有目的地不通':'保存成功';btn.style.background=_bad.length?'#b45309':'#16a34a';setTimeout(()=>{btn.textContent='保存目的地';btn.style.background='';btn.disabled=false;},5000);}
+    toast(_bad.length?('备份目的地已保存，但不通：'+_bad.map(x=>x.name+'（'+x.detail+'）').join('；')):(_ok.length?'备份目的地已保存，连通正常':'备份目的地已保存'));await loadDashboard();
+  }catch(e){
+    if(btn){btn.textContent='保存失败';btn.style.background='#b91c1c';setTimeout(()=>{btn.textContent='保存目的地';btn.style.background='';btn.disabled=false;},5000);}
+    toast('备份目的地保存失败：'+(e.message||e));
+  }
+}
+async function importBackupFile(input){
+  const f=input.files&&input.files[0];input.value='';if(!f)return;
+  if(!confirm(`确认导入快照 ${f.name} 并增量恢复？（只增不减合并，不删除现有作品）`))return;
+  const fd=new FormData();fd.append('file',f);
+  const r=await fetch('/api/v1/backups/import',{method:'POST',body:fd});
+  const j=await r.json().catch(()=>({}));
+  if(!r.ok){toast('导入失败：'+(j.detail||r.status));return;}
+  const rs=j.restore||{};
+  toast(rs.ok?`导入恢复完成：新增 ${rs.created||0}、合并 ${rs.updated||0}`:'导入已存档，恢复结果：'+(rs.error||'未知'));
   await loadDashboard();await loadWorks();
 }
 async function toggleVms(){

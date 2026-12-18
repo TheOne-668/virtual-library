@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 import uuid
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import asc, desc, func, or_, select, text
@@ -178,7 +178,7 @@ from ...services.trakt_sync import (
     start_async_trakt_sync,
     start_server_device_poll,
 )
-from ...worker import export_portable_backup, list_backup_files, prune_old_backups, restore_portable_backup
+from ...worker import export_portable_backup, list_backup_files, restore_portable_backup
 from ...services import users as _users
 from ...models.schema import VlUser
 
@@ -222,10 +222,21 @@ class VirtualMediaSourceToggleReq(BaseModel):
     enabled: bool
 
 
+class BackupDestinationReq(BaseModel):
+    id: str = ""
+    name: str = ""
+    type: str = "local"
+    enabled: bool = True
+    target: str = ""
+    username: str = ""
+    password: str = ""  # 空=不改已存密码（加密存储，不回显）
+
+
 class BackupSettingsReq(BaseModel):
     enabled: bool
     interval_hours: int = Field(default=24, ge=1, le=720)
     max_keep: int = Field(default=3, ge=1, le=100)
+    destinations: Optional[List[BackupDestinationReq]] = None
 
 
 class FlagToggleReq(BaseModel):
@@ -1076,9 +1087,8 @@ def _dashboard_uncached(amode: str, request: Request):
                 defs = list(_region_children)
             kids = [{"key": k, "name": lb, "count": int(_child_counts[g].get(k, 0))}
                     for k, lb in defs if _child_counts[g].get(k, 0) > 0]
-            if int(top_map.get(g, 0)) > 0:
-                kids.insert(0, {"key": "recent", "name": "最近添加",
-                                "count": int(top_map.get(g, 0))})
+            # v2.4.81 哥哥定：Web 侧边栏不显示「最近添加」（Web 可直接看全部按入库排序）；
+            # 「最近添加」只保留在播放器合集模式（router.py TOP_REGION_DEFS / 午夜子片单）
             return kids
 
         top_categories = [{"name": g, "count": int(top_map.get(g, 0)),
@@ -4866,6 +4876,45 @@ def restore_backup(filename: str):
     return res
 
 
+@router.post("/backups/import", dependencies=[Depends(require_admin)])
+async def import_backup(file: UploadFile = File(...), restore: bool = True):
+    """导入备份恢复（v2.4.83）：上传 vl-assets-*.jsonl 快照，校验后存入备份目录并增量恢复。"""
+    import json as _json
+    name = (file.filename or "").split("/")[-1].split("\\")[-1]
+    if not name.lower().endswith(".jsonl"):
+        raise HTTPException(status_code=400, detail="只支持 .jsonl 便携快照文件")
+    data = await file.read()
+    if len(data) > 200 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="文件超过 200MB 上限")
+    if not data.strip():
+        raise HTTPException(status_code=400, detail="文件为空")
+    kinds = 0
+    for line in data.decode("utf-8", errors="strict").splitlines()[:50]:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = _json.loads(line)
+        except Exception:
+            raise HTTPException(status_code=400, detail="不是有效的 JSONL 快照")
+        if isinstance(obj, dict) and obj.get("kind") in ("work", "collection", "tombstone", "app_state"):
+            kinds += 1
+    if not kinds:
+        raise HTTPException(status_code=400, detail="未识别为 Virtual Library 便携快照")
+    config.BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", name)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    dest_name = f"vl-import-{ts}-{safe}"
+    (config.BACKUP_DIR / dest_name).write_bytes(data)
+    out = {"ok": True, "file": dest_name, "size_bytes": len(data)}
+    if restore:
+        res = restore_portable_backup(dest_name)
+        invalidate_all_read_caches(history=True)
+        out["restore"] = res
+        out["ok"] = bool(res.get("ok"))
+    return out
+
+
 @router.post("/settings/tmdb", dependencies=[Depends(require_admin)])
 def save_tmdb_settings(body: TmdbSettingsReq):
     with Session() as s:
@@ -5186,20 +5235,60 @@ def read_backup_settings():
 
 @router.post("/settings/backup", dependencies=[Depends(require_admin)])
 def save_backup_settings(body: BackupSettingsReq):
+    from ...db.session import normalize_backup_destinations
+    from ...services.provider_credentials import encrypt_password
     with Session() as s:
-        cur = get_backup_settings(s)
+        cur = get_backup_settings(s, public=False)
         cur["enabled"] = body.enabled
         cur["interval_hours"] = body.interval_hours
         cur["max_keep"] = body.max_keep
+        if body.destinations is not None:
+            old_by_id = {d["id"]: d for d in cur.get("destinations") or [] if d.get("id")}
+            dests = []
+            for d in body.destinations:
+                if d.type not in ("local", "webdav") or not d.target.strip():
+                    continue
+                did = d.id.strip() or uuid.uuid4().hex[:12]
+                enc = encrypt_password(d.password) if d.password else (old_by_id.get(did) or {}).get("password_enc", "")
+                dests.append({"id": did, "name": d.name.strip(), "type": d.type, "enabled": d.enabled,
+                              "target": d.target.strip(), "username": d.username.strip(), "password_enc": enc,
+                              "last_status": (old_by_id.get(did) or {}).get("last_status", ""),
+                              "last_at": (old_by_id.get(did) or {}).get("last_at")})
+            cur["destinations"] = normalize_backup_destinations(dests)
+            # v2.4.93：保存目的地后自动监测连通性，结果写回 last_status 供前端折叠卡显示通/不通原因
+            from ...worker import probe_backup_destination
+            from datetime import datetime as _dt, timezone as _tz
+            _now = _dt.now(_tz.utc).isoformat()
+            _probes = []
+            for _d in cur["destinations"]:
+                _r = probe_backup_destination(_d)
+                _probes.append(_r)
+                if _r.get("ok") is None:
+                    _d["last_status"] = "已停用，未监测"
+                elif _r.get("ok"):
+                    _d["last_status"] = "连通正常：" + _r["detail"]
+                else:
+                    _d["last_status"] = "连通失败：" + _r["detail"]
+                _d["last_at"] = _now
+            cur["last_probe_results"] = _probes
         s.merge(AppState(key="backup_settings", value=cur))
         s.commit()
-        prune_old_backups(body.max_keep)
-        return cur
+        # v2.4.87：保存设置绝不立即清理快照（曾因 max_keep=1 保存即删到只剩 1 份）；
+        # 清理只在生成新快照后执行（export_portable_backup 内 prune，手动/定时同路）。
+        # v2.4.91：保存后失效 dashboard 缓存，否则前端刷新拿旧目的地列表，
+        # 刚保存的 WebDAV/本地卡会消失或重渲染成展开状态。
+        invalidate_response_keys("dashboard:")
+        _out = get_backup_settings(s)
+        if body.destinations is not None:
+            _out["probe_results"] = cur.get("last_probe_results") or []
+        return _out
 
 
 @router.post("/backups/run", dependencies=[Depends(require_admin)])
 def run_backup_now():
     fp = export_portable_backup()
+    # v2.4.88：手动备份后失效 dashboard 缓存，否则快照列表/上次备份时间不刷新，看着像没效果
+    invalidate_response_keys("dashboard:")
     with Session() as s:
         return {"ok": True, "file": fp, "backup_settings": get_backup_settings(s)}
 

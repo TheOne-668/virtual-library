@@ -279,6 +279,16 @@ _name_probe_at = 0.0
 def _repair(session: Session, initial: BaseSource, base: BaseSource | None) -> bool:
     """存量补登记：初始源默认部数回填 + 基本盘未设置但向导 Emby 已配时自动登记。"""
     changed = False
+    # v2.4.82 哥哥定：初始源改名「初始源（内置）」（保留快照日期后缀）
+    if initial.name.startswith("初始源 ·"):
+        initial.name = "初始源（内置）" + initial.name[len("初始源"):]
+        changed = True
+    elif initial.name == "初始源":
+        initial.name = "初始源（内置）"
+        changed = True
+    if initial.name.startswith("初始源（内置） ·"):
+        initial.name = "初始源（内置）·" + initial.name[len("初始源（内置） ·"):]
+        changed = True
     cfg = dict(initial.config_json or {})
     if not cfg.get("default_count"):
         cfg["default_count"] = _member_count(session, initial)
@@ -340,7 +350,7 @@ def ensure_base_sources(session: Session) -> None:
         snap_date = str(bundled.get("snapshot_at") or "")[:10] or f"{now:%Y-%m-%d}"
         initial = BaseSource(
             source_key=INITIAL_KEY,
-            name=f"初始源 · {snap_date} 快照",
+            name=f"初始源（内置）· {snap_date} 快照",
             kind="initial_snapshot",
             role="initial",
             visible=True,
@@ -363,7 +373,7 @@ def ensure_base_sources(session: Session) -> None:
         work_ids = session.scalars(select(Work.work_id)).all()
         initial = BaseSource(
             source_key=INITIAL_KEY,
-            name=f"初始源 · {now:%Y-%m-%d} 快照",
+            name=f"初始源（内置）· {now:%Y-%m-%d} 快照",
             kind="initial_snapshot",
             role="initial",
             visible=True,

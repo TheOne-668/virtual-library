@@ -1,6 +1,7 @@
 """Virtual Library 后台 Worker：心跳 + 定时礼貌同步（有人播放自动让路）+ 定时全量 JSONL 资产备份。"""
 import json
 import os
+import shutil
 import signal
 import uuid
 import time
@@ -56,6 +57,138 @@ def prune_old_backups(max_keep: int = 3) -> int:
         except Exception:
             pass
     return removed
+
+
+def _prune_dir(d, max_keep: int) -> int:
+    from pathlib import Path as _P
+    files = sorted(_P(d).glob("vl-assets-*.jsonl"), key=lambda x: x.stat().st_mtime, reverse=True)
+    removed = 0
+    for old in files[max(1, int(max_keep or 3)):]:
+        try:
+            old.unlink(); removed += 1
+        except Exception:
+            pass
+    return removed
+
+
+def probe_backup_destination(d) -> dict:
+    """保存目的地后自动监测连通性（v2.4.93）：本地测目录可写，WebDAV 测读写。
+    返回 {id,name,ok,detail}；detail 为可直接显示的中文原因，不含密码。"""
+    import time as _t
+    from pathlib import Path as _P
+    name = d.get("name") or d.get("type") or "目的地"
+    t0 = _t.time()
+    def _ms():
+        return int((_t.time() - t0) * 1000)
+    try:
+        if not d.get("enabled", True):
+            return {"id": d.get("id"), "name": name, "ok": None, "detail": "已停用，未监测"}
+        if d.get("type") == "local":
+            dest_dir = _P(str(d.get("target") or ""))
+            if not dest_dir.is_absolute():
+                raise ValueError("须填容器内绝对路径（如 /data/backups2，需在 compose 挂载）")
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            probe_fp = dest_dir / ".vl-probe.txt"
+            probe_fp.write_text("vl probe", encoding="utf-8")
+            probe_fp.unlink(missing_ok=True)
+            return {"id": d.get("id"), "name": name, "ok": True,
+                    "detail": f"目录可写（{_ms()}ms）"}
+        if d.get("type") == "webdav":
+            import httpx
+            from .services.provider_credentials import decrypt_password
+            base = str(d.get("target") or "").rstrip("/")
+            if not base.startswith(("http://", "https://")):
+                raise ValueError("WebDAV 地址须以 http:// 或 https:// 开头")
+            auth = None
+            if d.get("username"):
+                pw = decrypt_password(d["password_enc"]) if d.get("password_enc") else ""
+                auth = (d["username"], pw)
+            # 先 PROPFIND 探活+鉴权，再 PUT 小文件验可写、DELETE 清理
+            try:
+                r = httpx.request("PROPFIND", base + "/", auth=auth,
+                                  headers={"Depth": "0"}, timeout=10)
+            except httpx.ConnectTimeout:
+                raise RuntimeError("连接超时：地址/端口不通，或 WebDAV 服务未开启")
+            except httpx.ConnectError as e:
+                msg = str(e)
+                if "SSL" in msg or "certificate" in msg.lower():
+                    raise RuntimeError("SSL 证书错误：多半是自签名证书，改用 http 地址或换有效证书")
+                raise RuntimeError("连不上：地址/端口不通，或 WebDAV 服务未开启")
+            except httpx.TimeoutException:
+                raise RuntimeError("请求超时：服务无响应")
+            if r.status_code == 401:
+                raise RuntimeError("账号或密码不对（HTTP 401）")
+            if r.status_code == 403:
+                raise RuntimeError("无权限访问该目录（HTTP 403）")
+            if r.status_code == 404:
+                raise RuntimeError("目录不存在（HTTP 404）：先在网盘里建好备份文件夹，或检查地址路径")
+            if r.status_code not in (200, 207, 301, 302, 405):
+                raise RuntimeError(f"WebDAV 探活失败 HTTP {r.status_code}")
+            probe_url = f"{base}/.vl-probe.txt"
+            pr = httpx.put(probe_url, content=b"vl probe", auth=auth, timeout=15)
+            if pr.status_code == 401:
+                raise RuntimeError("账号或密码不对（HTTP 401）")
+            if pr.status_code not in (200, 201, 204):
+                raise RuntimeError(f"目录不可写：上传探活文件失败 HTTP {pr.status_code}")
+            try:
+                httpx.request("DELETE", probe_url, auth=auth, timeout=10)
+            except Exception:
+                pass
+            return {"id": d.get("id"), "name": name, "ok": True,
+                    "detail": f"WebDAV 可读写（{_ms()}ms）"}
+        raise ValueError("未知目的地类型")
+    except Exception as e:
+        return {"id": d.get("id"), "name": name, "ok": False, "detail": str(e)[:300]}
+
+
+def distribute_backup(fp, destinations, max_keep: int = 3) -> list:
+    """把快照分发到各目的地（v2.4.83）：本地目录复制 / WebDAV 网盘 PUT。
+    单处失败不影响其他处；结果逐处记录。WebDAV 兼容 CD2/115/123 等网盘的 WebDAV 入口。"""
+    from pathlib import Path as _P
+    src = _P(fp)
+    results = []
+    for d in destinations or []:
+        if not d.get("enabled", True):
+            continue
+        name = d.get("name") or d.get("type")
+        try:
+            if d.get("type") == "local":
+                dest_dir = _P(str(d.get("target") or ""))
+                if not dest_dir.is_absolute():
+                    raise ValueError("本地目的地须填容器内绝对路径（如 /data/backups2，需在 compose 挂载）")
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dest_dir / src.name)
+                _prune_dir(dest_dir, max_keep)
+                results.append({"id": d.get("id"), "name": name, "ok": True, "detail": f"已复制到 {dest_dir}"})
+            elif d.get("type") == "webdav":
+                import httpx
+                from .services.provider_credentials import decrypt_password
+                base = str(d.get("target") or "").rstrip("/")
+                if not base.startswith(("http://", "https://")):
+                    raise ValueError("WebDAV 地址须以 http:// 或 https:// 开头")
+                auth = None
+                if d.get("username"):
+                    pw = decrypt_password(d["password_enc"]) if d.get("password_enc") else ""
+                    auth = (d["username"], pw)
+                url = f"{base}/{src.name}"
+                with src.open("rb") as fh:
+                    r = httpx.put(url, content=fh, auth=auth, timeout=120)
+                if r.status_code not in (200, 201, 204):
+                    raise RuntimeError(f"WebDAV 上传失败 HTTP {r.status_code}")
+                # 清理网盘旧快照（PROPFIND 列目录，失败不算备份失败）
+                try:
+                    pr = httpx.request("PROPFIND", base + "/", auth=auth, headers={"Depth": "1"}, timeout=30)
+                    names = sorted(set(__import__("re").findall(r"vl-assets-[0-9-]+\.jsonl", pr.text)), reverse=True)
+                    for old in names[max(1, int(max_keep or 3)):]:
+                        httpx.request("DELETE", f"{base}/{old}", auth=auth, timeout=30)
+                except Exception:
+                    pass
+                results.append({"id": d.get("id"), "name": name, "ok": True, "detail": "已上传 WebDAV 网盘"})
+            else:
+                continue
+        except Exception as e:
+            results.append({"id": d.get("id"), "name": name, "ok": False, "detail": str(e)[:300]})
+    return results
 
 
 def list_backup_files() -> list:
@@ -389,10 +522,18 @@ def export_portable_backup() -> str:
                         json.dumps({"kind": "app_state", "key": st_key, "value": st_val}, ensure_ascii=False) + "\n"
                     )
             os.replace(tmp_fp, fp)  # 原子落盘：半截文件不进备份列表、不占保留名额
-            cfg = get_backup_settings(s)
+            cfg = get_backup_settings(s, public=False)
             cfg["last_backup_at"] = datetime.now(timezone.utc).isoformat()
             cfg["last_backup_file"] = fp.name
             prune_old_backups(cfg.get("max_keep", 3))
+            results = distribute_backup(fp, cfg.get("destinations"), cfg.get("max_keep", 3))
+            cfg["last_results"] = results
+            by_id = {r.get("id"): r for r in results}
+            for d in cfg.get("destinations") or []:
+                r = by_id.get(d.get("id"))
+                if r:
+                    d["last_status"] = ("成功：" if r["ok"] else "失败：") + r["detail"]
+                    d["last_at"] = cfg["last_backup_at"]
             s.merge(AppState(key="backup_settings", value=cfg))
             s.commit()
     except BaseException:
