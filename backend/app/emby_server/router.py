@@ -246,17 +246,19 @@ TOP_GROUP_CONTAINER_KEYS = {
     "儿童片": "top_kids",
 }
 _REGION_BUCKETS = (
-    ("cn", "大陆"), ("hktw", "港台"), ("jp", "日本"),
-    ("kr", "韩国"), ("sea", "东南亚"), ("western", "欧美"), ("other", "其他"),
+    ("cn", "大陆"), ("hktw", "港台"), ("western", "欧美"),
+    ("kr", "韩国"), ("jp", "日本"), ("sea", "东南亚"), ("other", "其他"),
 )
+# v2.4.77 哥哥定：每个大类子片单最前加「最近添加」（与午夜统一），按入库时间倒序
+_RECENT_BUCKET = (("recent", "最近添加"),)
 TOP_REGION_DEFS = {
-    "电影": _REGION_BUCKETS + (("anim", "动画电影"),),
-    "电视剧": _REGION_BUCKETS,
-    "动漫": (("cn_anime", "国漫"), ("jp_anime", "日漫"), ("west_anime", "欧美动漫")),
-    "综艺": _REGION_BUCKETS,
-    "纪录片": _REGION_BUCKETS,
-    "演唱会": _REGION_BUCKETS,
-    "儿童片": _REGION_BUCKETS,
+    "电影": _RECENT_BUCKET + _REGION_BUCKETS + (("anim", "动画电影"),),
+    "电视剧": _RECENT_BUCKET + _REGION_BUCKETS,
+    "动漫": _RECENT_BUCKET + (("cn_anime", "国漫"), ("jp_anime", "日漫"), ("west_anime", "欧美动漫")),
+    "综艺": _RECENT_BUCKET + _REGION_BUCKETS,
+    "纪录片": _RECENT_BUCKET + _REGION_BUCKETS,
+    "演唱会": _RECENT_BUCKET + _REGION_BUCKETS,
+    "儿童片": _RECENT_BUCKET + _REGION_BUCKETS,
 }
 
 
@@ -275,9 +277,12 @@ def _top_group_works(session, dead: set, group: str, bucket: str = "") -> List[W
     rows = [
         w for w in _alive_works(session, dead)
         if category_top_group(w.primary_category or "", w.media_type) == group
-        and (not bucket or _top_region_bucket(group, w) == bucket)
+        and (not bucket or bucket == "recent" or _top_region_bucket(group, w) == bucket)
     ]
-    rows.sort(key=lambda w: w.last_seen_at or utcnow(), reverse=True)
+    if bucket == "recent":
+        rows.sort(key=lambda w: (w.created_at is not None, w.created_at), reverse=True)
+    else:
+        rows.sort(key=lambda w: w.last_seen_at or utcnow(), reverse=True)
     return rows
 
 
@@ -308,7 +313,8 @@ def _top_group_boxsets(session, server_id: str, dead: set, group: str) -> List[D
         out.append(_generic_boxset(
             _top_region_id(group, bucket), label, len(rows),
             _top_group_id(group), server_id,
-            overview=f"{group}地区子片单：{label}（含未入库；橙点=源池全无缺源）",
+            overview=(f"{group}全部作品按添加时间倒序，新入库的先看这里" if bucket == "recent"
+                      else f"{group}地区子片单：{label}（含未入库；橙点=源池全无缺源）"),
             sample_ids=[w.work_id.hex for w in rows[:4]]))
     return out
 
@@ -3046,8 +3052,11 @@ def _root_boxsets(
                 )
                 # v2.4.42：午夜「最近添加」是新子片单、不在已存编排里会被排到最后；
                 # 未被手动编排过时固定放合集首位，手动排过后尊重编排。
-                if parent_id == _cat_id("午夜剧场") and f"{MID_TIER_PREFIX}recent" not in list(ss.get("order") or []):
-                    items = sorted(items, key=lambda it: 0 if str(it["Id"]) == f"{MID_TIER_PREFIX}recent" else 1)
+                _recent_ids = {f"{MID_TIER_PREFIX}recent"} | {
+                    _top_region_id(g, "recent") for g in TOP_REGION_DEFS}
+                _pin = [i for i in _recent_ids if i not in list(ss.get("order") or [])]
+                if _pin:
+                    items = sorted(items, key=lambda it: 0 if str(it["Id"]) in _pin else 1)
             else:
                 items = raw_items
         if not include_hidden:

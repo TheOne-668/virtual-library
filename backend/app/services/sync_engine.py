@@ -281,10 +281,25 @@ def _find_or_create_work(
             work.overview = overview
         if rating is not None and work.rating is None:
             work.rating = rating
+        _meta_filled = False
         if genres and not work.genres:
-            work.genres = list(genres)
+            work.genres = list(genres); _meta_filled = True
         if origin_country and not work.origin_country:
-            work.origin_country = list(origin_country)
+            work.origin_country = list(origin_country); _meta_filled = True
+        if _meta_filled and not work.category_locked:
+            # 出品地/体裁后补齐时重算一级分类，避免入库时无出品地按中文原名误归华语后永久 stale
+            _cat, _src = classify_work(
+                media_type=work.media_type,
+                title=work.canonical_title or "",
+                genres=work.genres or [],
+                origin_country=work.origin_country or [],
+                original_title=work.original_title or work.canonical_title or "",
+                official_rating=str((work.meta_json or {}).get("official_rating") or ""),
+                is_erotic=(work.primary_category == "午夜剧场"
+                           or bool((work.meta_json or {}).get("source_midnight"))),
+            )
+            work.primary_category = _cat
+            work.category_source = _src
         if meta_json:
             merged_meta = dict(work.meta_json or {})
             for mk, mv in meta_json.items():

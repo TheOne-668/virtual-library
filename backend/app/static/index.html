@@ -2011,7 +2011,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
 <script>
 const CATS=['华语电影','日韩电影','欧美电影','动画电影','国产剧','日韩剧','欧美剧','国漫','日漫','欧美动漫','综艺','纪录片','儿童片','演唱会','午夜剧场','其他电影','其他剧集'];
 const TOP_CATS={'电影':['华语电影','欧美电影','日韩电影','动画电影','其他电影'],'电视剧':['国产剧','日韩剧','欧美剧','其他剧集'],'动漫':['国漫','日漫','欧美动漫'],'综艺':['综艺'],'纪录片':['纪录片'],'演唱会':['演唱会'],'儿童片':['儿童片'],'午夜剧场':['午夜剧场']};
-const REGION_CATS=['韩国','日本','港台','大陆','东南亚','欧美','其他'];
+const REGION_CATS=['大陆','港台','欧美','韩国','日本','东南亚','其他'];
 function catOptions(top,cur){return (TOP_CATS[top]||CATS).map(c=>`<option value="${c}" ${c===cur?'selected':''}>${c}</option>`).join('');}
 function onCatTopChange(){const top=document.getElementById('catTopSel').value;document.getElementById('catSel').innerHTML=catOptions(top,'');}
 const TOP_GROUPS=['电影','电视剧','动漫','综艺','纪录片','演唱会','儿童片','午夜剧场'];
@@ -2267,6 +2267,7 @@ function currentCatGroup(){
 }
 function catChildActive(g,k){
   if(state.tab!=='library')return false;
+  if(k==='recent')return state.category===g&&state.region==='recent';
   if(g==='动漫')return state.category===k;
   if(g==='午夜剧场')return state.category==='午夜剧场'&&state.midnightRegion===k;
   if(k==='anim')return state.category==='电影'&&state.onlyAnim;
@@ -2307,6 +2308,7 @@ function toggleCatNav(name){
   }
 }
 function goLibrarySub(group,key){
+  if(key==='recent'){goLibrary(group,true);state.region='recent';state.excludeAnim=false;state.page=1;updateNavActive();loadWorks();return;}
   if(group==='动漫'){goLibrary(key);return;}
   goLibrary(group,true);
   if(group==='午夜剧场')state.midnightRegion=key;
@@ -3349,7 +3351,7 @@ async function loadWorks(){
   }else if(isMidView){
     const tiers=[['','全部质感'],['art','艺术情色 (佳作)'],['adult','感官三级']];
     const mfs=[['all','全部'],['pinned','仅看置顶'],['rated','高分 ≥8'],['freq','常看 ≥2次']];
-    const mregs=[['','全部地区'],['韩国','韩国'],['日本','日本'],['港台','港台'],['大陆','大陆'],['东南亚','东南亚'],['欧美','欧美'],['其他','其他']];
+    const mregs=[['','全部地区'],['大陆','大陆'],['港台','港台'],['欧美','欧美'],['韩国','韩国'],['日本','日本'],['东南亚','东南亚'],['其他','其他']];
     rwPills.innerHTML=
       `<div class="rw-row">`+
       tiers.map(([k,lb])=>`<button class="rpill ${k==='art'?'gold':(k==='adult'?'pink':'')} ${state.midnightTier===k?'on':''}" onclick="setMidTier('${k}')">${lb}</button>`).join('')+
@@ -3362,7 +3364,7 @@ async function loadWorks(){
     if(rwAct)rwAct.innerHTML=`<button class="btn ghost sm" onclick="pickRandomRewatch()">随机抽一部</button>`;
     rwBar.classList.add('on');
   }else if(['电影','电视剧','动漫','综艺','纪录片','演唱会','儿童片'].includes(state.category)||(!state.category&&!state.collectionId&&!state.personName&&!state.smartPlaylistId)){
-    const regs=[['','全部地区'],['cn','大陆'],['hktw','港台'],['jp','日本'],['kr','韩国'],['sea','东南亚'],['western','欧美'],['other','其他']];
+    const regs=[['','全部地区'],['cn','大陆'],['hktw','港台'],['western','欧美'],['kr','韩国'],['jp','日本'],['sea','东南亚'],['other','其他']];
     const decs=[['','全部年代'],['2020s','2020s'],['2010s','2010s'],['2000s','2000s'],['1990s','90年代'],['classic','经典<90']];
     const hasFilter=!!(state.region||state.decade||state.qualityTier||state.only4k||state.onlyAnim||state.minRating);
     rwPills.innerHTML=

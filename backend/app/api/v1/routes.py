@@ -1047,8 +1047,8 @@ def _dashboard_uncached(amode: str, request: Request):
             top_map[tg] = top_map.get(tg, 0) + c_cnt
         # 智能媒体库二级（地区子片单，与播放器 TOP_REGION_DEFS 同口径；计数按 Web 点击筛选口径：
         # 电影动画电影跨地区单列、地区数不含动画电影，二级之和=一级；空地区不显示）
-        _region_children = (("cn", "大陆"), ("hktw", "港台"), ("jp", "日本"),
-                            ("kr", "韩国"), ("sea", "东南亚"), ("western", "欧美"), ("other", "其他"))
+        _region_children = (("cn", "大陆"), ("hktw", "港台"), ("western", "欧美"),
+                            ("kr", "韩国"), ("jp", "日本"), ("sea", "东南亚"), ("other", "其他"))
         _child_counts: Dict[str, Dict[str, int]] = {g: {} for g in PRIMARY_TOP_GROUPS}
         for w in all_mode_works:
             tg = category_top_group(w.primary_category or "", w.media_type)
@@ -1074,8 +1074,12 @@ def _dashboard_uncached(amode: str, request: Request):
                 defs = list(_region_children) + [("anim", "动画电影")]
             else:
                 defs = list(_region_children)
-            return [{"key": k, "name": lb, "count": int(_child_counts[g].get(k, 0))}
+            kids = [{"key": k, "name": lb, "count": int(_child_counts[g].get(k, 0))}
                     for k, lb in defs if _child_counts[g].get(k, 0) > 0]
+            if int(top_map.get(g, 0)) > 0:
+                kids.insert(0, {"key": "recent", "name": "最近添加",
+                                "count": int(top_map.get(g, 0))})
+            return kids
 
         top_categories = [{"name": g, "count": int(top_map.get(g, 0)),
                            "children": _children_for(g)}
@@ -1401,7 +1405,7 @@ def _list_works_uncached(
 
         if sp_rule_active is not None:
             all_rows = eval_smart_playlist_works(s, all_rows, sp_rule_active)
-        if region.strip():
+        if region.strip() and region.strip().lower() != "recent":
             rg = region.strip().lower()
             if rg == "west":
                 rg = "western"
@@ -1542,6 +1546,8 @@ def _list_works_uncached(
             all_rows.sort(key=lambda w: (_pin_k(w), _num_k(w.year, is_asc), _num_k(w.rating, False)))
         elif sort_by == "played":
             all_rows.sort(key=lambda w: (_pin_k(w), _dt_k(w.last_played_at, is_asc), -_dt_ts(w.last_seen_at)))
+        elif region.strip().lower() == "recent":
+            all_rows.sort(key=lambda w: (w.created_at is not None, w.created_at), reverse=True)
         elif sp_rule_active is None:
             all_rows.sort(key=lambda w: (_pin_k(w), _dt_k(w.last_seen_at, is_asc), _dt_k(w.created_at, is_asc)))
 
@@ -5324,8 +5330,8 @@ def _read_emby_views_uncached(adult_mode: str = ""):
             tg = category_top_group(c_name)
             top_counts[tg] = top_counts.get(tg, 0) + c_cnt
         top_descs = {
-            "电影": "一级大类 · 可平铺全部电影，或进库按大陆/港台/日本/韩国/东南亚/欧美/动画电影分子片单",
-            "电视剧": "一级大类 · 可平铺全部剧集，或进库按大陆/港台/日本/韩国/东南亚/欧美分子片单",
+            "电影": "一级大类 · 可平铺全部电影，或进库按大陆/港台/欧美/韩国/日本/东南亚/动画电影分子片单",
+            "电视剧": "一级大类 · 可平铺全部剧集，或进库按大陆/港台/欧美/韩国/日本/东南亚分子片单",
             "动漫": "一级大类 · 可平铺，或进库按国漫/日漫分子片单（只算国漫+日漫）",
             "综艺": "一级大类 · 可平铺，或进库按地区分子片单",
             "纪录片": "一级大类 · 可平铺，或进库按地区分子片单（电影与剧集统一归口）",

@@ -17,10 +17,10 @@ from .classifier import category_top_group, midnight_quality_tier, work_matches_
 REGION_LABELS = {
     "cn": "大陆",
     "hktw": "港台",
-    "jp": "日本",
-    "kr": "韩国",
-    "sea": "东南亚",
     "western": "欧美",
+    "kr": "韩国",
+    "jp": "日本",
+    "sea": "东南亚",
     "west": "欧美",
     "other": "其他地区",
 }

@@ -50,8 +50,9 @@ CATEGORY_COLLECTION_TYPE = {
 }
 
 _CN_REGIONS = {
-    "CN", "HK", "TW", "MO", "SG", "CHINA", "HONG KONG", "TAIWAN", "SINGAPORE",
-    "中国", "中国大陆", "中国香港", "中国台湾", "香港", "台湾", "大陆", "内地",
+    "CN", "HK", "TW", "MO", "CHINA", "HONG KONG", "TAIWAN",
+    "HONG KONG SAR CHINA", "MACAU SAR CHINA", "MACAO SAR CHINA",
+    "中国", "中国大陆", "中国香港", "中国台湾", "香港", "台湾", "澳门", "大陆", "内地",
 }
 _JP_REGIONS = {"JP", "JAPAN", "日本"}
 _KR_REGIONS = {"KR", "SOUTH KOREA", "KOREA", "韩国"}
@@ -88,14 +89,18 @@ def _infer_region(
 ) -> str:
     """推断作品语区：cn / jp / kr / western / unknown（完全不看 Emby 库名）。"""
     c_set = {str(c or "").strip().upper() for c in (origin_country or []) if c}
-    if c_set & _CN_REGIONS:
-        return "cn"
-    if c_set & _JP_REGIONS:
-        return "jp"
-    if c_set & _KR_REGIONS:
-        return "kr"
     if c_set:
-        return "western"
+        # 与 work_region_code 同口径（含合拍优先序），避免一级分类与地区子片单矛盾
+        code = _origin_region_code(c_set)
+        if code in ("cn", "hktw", "jp", "kr") and c_set & {"US", "USA", "UNITED STATES", "UNITED STATES OF AMERICA", "GB", "UK", "UNITED KINGDOM"}:
+            _ot = (original_title or "").strip()
+            if _ot and _RE_LATIN.search(_ot) and not (_RE_CJK.search(_ot) or _RE_HANGUL.search(_ot) or _RE_KANA.search(_ot)):
+                return "western"
+        if code in ("cn", "hktw"):
+            return "cn"
+        if code in ("jp", "kr", "western", "sea"):
+            return code
+        return "unknown"
 
     # 分级前缀辅助（如 KR-15, JP-G, HK-IIB）
     rat = (official_rating or "").strip().upper()
@@ -275,8 +280,11 @@ def format_quality_summary(width: int, height: int, source_type: str, dyn: str) 
     return " ".join(parts)
 
 
-# 午夜剧场地区子分类（老板 2026-12-15 定顺序：韩国/日本/港台/大陆/东南亚/欧美/其他，隔离）
-MIDNIGHT_SUBCATEGORIES: Tuple[str, ...] = ("韩国", "日本", "港台", "大陆", "东南亚", "欧美", "其他")
+# 地区子分类统一顺序（老板 2026-12-18 定：大陆/港台/欧美/韩国/日本/东南亚/其他）
+REGION_ORDER: Tuple[str, ...] = ("大陆", "港台", "欧美", "韩国", "日本", "东南亚", "其他")
+REGION_CODE_ORDER: Tuple[str, ...] = ("cn", "hktw", "western", "kr", "jp", "sea", "other")
+# 午夜剧场地区顺序（哥哥 2026-12-19 修正：东南亚放在欧美后面，只改午夜，其他大类保持统一序）
+MIDNIGHT_SUBCATEGORIES: Tuple[str, ...] = ("大陆", "港台", "韩国", "日本", "欧美", "东南亚", "其他")
 
 # 8 大标准一级形态分类（v2.0.0：Web 侧边栏与播放器首页 1:1 严格对齐，永不膨胀）
 PRIMARY_TOP_GROUPS: Tuple[str, ...] = (
@@ -314,7 +322,9 @@ def category_top_group(primary_category: str, media_type: str = "movie") -> str:
 
 
 _MAINLAND_CN = {"CN", "CHINA", "中国", "中国大陆", "大陆", "内地"}
-_HKTW_REGIONS = {"HK", "TW", "MO", "HONG KONG", "TAIWAN", "香港", "中国香港", "台湾", "中国台湾", "澳门"}
+_HKTW_REGIONS = {"HK", "TW", "MO", "HONG KONG", "TAIWAN", "MACAU", "MACAO",
+    "HONG KONG SAR CHINA", "MACAU SAR CHINA", "MACAO SAR CHINA", "TAIWAN, PROVINCE OF CHINA",
+    "香港", "中国香港", "台湾", "中国台湾", "澳门", "中国澳门"}
 _WESTERN_REGIONS = {
     "US", "USA", "GB", "UK", "CA", "AU", "NZ", "FR", "DE", "IT", "ES", "SE", "NO", "DK",
     "NL", "BE", "CH", "AT", "IE", "PL", "RU", "BR", "MX", "AR", "CZ", "HU", "FI", "PT",
@@ -325,6 +335,8 @@ _WESTERN_REGIONS = {
     "CZECH REPUBLIC", "CZECHIA", "HUNGARY", "FINLAND", "PORTUGAL", "GREECE",
     "ICELAND", "SOUTH AFRICA", "MONACO", "LUXEMBOURG", "CROATIA", "SERBIA",
     "ROMANIA", "BULGARIA", "UKRAINE", "ESTONIA", "LATVIA", "LITHUANIA",
+    "CL", "CO", "PE", "UY", "CHILE", "COLOMBIA", "PERU", "URUGUAY",
+    "SOVIET UNION", "CZECHOSLOVAKIA", "YUGOSLAVIA", "AE", "UNITED ARAB EMIRATES",
     "波兰", "美国", "英国", "法国", "德国", "意大利", "西班牙", "加拿大", "澳大利亚",
     "新西兰", "荷兰", "比利时", "瑞士", "奥地利", "爱尔兰", "俄罗斯", "巴西", "墨西哥",
     "阿根廷", "捷克", "匈牙利", "芬兰", "葡萄牙", "希腊", "冰岛", "南非", "瑞典",
@@ -340,8 +352,8 @@ _SEA_REGIONS = {
 
 
 REGION_CODE_LABELS = {
-    "cn": "大陆", "hktw": "港台", "jp": "日本", "kr": "韩国",
-    "sea": "东南亚", "western": "欧美", "other": "其他",
+    "cn": "大陆", "hktw": "港台", "western": "欧美", "kr": "韩国",
+    "jp": "日本", "sea": "东南亚", "other": "其他",
 }
 
 # 地区自动修复保护：已人工核实、且与 TMDB/Emby origin_country 明显冲突的作品。
@@ -451,6 +463,13 @@ def region_decision(work, midnight: bool = False) -> dict:
                     "source": "original_title_script",
                     "evidence": "原名含日文假名且 origin 无亚洲合拍地区",
                     "conflict": True}
+    if origin_code in ("cn", "hktw", "jp", "kr") and c_set & {"US", "USA", "UNITED STATES", "UNITED STATES OF AMERICA", "GB", "UK", "UNITED KINGDOM"}:
+        if original_title and _RE_LATIN.search(original_title) and not (
+                _RE_CJK.search(original_title) or _RE_HANGUL.search(original_title) or _RE_KANA.search(original_title)):
+            return {"code": "western", "origin_code": origin_code,
+                    "source": "coproduction_western_original",
+                    "evidence": "亚洲与美英合拍且原名无中日韩文字，按欧美片归类",
+                    "conflict": True}
     return {"code": origin_code, "origin_code": origin_code,
             "source": "origin_country" if c_set else "no_region_other",
             "evidence": "origin_country=" + (",".join(countries) if countries else "空"),
@@ -537,7 +556,7 @@ def midnight_subcategory(
     official_rating: str = "",
     work=None,
 ) -> str:
-    """午夜剧场作品按地区归入子分类：韩国/日本/港台/大陆/东南亚/欧美/其他。
+    """午夜剧场作品按地区归入子分类：大陆/港台/东南亚/韩国/日本/欧美/其他。
 
     与 work_region_code 同口径并共用地区自动修复保护：传 work 时按完整
     证据决策（覆盖表/简介强证据/原名强信号）；不传时只按 origin_country。
