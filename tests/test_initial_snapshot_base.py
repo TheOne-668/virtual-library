@@ -139,7 +139,7 @@ def test_wizard_complete_skips_emby_and_proxy_with_warnings():
     assert "基本盘 Emby 地址必填" not in src and "API Key 必填" not in src
     assert "海报墙与资源信息获取会受影响" in src
     assert "未配置网络代理" in src and "register_configured_emby_base" in src
-    html = (ROOT / "dist-release/build-tools/setup.html").read_text()
+    html = (ROOT / "backend/app/static/setup.html").read_text()
     assert "必填" not in html.split("连接基本盘 Emby")[1].split("</h2>")[0]
     assert "不强制填，可跳过" in html
     assert "海报墙与资源信息获取会受影响" in html  # Emby 没填提示
