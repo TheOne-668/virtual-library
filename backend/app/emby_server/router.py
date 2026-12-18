@@ -2477,18 +2477,18 @@ def _rated_work_ids(session, dead: set) -> List[uuid.UUID]:
 
 
 def _track_boxsets(session, server_id: str, dead: set) -> List[Dict[str, Any]]:
-    """追看一级合集二级：待观看 / 观看中 / 观看历史。"""
+    """追看一级合集二级：观看中 / 待观看 / 观看历史（2026-12-18 哥哥定序）。"""
     wq = _watch_queue(session)
     queued = bucket_ids(wq, "queued")
     watching = bucket_ids(wq, "watching")
     history = _history_work_ids(session, dead)
     return [
-        _generic_boxset(WATCHLIST_ID, "待观看", len(queued), TRACK_ROOT_ID, server_id,
-                        overview="订阅/收藏/想看/手动追踪且未开看",
-                        sample_ids=[w.hex for w in queued[:4]]),
         _generic_boxset(WATCHING_ID, "观看中", len(watching), TRACK_ROOT_ID, server_id,
                         overview="已开看未看完",
                         sample_ids=[w.hex for w in watching[:4]]),
+        _generic_boxset(WATCHLIST_ID, "待观看", len(queued), TRACK_ROOT_ID, server_id,
+                        overview="订阅/收藏/想看/手动追踪且未开看",
+                        sample_ids=[w.hex for w in queued[:4]]),
         _generic_boxset(HISTORY_ID, "观看历史", len(history), TRACK_ROOT_ID, server_id,
                         overview="有观看证据的作品按最近观看倒序",
                         sample_ids=[w.hex for w in history[:4]]),

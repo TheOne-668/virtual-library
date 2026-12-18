@@ -886,8 +886,8 @@ button.pvst-loading{opacity:.65;pointer-events:none}
         <span class="nav-right"><span class="nav-cnt" id="cntWatchGroup">0</span><svg class="fold-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg></span>
       </button>
       <div class="nav-sub closed" id="navSub-watch">
-        <button class="nav-btn" data-nav="待观看" onclick="goLibrary('待观看')"><span class="nav-left">待观看</span><span class="nav-cnt hi-blue" id="cntWatchlist">0</span></button>
         <button class="nav-btn" data-nav="观看中" onclick="goLibrary('观看中')"><span class="nav-left">观看中</span><span class="nav-cnt hi-blue" id="cntWatching">0</span></button>
+        <button class="nav-btn" data-nav="待观看" onclick="goLibrary('待观看')"><span class="nav-left">待观看</span><span class="nav-cnt hi-blue" id="cntWatchlist">0</span></button>
         <button class="nav-btn" data-nav="history" onclick="switchTab('history')"><span class="nav-left">观看历史</span></button>
       </div>
       <button class="nav-btn nav-group-head" data-nav="my" data-nav-group="my" aria-expanded="false" title="点一级展开/收起二级栏目" onclick="toggleNavGroup('my')">
@@ -2148,8 +2148,8 @@ function renderGroupTabs(){
   let html='';
   if(g==='watch'){
     html='<div class="rw-pills">'
-      +pill('待观看'+cnt(t?.watchlist),state.tab==='library'&&state.category==='待观看',"goLibrary('待观看')")
       +pill('观看中'+cnt(t?.watching),state.tab==='library'&&state.category==='观看中',"goLibrary('观看中')")
+      +pill('待观看'+cnt(t?.watchlist),state.tab==='library'&&state.category==='待观看',"goLibrary('待观看')")
       +pill('观看历史',state.tab==='history',"switchTab('history')")+'</div>';
   }else if(g==='my'){
     const favOn=(state.tab==='library'&&state.category==='影视收藏')||state.tab==='persons';
@@ -2240,7 +2240,7 @@ function toggleNavGroup(g){
     }
   }
   if(wasClosed&&currentNavGroup()!==g){
-    if(g==='watch')goLibrary('待观看');
+    if(g==='watch')goLibrary('观看中');
     else if(g==='my')goLibrary('影视收藏');
     else if(g==='settings')switchTab('center');
   }

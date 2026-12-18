@@ -1037,7 +1037,7 @@ def _dashboard_uncached(amode: str, request: Request):
         for w in all_mode_works:
             cname = str(w.primary_category or "未分类")
             cat_map[cname] = cat_map.get(cname, 0) + 1
-        categories = [{"name": "待观看", "count": int(watchlist)}, {"name": "观看中", "count": int(watching_cnt)}] + [
+        categories = [{"name": "观看中", "count": int(watching_cnt)}, {"name": "待观看", "count": int(watchlist)}] + [
             {"name": c, "count": cat_map[c]} for c in STANDARD_CATEGORIES if c in cat_map
         ]
         # 8 大一级形态分类聚合计数（与播放器首页 1:1 对齐）
@@ -5292,7 +5292,7 @@ def _read_emby_views_uncached(adult_mode: str = ""):
             "sub_count": int(track_sub_cnt),
             "display_mode": track_dm, "supports_dual_mode": True, "sublist_key": "track",
             "is_promoted": False, "promoted_id": "",
-            "desc": "一级菜单 · 合集内含待观看 / 观看中 / 观看历史，可平铺或任一二级升为主映射",
+            "desc": "一级菜单 · 合集内含观看中 / 待观看 / 观看历史，可平铺或任一二级升为主映射",
         },
         {
             "name": "我的", "kind": "片单合集" if mine_dm == "boxsets" else "一级主库",
