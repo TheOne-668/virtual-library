@@ -117,7 +117,9 @@ from ..services.stream_resolver import (
     provider_credentials_for_stream,
     register_proxy_url,
     resolve_streams_for_work,
+    route_mode_for_url,
 )
+from ..services import route_policy as _route
 
 router = APIRouter()
 
@@ -940,10 +942,10 @@ def _request_base_url(request: Optional[Request]) -> str:
     """按播放器实际连接的 Host 动态拼服务器地址（局域网/Tailscale 都对，
     不再写死 127.0.0.1 让播放器把链接拼到自己身上）。"""
     if request is None:
-        return f"http://{config.MOUNT_LAN_HOST}" if config.MOUNT_LAN_HOST else "http://localhost:18097"
+        return "http://192.168.1.10:18097"
     host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
     if not host or not _HOST_RE.match(host):
-        host = request.url.netloc or config.MOUNT_LAN_HOST or "localhost:18097"
+        host = request.url.netloc or "192.168.1.10:18097"
     scheme = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip().lower()
     if scheme not in ("http", "https"):
         scheme = "http"
@@ -3747,7 +3749,7 @@ def list_items(
                             ms = None
                             if resolve_ids:
                                 try:
-                                    resolved = resolve_streams_for_work(s, w, episode=ep).get("streams") or []
+                                    resolved = resolve_streams_for_work(s, w, episode=ep, on_demand=True).get("streams") or []
                                     ms = build_emby_media_sources(raw_id, resolved, limit=5) if resolved else None
                                 except Exception:
                                     ms = None
@@ -3761,7 +3763,7 @@ def list_items(
                         ms = None
                         if resolve_ids and w.media_type == "movie":
                             try:
-                                resolved = resolve_streams_for_work(s, w, episode=None).get("streams") or []
+                                resolved = resolve_streams_for_work(s, w, episode=None, on_demand=True).get("streams") or []
                                 ms = build_emby_media_sources(raw_id, resolved, limit=5) if resolved else None
                             except Exception:
                                 ms = None
@@ -4188,7 +4190,7 @@ def get_item_detail(item_id: str, user_id: str = EMBY_USER_ID):
             ms = None
             if vms:
                 try:
-                    resolved = resolve_streams_for_work(s, w, episode=ep).get("streams") or []
+                    resolved = resolve_streams_for_work(s, w, episode=ep, on_demand=True).get("streams") or []
                     ms = build_emby_media_sources(f"ep_{ep.episode_id.hex}", resolved, limit=5) if resolved else None
                 except Exception:
                     ms = None
@@ -4211,7 +4213,7 @@ def get_item_detail(item_id: str, user_id: str = EMBY_USER_ID):
         ms = None
         if vms and w.media_type == "movie":
             try:
-                resolved = resolve_streams_for_work(s, w, episode=None).get("streams") or []
+                resolved = resolve_streams_for_work(s, w, episode=None, on_demand=True).get("streams") or []
                 ms = build_emby_media_sources(w.work_id.hex, resolved, limit=5) if resolved else None
             except Exception:
                 ms = None
@@ -5281,7 +5283,7 @@ async def playback_info(request: Request, item_id: str, user_id: str = EMBY_USER
                     ep = _representative_episode(s, w)
                 try:
                     resolved = resolve_streams_for_work(
-                        s, w, episode=ep, client_identity=client_identity
+                        s, w, episode=ep, client_identity=client_identity, on_demand=True
                     ).get("streams") or []
                 except Exception:
                     resolved = []
@@ -5431,14 +5433,51 @@ async def _proxy_upstream(
         url = upstream_url
         if "{host}" in url:
             req_host = (request.headers.get("host") or request.url.hostname or "").split(":", 1)[0].strip()
-            url = url.replace("{host}", req_host or (config.MOUNT_LAN_HOST.rsplit(":",1)[0] if config.MOUNT_LAN_HOST else "localhost"))
-        client = httpx.AsyncClient(timeout=_PROXY_TIMEOUT, follow_redirects=True)
-        try:
-            req = client.build_request(method, url, headers=headers)
-            resp = await client.send(req, stream=True)
-        except Exception:
-            await client.aclose()
-            last_status = 502
+            url = url.replace("{host}", req_host or "192.168.1.10")
+        # 每线代理规则（v2.4.69）：按线路 URL 匹配 route_mode，默认直连；
+        # transport 错误或 GET/HEAD 502/503/504 切另一路，冷却期走备用、
+        # 到期探优先路径自动切回（状态机见 route_policy）。
+        _mode, _rkey = route_mode_for_url(url)
+        _order = _route.attempt_order(_mode, url, _rkey)
+        if "proxy" in _order and not _route.proxy_url_for(url):
+            _order = [r for r in _order if r != "proxy"] or ["direct"]
+            if _mode == "proxy":
+                last_status = 502
+                continue  # 只走代理但未配置代理：不静默直连，切下一候选
+        _attempts = []
+        resp = None
+        client = None
+        for _idx, _rt in enumerate(_order):
+            _has_next = _idx + 1 < len(_order)
+            _proxy = _route.proxy_url_for(url) if _rt == "proxy" else None
+            client = httpx.AsyncClient(timeout=_PROXY_TIMEOUT, follow_redirects=True,
+                                       trust_env=False, proxy=_proxy)
+            try:
+                req = client.build_request(method, url, headers=headers)
+                resp = await client.send(req, stream=True)
+            except Exception:
+                await client.aclose()
+                client = None
+                resp = None
+                _attempts.append((_rt, False))
+                last_status = 502
+                if _has_next:
+                    continue
+                break
+            if method in ("GET", "HEAD") and resp.status_code in _route.FALLBACK_STATUS and _has_next:
+                _attempts.append((_rt, False))
+                last_status = resp.status_code
+                await resp.aclose()
+                await client.aclose()
+                client = None
+                resp = None
+                continue
+            _attempts.append((_rt, not (method in ("GET", "HEAD")
+                                        and resp.status_code in _route.FALLBACK_STATUS)))
+            break
+        if _attempts:
+            _route.record_attempt_result(_mode, url, _rkey, _attempts)
+        if resp is None or client is None:
             continue
         # 401/403（供源授权失效）与 404/410/5xx 一样切下一条候选（v2.4.50）：
         # 原样透传会让播放器空转，且不抛异常会断掉上层自愈重查链。
@@ -5559,7 +5598,7 @@ async def video_stream(request: Request, item_id: str, ext: str = "mkv",
         if not target_url:
             raise HTTPException(status_code=404, detail="stream url unavailable")
         if "{host}" in target_url:
-            target_url = target_url.replace("{host}", req_host or (config.MOUNT_LAN_HOST.rsplit(":",1)[0] if config.MOUNT_LAN_HOST else "localhost"))
+            target_url = target_url.replace("{host}", req_host or "192.168.1.10")
         # 本地归档源服务端地址（host.docker.internal/localhost）播放器不可达：
         # 302 时换成播放器实际连接的主机（局域网/Tailscale IP），端口保留上游端口。
         _parts = urllib.parse.urlparse(target_url)

@@ -20,15 +20,15 @@ from app.services.stream_resolver import (
 
 def test_line_name_is_plain_server_name():
     src = Source(kind="emby", name="基本盘 Emby",
-                 config_json={"server_name": "HomeEmby（New）"})
-    assert line_source_name(src) == "HomeEmby（New）"
+                 config_json={"server_name": "TheOne（New）"})
+    assert line_source_name(src) == "TheOne（New）"
     # 设置页口径不变
-    assert display_source_name(src) == "基本盘 Emby（HomeEmby（New））"
+    assert display_source_name(src) == "基本盘 Emby（TheOne（New））"
 
 
 def test_line_name_custom_wins_and_fallbacks():
     src = Source(kind="emby", name="基本盘 Emby",
-                 config_json={"server_name": "HomeEmby（New）", "display_name": "家里主线"})
+                 config_json={"server_name": "TheOne（New）", "display_name": "家里主线"})
     assert line_source_name(src) == "家里主线"
     assert line_source_name(Source(kind="emby_provider", name="公益服A", config_json={})) == "公益服A"
     assert line_source_name(Source(kind="emby", name="基本盘 Emby", config_json={})) == "基本盘 Emby"
@@ -36,10 +36,10 @@ def test_line_name_custom_wins_and_fallbacks():
 
 
 def test_plain_cleaning_old_cached_names():
-    assert plain_line_source_name("基本盘 Emby（HomeEmby（New））") == "HomeEmby（New）"
-    assert plain_line_source_name("[基本盘 Emby (HomeEmby (New))]") == "HomeEmby (New)"
+    assert plain_line_source_name("基本盘 Emby（TheOne（New））") == "TheOne（New）"
+    assert plain_line_source_name("[基本盘 Emby (TheOne (New))]") == "TheOne (New)"
     assert plain_line_source_name("[公益服A]") == "公益服A"
-    assert plain_line_source_name("HomeEmby（New）") == "HomeEmby（New）"
+    assert plain_line_source_name("TheOne（New）") == "TheOne（New）"
     assert plain_line_source_name("") == ""
 
 
@@ -49,26 +49,26 @@ def test_local_display_no_brackets_no_base_prefix():
         height=2160, dynamic_range="DV", source_type="", video_codec="HEVC",
         size_bytes=int(28.8 * 1024 ** 3), bitrate=29_400_000,
     )
-    display = local_resource_display_name("基本盘 Emby（HomeEmby（New））", rv)
-    assert display.startswith("HomeEmby（New） · 2160p")
+    display = local_resource_display_name("基本盘 Emby（TheOne（New））", rv)
+    assert display.startswith("TheOne（New） · 2160p")
     assert "基本盘" not in display
     assert not display.startswith("[")
     path = media_source_display_path(display, "mkv")
-    assert path.startswith("/virtual/HomeEmby（New） · 2160p")
+    assert path.startswith("/virtual/TheOne（New） · 2160p")
 
 
 def test_aggregate_stream_display_no_brackets():
     streams = [{
         "stream_key": "pvs_plain", "source_id": "x",
-        "source_name": "基本盘 Emby（HomeEmby（New））",
+        "source_name": "基本盘 Emby（TheOne（New））",
         "line_note": "", "quality_label": "2160p DV HEVC",
         "size_bytes": int(28.8 * 1024 ** 3), "bitrate": 29_400_000,
         "file_name": "movie.mkv", "container": "mkv",
     }]
     _annotate_stream_display(streams, "")
-    assert streams[0]["source_name"] == "HomeEmby（New）"
-    assert streams[0]["display_name"].startswith("HomeEmby（New） · 2160p")
+    assert streams[0]["source_name"] == "TheOne（New）"
+    assert streams[0]["display_name"].startswith("TheOne（New） · 2160p")
     assert "基本盘" not in streams[0]["display_name"]
     ms = build_emby_media_sources("item1", streams)
-    assert ms[0]["Name"].startswith("HomeEmby（New） ·")
-    assert ms[0]["Path"].startswith("/virtual/HomeEmby（New） ·")
+    assert ms[0]["Name"].startswith("TheOne（New） ·")
+    assert ms[0]["Path"].startswith("/virtual/TheOne（New） ·")

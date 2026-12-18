@@ -19,13 +19,14 @@ from .db.session import (
     get_emby_views_settings,
     get_favorite_persons,
     get_provider_settings,
+    get_sync_policy_settings,
     get_smart_playlists,
     init_db,
 )
 from .models.schema import AppState, Collection, CollectionItem, Source, Tombstone, Work
 from .services.mp_sync import sync_mp_subscriptions
 from .services.runtime_config import apply_runtime_config
-from .services.stream_resolver import run_targeted_watch_probe
+from .services.stream_resolver import run_targeted_watch_probe, run_today_airing_probe
 from .services.sync_engine import batch_intake_items, sync_emby_favorites_source, sync_emby_source
 from .services.trakt_sync import effective_trakt_credentials, get_trakt_settings_raw, sync_trakt_account
 
@@ -526,6 +527,26 @@ def main() -> None:
                   if (time.time() - last_wt) >= wt_hours * 3600:
                       with Session() as s:
                           run_targeted_watch_probe(s, max_items=60, force=False)
+          except Exception:
+              pass
+
+          # 今日播出优先巡检（v2.4.57 定稿）：默认每 6 小时一轮（一天 4 次）小批量查新集；
+          # 普通活跃盯源默认每周一轮（watch_interval_hours=168），点开详情/播放按需单独询问。
+          try:
+              with Session() as s:
+                  sp = get_sync_policy_settings(s)
+              td_hours = int(sp.get("today_watch_interval_hours") or 0)
+              if td_hours > 0:
+                  last_td = 0.0
+                  if sp.get("last_today_watch_probe_at"):
+                      try:
+                          last_td = datetime.fromisoformat(str(sp["last_today_watch_probe_at"]).replace("Z", "+00:00")).timestamp()
+                      except Exception:
+                          last_td = 0.0
+                  if (time.time() - last_td) >= td_hours * 3600:
+                      with Session() as s:
+                          run_today_airing_probe(s, max_items=30,
+                                                 fresh_skip_hours=max(0.5, min(4.0, td_hours - 1)) if td_hours > 1 else 0.5)
           except Exception:
               pass
 

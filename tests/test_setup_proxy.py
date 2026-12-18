@@ -14,7 +14,7 @@ def test_norm_proxy():
             _norm_proxy(bad, "HTTP 代理")
 
 def test_wizard_proxy_step_before_tmdb():
-    s = (ROOT / "backend/app/static/setup.html").read_text()
+    s = (ROOT / "dist-release/build-tools/setup.html").read_text()
     assert "'部署检查','网络代理','连 Emby'" in s
     assert s.index("网络代理") < s.index("TMDB API Key")
     assert "/api/v1/setup/test-proxy" in s

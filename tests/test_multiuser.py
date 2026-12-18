@@ -86,10 +86,10 @@ def test_rate_limit():
 
 def test_three_tier_roles():
     s = _session()
-    legacy = VlUser(username="owner", password_hash="", role="admin", enabled=True)
+    legacy = VlUser(username="TheOne", password_hash="", role="admin", enabled=True)
     s.add(legacy); s.commit()
     sup = users.ensure_admin(s); s.commit()
-    assert sup.role == "super_admin" and sup.username == "owner"
+    assert sup.role == "super_admin" and sup.username == "TheOne"
     assert users.ensure_admin(s).user_id == sup.user_id
     adm = VlUser(username="bob", password_hash=users.hash_password("secret1"), role="admin", enabled=True)
     usr = VlUser(username="carol", password_hash=users.hash_password("secret1"), role="user", enabled=True)
@@ -108,10 +108,10 @@ def test_super_rename_password_keeps_identity():
     s = _session()
     sup = users.ensure_admin(s); s.commit()
     uid = sup.user_id
-    users.sync_super_identity(s, username="BossExample", password="secret9"); s.commit()
-    assert sup.user_id == uid and sup.username == "BossExample" and sup.display_name == "BossExample"
-    assert users.authenticate(s, "bossexample", "secret9") is not None
-    assert users.authenticate(s, "owner", "secret9") is None
+    users.sync_super_identity(s, username="Boss668", password="secret9"); s.commit()
+    assert sup.user_id == uid and sup.username == "Boss668" and sup.display_name == "Boss668"
+    assert users.authenticate(s, "boss668", "secret9") is not None
+    assert users.authenticate(s, "TheOne", "secret9") is None
     other = VlUser(username="alice2", password_hash=users.hash_password("secret1"), role="user", enabled=True)
     s.add(other); s.commit()
     try:
@@ -121,8 +121,7 @@ def test_super_rename_password_keeps_identity():
         s.rollback()
     users.sync_super_identity(s, password=""); s.commit()
     assert not sup.password_hash
-    assert users.authenticate(s, "BossExample", "") is not None
-
+    assert users.authenticate(s, "Boss668", "") is not None
 
 def test_smart_playlist_only_favorite_is_per_user():
     """智能片单 only_favorite 判个人化后的 is_favorite：普通用户只命中自己

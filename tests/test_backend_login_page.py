@@ -53,12 +53,12 @@ def test_middleware_password_required_vs_auto_enter():
         mw = UserContextMiddleware(inner)
         mw._admin = lambda: {
             "user_id": "00000000-0000-0000-0000-000000000001",
-            "username": "owner", "display_name": "owner",
+            "username": "TheOne", "display_name": "TheOne",
             "role": "super_admin", "enabled": True,
             "has_password": has_password,
         }
         scope = {"type": "http", "method": "GET", "path": "/api/v1/auth/me",
-                 "headers": [], "client": ("192.168.1.50", 12345),
+                 "headers": [], "client": ("192.168.31.50", 12345),
                  "query_string": b"", "scheme": "http", "server": ("test", 80)}
 
         async def receive():
@@ -77,7 +77,7 @@ def test_middleware_password_required_vs_auto_enter():
     assert locked["vl_super_has_password"] is True
 
     opened = asyncio.run(run(False))
-    assert opened["vl_user"]["username"] == "owner"
+    assert opened["vl_user"]["username"] == "TheOne"
     assert opened["vl_auth_source"] == "trusted_super"
     assert opened["vl_trusted_super_available"] is True
     assert opened["vl_super_has_password"] is False
@@ -92,7 +92,7 @@ def test_security_trusted_network_alone_not_enough():
 
     def req(available):
         return Request({"type": "http", "method": "GET", "path": "/",
-                        "headers": [], "client": ("192.168.1.50", 12345),
+                        "headers": [], "client": ("192.168.31.50", 12345),
                         "query_string": b"", "scheme": "http",
                         "server": ("test", 80),
                         "vl_auth_ok": False,

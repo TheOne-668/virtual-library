@@ -1020,6 +1020,9 @@ def sync_emby_favorites_source(source_id: str) -> Dict[str, Any]:
             return {"ok": False, "error": "source not found"}
         cfg = dict(src.config_json or {})
         host = (src.base_url or "").strip()
+        from .stream_resolver import line_mode_for_base, line_route_key
+        _route_mode = line_mode_for_base(src, host)
+        _route_key = line_route_key(str(sid), host)
         token = str(cfg.get("access_token") or "").strip()
         uid = str(cfg.get("user_id") or "").strip()
         sname = src.name
@@ -1027,15 +1030,28 @@ def sync_emby_favorites_source(source_id: str) -> Dict[str, Any]:
     if not host or not token or not uid:
         return {"ok": False, "error": "外部 Emby 源缺少连接凭据"}
 
-    conn = EmbyConnector(host=host, apikey=token, timeout=30.0)
+    conn = EmbyConnector(host=host, apikey=token, timeout=30.0, route_mode=_route_mode, route_key=_route_key)
     created = 0
     updated = 0
     skipped = 0
     try:
-        items = conn.fetch_user_favorites(
-            uid,
-            fields="ProviderIds,Overview,Genres,ProductionLocations,CommunityRating,CriticRating,OfficialRating,RunTimeTicks,PremiereDate,ProductionYear,EndDate,Status,OriginalTitle,Studios,People,Taglines",
-        )
+        _fav_fields = "ProviderIds,Overview,Genres,ProductionLocations,CommunityRating,CriticRating,OfficialRating,RunTimeTicks,PremiereDate,ProductionYear,EndDate,Status,OriginalTitle,Studios,People,Taglines"
+        try:
+            items = conn.fetch_user_favorites(uid, fields=_fav_fields)
+        except Exception as _exc:
+            _code = getattr(getattr(_exc, "response", None), "status_code", None)
+            if _code not in (401, 403):
+                raise
+            # v2.4.54 已存密码自动重登一次，成功换新 token 重拉收藏
+            from .provider_credentials import auto_relogin_on_auth
+
+            _res = auto_relogin_on_auth(str(sid), failed_token=token)
+            if not (_res and _res.get("token")):
+                raise
+            conn.close()
+            conn = EmbyConnector(host=host, apikey=str(_res["token"]), timeout=30.0, route_mode=_route_mode, route_key=_route_key)
+            uid = str(_res.get("user_id") or uid)
+            items = conn.fetch_user_favorites(uid, fields=_fav_fields)
         with Session() as s:
             src = s.get(Source, sid)
             dead_works = set(
@@ -1217,3 +1233,292 @@ def start_async_sync(source_name: str = config.SOURCE_NAME, source_id: Optional[
     t = threading.Thread(target=_runner, daemon=True, name="vl-async-sync")
     t.start()
     return {"started": True, "running": True, "source": source_name}
+
+
+# ---------------------------------------------------------------------------
+# Emby 事件通知即时增量（v2.4.55，哥哥定：基本盘 24h 全量兜底 + webhook 即时增量）
+# Emby Webhooks 插件 library.new / library.deleted → POST /api/v1/emby-webhook
+# 防抖合并（默认 20 秒窗口）→ 只拉事件条目本身 upsert，绝不全量扫库；
+# 失败自动重试 3 次（10s/30s 退避），最终失败留审计，24h 全量兜底补齐。
+# 铁律不变：deleted 只标记资源疑似缺失，绝不删除 Work/Episode。
+# ---------------------------------------------------------------------------
+
+_WEBHOOK_LOCK = threading.Lock()
+_WEBHOOK_PENDING: Dict[str, str] = {}  # item_id -> event
+_WEBHOOK_TIMER: Optional[threading.Timer] = None
+_WEBHOOK_LAST: Dict[str, Any] = {}
+
+
+def _webhook_debounce_seconds() -> float:
+    try:
+        return max(1.0, float(getattr(config, "EMBY_WEBHOOK_DEBOUNCE_SECONDS", 20) or 20))
+    except Exception:
+        return 20.0
+
+
+def schedule_emby_webhook_sync(item_ids: List[str], event: str) -> Dict[str, Any]:
+    """防抖合并入口：窗口内多事件合并成一批，只跑一次增量。"""
+    global _WEBHOOK_TIMER
+    ids = [str(i).strip() for i in (item_ids or []) if str(i).strip()]
+    with _WEBHOOK_LOCK:
+        for i in ids:
+            _WEBHOOK_PENDING[i] = event or "library.new"
+        pending = len(_WEBHOOK_PENDING)
+        if _WEBHOOK_TIMER is None:
+            _WEBHOOK_TIMER = threading.Timer(_webhook_debounce_seconds(), _run_webhook_batch)
+            _WEBHOOK_TIMER.daemon = True
+            _WEBHOOK_TIMER.start()
+    return {"ok": True, "accepted": True, "queued": len(ids), "pending": pending,
+            "debounce_seconds": _webhook_debounce_seconds()}
+
+
+def _run_webhook_batch() -> None:
+    global _WEBHOOK_TIMER
+    with _WEBHOOK_LOCK:
+        batch = dict(_WEBHOOK_PENDING)
+        _WEBHOOK_PENDING.clear()
+        _WEBHOOK_TIMER = None
+    if not batch:
+        return
+    last_err = ""
+    for attempt, delay in enumerate((0, 10, 30)):
+        if delay:
+            time.sleep(delay)
+        try:
+            res = sync_emby_items_incremental(batch)
+            with _WEBHOOK_LOCK:
+                _WEBHOOK_LAST.update({"at": utcnow().isoformat(), "ok": True,
+                                      "attempts": attempt + 1, "result": res})
+            return
+        except Exception as exc:  # noqa: BLE001
+            last_err = f"{type(exc).__name__}: {exc}"
+    with _WEBHOOK_LOCK:
+        _WEBHOOK_LAST.update({"at": utcnow().isoformat(), "ok": False,
+                              "attempts": 3, "error": last_err, "items": len(batch)})
+    try:
+        with Session() as s:
+            s.add(AuditEvent(kind="emby_webhook_failed", actor="webhook",
+                             detail={"items": len(batch), "error": last_err[:500]}))
+            s.commit()
+    except Exception:
+        pass
+
+
+def emby_webhook_status() -> Dict[str, Any]:
+    with _WEBHOOK_LOCK:
+        return {"pending": len(_WEBHOOK_PENDING), "last": dict(_WEBHOOK_LAST)}
+
+
+_ITEM_FIELDS = (
+    "ProviderIds,MediaSources,Path,DateCreated,Overview,CommunityRating,CriticRating,"
+    "OfficialRating,Taglines,Studios,People,PremiereDate,ProductionYear,EndDate,Status,"
+    "RunTimeTicks,Genres,ProductionLocations,OriginalTitle,Width,Height,SeriesId,"
+    "ParentIndexNumber,IndexNumber,AirDays,AirTime"
+)
+
+
+def _fetch_emby_item(conn: EmbyConnector, uid: str, item_id: str) -> Optional[Dict[str, Any]]:
+    path = f"/Users/{uid}/Items/{item_id}" if uid else f"/Items/{item_id}"
+    try:
+        data = conn.get(path, Fields=_ITEM_FIELDS)
+    except Exception:
+        return None
+    return data if isinstance(data, dict) and data.get("Id") else None
+
+
+def _match_source_library(s, source_id, libs: List[Dict[str, Any]], item: Dict[str, Any]):
+    """按条目 Path 前缀匹配 VirtualFolders Locations，找不到返回 None（列可空）。"""
+    path = str(item.get("Path") or "")
+    best = None
+    for lib in libs or []:
+        for loc in lib.get("Locations") or []:
+            loc = str(loc or "").rstrip("/")
+            if loc and path.startswith(loc) and (best is None or len(loc) > best[0]):
+                best = (len(loc), lib)
+    if not best:
+        return None, ""
+    lib = best[1]
+    lib_id = str(lib.get("ItemId") or "")
+    slib = s.scalar(select(SourceLibrary).where(
+        SourceLibrary.source_id == source_id, SourceLibrary.emby_library_id == lib_id))
+    if slib is None and lib_id:
+        slib = SourceLibrary(source_id=source_id, emby_library_id=lib_id,
+                             name=str(lib.get("Name") or ""),
+                             collection_type=str(lib.get("CollectionType") or ""))
+        s.add(slib)
+        s.flush()
+    return slib, str(lib.get("Name") or "")
+
+
+def _upsert_work_from_emby_item(s, item, media_type, lib_name, dead_works):
+    pids = item.get("ProviderIds") or {}
+    w, created = _find_or_create_work(
+        s,
+        media_type=media_type,
+        title=str(item.get("Name") or ""),
+        original_title=str(item.get("OriginalTitle") or ""),
+        year=item.get("ProductionYear"),
+        overview=str(item.get("Overview") or ""),
+        rating=item.get("CommunityRating"),
+        genres=item.get("Genres") or [],
+        origin_country=item.get("ProductionLocations") or [],
+        meta_json=_extract_rich_meta(item),
+        tmdb_id=_norm_provider_id(pids, "Tmdb"),
+        imdb_id=_norm_provider_id(pids, "Imdb"),
+        library_name=lib_name,
+        emby_item_id=str(item.get("Id") or ""),
+        source_key=config.SOURCE_NAME,
+        intake_kind="emby_library",
+        intake_label=config.SOURCE_NAME,
+        asset_status="owned",
+        dead_work_ids=dead_works,
+    )
+    if w is not None:
+        _apply_emby_userdata(s, w, item.get("UserData") or {})
+    return w, created
+
+
+@without_base_filter
+def sync_emby_items_incremental(batch: Dict[str, str]) -> Dict[str, Any]:
+    """事件增量：只处理事件条目（电影/剧/单集），不扫全库、不推进 stale 状态机。"""
+    started = time.time()
+    stats: Dict[str, Any] = {"items": len(batch), "works_created": 0, "episodes_created": 0,
+                             "resources_upserted": 0, "deleted_marked": 0, "skipped": 0, "error": ""}
+    conn = EmbyConnector()
+    try:
+        uid = conn.primary_user_id()
+        libs = conn.libraries()
+        now = utcnow()
+        with Session() as s:
+            source = s.scalar(select(Source).where(Source.name == config.SOURCE_NAME))
+            if source is None:
+                stats["error"] = "basic source not found"
+                return stats
+            source_id = source.source_id
+            dead_works = set(s.scalars(select(Tombstone.work_id).where(
+                Tombstone.active.is_(True), Tombstone.scope == "work",
+                Tombstone.work_id.is_not(None))).all())
+            touched_tv: set = set()
+            for item_id, event in batch.items():
+                if event == "library.deleted":
+                    rvs = s.scalars(select(ResourceVersion).where(
+                        ResourceVersion.source_id == source_id,
+                        ResourceVersion.emby_item_id == item_id)).all()
+                    for rv in rvs:
+                        if rv.availability == "current":
+                            rv.availability = "suspected_missing"
+                            rv.missing_streak = int(rv.missing_streak or 0) + 1
+                            stats["deleted_marked"] += 1
+                    continue
+                item = _fetch_emby_item(conn, uid, item_id)
+                if item is None:
+                    stats["skipped"] += 1
+                    continue
+                itype = str(item.get("Type") or "")
+                slib, lib_name = _match_source_library(s, source_id, libs, item)
+                slib_id = slib.id if slib else None
+                if itype == "Movie":
+                    w, created = _upsert_work_from_emby_item(s, item, "movie", lib_name, dead_works)
+                    if w is None:
+                        stats["skipped"] += 1
+                        continue
+                    stats["works_created"] += int(bool(created))
+                    met = _extract_media_metrics(item)
+                    if met["quality_summary"]:
+                        w.best_quality = met["quality_summary"]
+                    _upsert_resource(s, source_id, slib_id, w.work_id, item_id, "", met, item, now)
+                    stats["resources_upserted"] += 1
+                elif itype == "Series":
+                    w, created = _upsert_work_from_emby_item(s, item, "tv", lib_name, dead_works)
+                    if w is None:
+                        stats["skipped"] += 1
+                        continue
+                    stats["works_created"] += int(bool(created))
+                    touched_tv.add(w.work_id)
+                elif itype == "Episode":
+                    series_id = str(item.get("SeriesId") or "")
+                    series_item = _fetch_emby_item(conn, uid, series_id) if series_id else None
+                    if series_item is None:
+                        stats["skipped"] += 1
+                        continue
+                    if not lib_name:
+                        slib, lib_name = _match_source_library(s, source_id, libs, series_item)
+                        slib_id = slib.id if slib else None
+                    w, created = _upsert_work_from_emby_item(s, series_item, "tv", lib_name, dead_works)
+                    if w is None:
+                        stats["skipped"] += 1
+                        continue
+                    stats["works_created"] += int(bool(created))
+                    touched_tv.add(w.work_id)
+                    snum = int(item.get("ParentIndexNumber") if item.get("ParentIndexNumber") is not None else 1)
+                    enum = int(item.get("IndexNumber") if item.get("IndexNumber") is not None else 0)
+                    if enum <= 0:
+                        stats["skipped"] += 1
+                        continue
+                    met = _extract_media_metrics(item)
+                    ep = s.scalar(select(Episode).where(
+                        Episode.work_id == w.work_id, Episode.season_number == snum,
+                        Episode.episode_number == enum))
+                    ep_ud = item.get("UserData") or {}
+                    ep_played = bool(ep_ud.get("Played"))
+                    ep_ticks = int(ep_ud.get("PlaybackPositionTicks") or 0)
+                    ep_lp = _parse_iso_dt(ep_ud.get("LastPlayedDate"))
+                    ep_meta = {k: v for k, v in {
+                        "premiere_date": item.get("PremiereDate"),
+                        "date_created": item.get("DateCreated"),
+                        "community_rating": item.get("CommunityRating"),
+                        "runtime_ticks": int(item["RunTimeTicks"]) if item.get("RunTimeTicks") else None,
+                        "emby_item_id": item_id,
+                    }.items() if v is not None}
+                    if ep is None:
+                        ep = Episode(work_id=w.work_id, season_number=snum, episode_number=enum,
+                                     title=str(item.get("Name") or "")[:512],
+                                     overview=str(item.get("Overview") or ""), meta_json=ep_meta,
+                                     best_quality=met["quality_summary"], is_played=ep_played,
+                                     playback_position_ticks=0 if ep_played else ep_ticks,
+                                     last_played_at=ep_lp, identity_status=w.identity_status,
+                                     first_seen_at=now, last_seen_at=now)
+                        s.add(ep)
+                        s.flush()
+                        stats["episodes_created"] += 1
+                    else:
+                        ep.last_seen_at = now
+                        if ep_meta:
+                            ep.meta_json = {**(ep.meta_json or {}), **ep_meta}
+                        if met["quality_summary"]:
+                            ep.best_quality = met["quality_summary"]
+                        if ep_played:
+                            ep.is_played = True
+                            ep.playback_position_ticks = 0
+                        elif ep_ticks > int(ep.playback_position_ticks or 0):
+                            ep.playback_position_ticks = ep_ticks
+                        if ep_lp and (ep.last_played_at is None or ep_lp > ep.last_played_at):
+                            ep.last_played_at = ep_lp
+                    if met["quality_summary"] and not w.best_quality:
+                        w.best_quality = met["quality_summary"]
+                    rv = _upsert_resource(s, source_id, slib_id, w.work_id, item_id, series_id, met, item, now)
+                    stats["resources_upserted"] += 1
+                    if not s.scalar(select(ResourceEpisodeLink.id).where(
+                            ResourceEpisodeLink.resource_id == rv.resource_id,
+                            ResourceEpisodeLink.episode_id == ep.episode_id)):
+                        s.add(ResourceEpisodeLink(resource_id=rv.resource_id, episode_id=ep.episode_id))
+                else:
+                    stats["skipped"] += 1
+            for wid in touched_tv:
+                w = s.get(Work, wid)
+                if w:
+                    w.episode_count = int(s.scalar(select(func.count(Episode.episode_id)).where(
+                        Episode.work_id == wid)) or 0)
+                    w.season_count = int(s.scalar(select(func.count(func.distinct(Episode.season_number))).where(
+                        Episode.work_id == wid)) or 0)
+            s.add(AuditEvent(kind="emby_webhook_sync", actor="webhook", detail=dict(stats)))
+            s.commit()
+    finally:
+        conn.close()
+    stats["seconds"] = round(time.time() - started, 2)
+    try:
+        from .perf_cache import invalidate_all_read_caches
+        invalidate_all_read_caches()
+    except Exception:
+        pass
+    return stats

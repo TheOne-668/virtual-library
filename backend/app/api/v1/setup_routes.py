@@ -281,7 +281,7 @@ def complete(body: CompleteReq):
     warnings = []
     if not emby_configured:
         warnings.append(
-            "未配置基本盘 Emby：已跳过。当前库为空（开源版不内置初始源快照），"
+            "未配置基本盘 Emby：已跳过。当前只能看内置初始源的影视资源，"
             "海报墙与资源信息获取会受影响（无你自己库的海报/线路/新片同步），"
             "之后可在「设置与维护 → 基本盘 Emby」补填，填后自动登记为基本盘源。")
     proxy_filled = bool(str(values.get("http_proxy") or "").strip()
@@ -328,7 +328,7 @@ def sync_status():
 
 @router.get("/license/status")
 def get_license_status():
-    """开源口径（GPL-3.0）：无激活/试用/降级，全部功能可用。
+    """无激活/试用/降级，全部功能可用。
 
     保留此接口兼容旧前端/旧客户端的状态查询；激活接口已移除。"""
     return {
@@ -336,5 +336,5 @@ def get_license_status():
         "edition": "open-source",
         "phase": "active",
         "valid_until": None,
-        "note": "Virtual Library 开源版（GPL-3.0），全部功能可用，无需激活。",
+        "note": "Virtual Library 全部功能可用，无需激活。",
     }

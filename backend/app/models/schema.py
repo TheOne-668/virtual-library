@@ -417,7 +417,7 @@ class WorkSourceMembership(Base):
 class VlUser(Base):
     """多用户账户（v2.4.15；v2.4.17 三级权限，老板定）。
 
-    超级管理员唯一（默认 owner），存量个人数据归超级管理员不迁移；管理员管普通
+    超级管理员唯一（现有 TheOne），存量个人数据归超级管理员不迁移；管理员管普通
     用户与日常同步配置、不能动超级管理员；管理员与普通用户个人数据走 overlay 隔离。
     密码只存 PBKDF2 哈希，不可查看原文，只能重设（老板 2026-12-16 定）。
     """
@@ -484,4 +484,94 @@ class UserEpisodeState(Base):
     is_played: Mapped[bool] = mapped_column(Boolean, default=False)
     playback_position_ticks: Mapped[int] = mapped_column(BigInteger, default=0)
     last_played_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class ProviderRequestHourly(Base):
+    """供源 Emby API 请求小时桶统计（v2.4.53）：按源×小时×端点聚合，持久化防狂刷无账。
+
+    只记计数/状态分类/延迟，不记 URL 查询串、不记任何凭据。bucket_hour 为 UTC 整点。
+    """
+
+    __tablename__ = "provider_request_hourly"
+    __table_args__ = (Index("ix_prh_bucket", "bucket_hour"),)
+    source_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("sources.source_id"), primary_key=True)
+    bucket_hour: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    endpoint: Mapped[str] = mapped_column(String(32), primary_key=True)  # items|episodes|playback_info|search|test|relogin
+    total: Mapped[int] = mapped_column(Integer, default=0)
+    ok: Mapped[int] = mapped_column(Integer, default=0)
+    auth_error: Mapped[int] = mapped_column(Integer, default=0)  # 401/403
+    client_error: Mapped[int] = mapped_column(Integer, default=0)  # 其他 4xx
+    server_error: Mapped[int] = mapped_column(Integer, default=0)  # 5xx
+    network_error: Mapped[int] = mapped_column(Integer, default=0)
+    timeout_error: Mapped[int] = mapped_column(Integer, default=0)
+    latency_sum_ms: Mapped[int] = mapped_column(BigInteger, default=0)
+    latency_max_ms: Mapped[int] = mapped_column(Integer, default=0)
+    last_status: Mapped[int] = mapped_column(Integer, default=0)
+    last_error: Mapped[str] = mapped_column(String(240), default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class ProviderCircuitState(Base):
+    """供源熔断状态（v2.4.53）：token 失效连续 401 熔断退避，跨 app/worker 进程共享。"""
+
+    __tablename__ = "provider_circuit_state"
+    source_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("sources.source_id"), primary_key=True)
+    state: Mapped[str] = mapped_column(String(16), default="closed")  # closed|open|half_open
+    reason: Mapped[str] = mapped_column(String(32), default="")  # auth|server|network|manual
+    consecutive_auth_failures: Mapped[int] = mapped_column(Integer, default=0)
+    consecutive_failures: Mapped[int] = mapped_column(Integer, default=0)
+    open_count: Mapped[int] = mapped_column(Integer, default=0)
+    open_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    probe_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_auth_error_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str] = mapped_column(String(240), default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class ProviderLineStatus(Base):
+    """供源线路级状态（v2.4.63）：每源每线最近结果，定位哪条线路有问题。
+
+    只存脱敏线路名与状态分类，不存完整 URL/凭据。
+    """
+
+    __tablename__ = "provider_line_status"
+    source_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("sources.source_id"), primary_key=True)
+    line_key: Mapped[str] = mapped_column(String(32), primary_key=True)  # md5(url)[:10]
+    label: Mapped[str] = mapped_column(String(128), default="")
+    last_status: Mapped[int] = mapped_column(Integer, default=0)
+    last_category: Mapped[str] = mapped_column(String(32), default="")  # ok|auth_error|server_error|timeout_error|network_error|client_error
+    last_error: Mapped[str] = mapped_column(String(240), default="")
+    last_latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    total: Mapped[int] = mapped_column(Integer, default=0)
+    ok: Mapped[int] = mapped_column(Integer, default=0)
+    errors: Mapped[int] = mapped_column(Integer, default=0)
+    last_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class ProviderLineHourly(Base):
+    """供源逐线小时计数（v2.4.71）：与 ProviderRequestHourly 同窗口口径对账。
+
+    线路状态表 ProviderLineStatus 是累计值、与所选时段 total 口径不同，曾致
+    「逐线共 X 次」与卡面请求数对不上；本表按源×小时桶×线路记 total/ok/errors，
+    overview 的 lines 改为窗口内计数，差额以未归线呈现使对账闭合。
+    只存脱敏线路名与计数，不存完整 URL/凭据。bucket_hour 为 UTC 整点。
+    create_all 自动建表，兼容旧库（历史请求无逐线小时数据，计入未归线）。
+    """
+
+    __tablename__ = "provider_line_hourly"
+    __table_args__ = (Index("ix_plh_bucket", "bucket_hour"),)
+    source_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("sources.source_id"), primary_key=True)
+    bucket_hour: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    line_key: Mapped[str] = mapped_column(String(32), primary_key=True)  # md5(url)[:10]
+    label: Mapped[str] = mapped_column(String(128), default="")
+    total: Mapped[int] = mapped_column(Integer, default=0)
+    ok: Mapped[int] = mapped_column(Integer, default=0)
+    errors: Mapped[int] = mapped_column(Integer, default=0)
+    auth_error: Mapped[int] = mapped_column(Integer, default=0)
+    server_error: Mapped[int] = mapped_column(Integer, default=0)
+    latency_sum_ms: Mapped[int] = mapped_column(BigInteger, default=0)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

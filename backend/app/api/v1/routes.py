@@ -44,6 +44,9 @@ from ...db.session import (
     get_favorite_persons,
     person_fav_scope,
     get_provider_settings,
+    get_sync_policy_settings,
+    save_sync_policy_settings,
+    sync_policy_enabled,
     get_server_id,
     get_smart_playlists,
     get_virtual_media_source_enabled,
@@ -157,7 +160,9 @@ from ...services.perf_cache import (
 )
 from ...services.sync_engine import (
     batch_intake_items,
+    emby_webhook_status,
     get_async_sync_state,
+    schedule_emby_webhook_sync,
     start_async_sync,
     sync_emby_favorites_source,
     sync_emby_source,
@@ -257,6 +262,13 @@ class ProviderLineItem(BaseModel):
     enabled: bool = True
     name: str = ""  # 自定义线路名（同步播放器显示，v2.4.39）
     note: str = ""  # 兼容旧字段，与 name 同步
+    # 每线代理规则（v2.4.69 哥哥定稿）：direct 只直连（默认）/ proxy 只走代理 /
+    # direct_first 直连优先失败切代理 / proxy_first 代理优先失败切直连
+    route_mode: str = "direct"
+    route_used: str = ""  # 最近实际路径（保存时不丢，测速/请求回写）
+    latency_ms: Optional[int] = None
+    test_status: Optional[str] = None
+    test_error: Optional[str] = None
 
 
 class EmbySourceCreateReq(BaseModel):
@@ -278,7 +290,7 @@ class ProviderSettingsReq(BaseModel):
     cache_days: Optional[int] = Field(default=None, ge=1, le=365)
     missing_cache_days: Optional[int] = Field(default=None, ge=1, le=60)
     watch_enabled: Optional[bool] = None
-    watch_interval_hours: Optional[int] = Field(default=None, ge=0, le=168)
+    watch_interval_hours: Optional[int] = Field(default=None, ge=0, le=720)
     watch_scopes: Optional[List[str]] = None
     watch_collection_ids: Optional[List[str]] = None
     auto_mp_subscribe: Optional[bool] = None
@@ -343,6 +355,11 @@ class ProviderDisplayNameReq(BaseModel):
 
 class ProviderLinesReq(BaseModel):
     lines: List[ProviderLineItem] = Field(default_factory=list)
+
+
+class ProviderReloginReq(BaseModel):
+    password: str = ""
+    username: str = ""
 
 
 class PreferredStreamReq(BaseModel):
@@ -940,7 +957,7 @@ def _home_board_payload(amode, all_mode_works, top_categories, wq_infos, session
         "continue": cont,
         "trends": {"30d": _trend_daily(), "12w": _trend_weekly(), "12m": _trend_monthly()},
         "ranking": ([{
-            "name": config.EMBY_USERNAME or "owner",
+            "name": config.EMBY_USERNAME or "TheOne",
             "play_count": int(play_count),
             "duration_hours": int(round(duration_min / 60)) if duration_min else 0,
         }] if entries else []),
@@ -1141,6 +1158,7 @@ def _dashboard_uncached(amode: str, request: Request):
         "smart_playlists": sp_list,
         "home_board": home_board,
         "rewatch_tags": rewatch_tags,
+        # v2.4.58 接入列表排序：MP订阅中心置顶、基本盘次之、其余按设置优先级
         "sources": [
             {
                 "source_id": str(r.source_id),
@@ -1151,8 +1169,14 @@ def _dashboard_uncached(amode: str, request: Request):
                 "health": r.health_status,
                 "last_success_at": r.last_success_at.isoformat() if r.last_success_at else None,
                 "last_error": r.last_error,
+                "provider_priority": int((r.config_json or {}).get("provider_priority") or (1 if r.kind == "emby" else 50)),
+                "username": str((r.config_json or {}).get("username") or ""),
+                "has_saved_password": bool(str((r.config_json or {}).get("password_enc") or "").strip()),
             }
-            for r in sources
+            for r in sorted(sources, key=lambda r: (
+                0 if r.kind == "mp" else (1 if r.kind == "emby" else 2),
+                int((r.config_json or {}).get("provider_priority") or (1 if r.kind == "emby" else 50)),
+                r.name))
         ],
         "last_run": {
             "run_id": str(last_run.run_id),
@@ -3634,6 +3658,51 @@ def mp_event_webhook(body: Dict[str, Any] = None):
     return {**start_async_mp_sync(trigger="event"), "event": event}
 
 
+def _emby_webhook_secret() -> str:
+    try:
+        return config.EMBY_WEBHOOK_SECRET_FILE.read_text().strip()
+    except Exception:
+        return ""
+
+
+@router.post("/emby-webhook")
+async def emby_event_webhook(request: Request):
+    """Emby Webhooks 插件事件接收（library.new/deleted，v2.4.55）。
+
+    鉴权：URL ?token= 与密钥文件常量时间比对；无密钥文件则拒绝（防裸奔）。
+    防抖合并后只增量 upsert 事件条目，24h 全量兜底。
+    """
+    import hmac as _hmac
+    secret = _emby_webhook_secret()
+    given = str(request.query_params.get("token") or request.headers.get("x-vl-webhook-token") or "")
+    if not secret or not _hmac.compare_digest(given, secret):
+        raise HTTPException(status_code=401, detail="invalid webhook token")
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    event = str(body.get("Event") or body.get("event") or "")
+    if event not in ("library.new", "library.deleted"):
+        return {"ok": True, "ignored": event or "unknown"}
+    item = body.get("Item") if isinstance(body.get("Item"), dict) else {}
+    item_id = str(item.get("Id") or body.get("ItemId") or "")
+    if not item_id:
+        return {"ok": True, "ignored": "no item id", "event": event}
+    # v2.4.56 事件通知开关（看板统计卡「同步与请求设置」）：关时只确认接收不触发增量，
+    # 基本盘全量同步周期兜底照常。
+    if not sync_policy_enabled("event_notify_enabled"):
+        return {"ok": True, "ignored": "event notify disabled", "event": event}
+    return {**schedule_emby_webhook_sync([item_id], event), "event": event}
+
+
+@router.get("/emby-webhook/status", dependencies=[Depends(require_admin)])
+def emby_webhook_status_route():
+    return {"ok": True, "secret_configured": bool(_emby_webhook_secret()),
+            "sync_interval_hours": config.SYNC_INTERVAL_HOURS, **emby_webhook_status()}
+
+
 @router.post("/sources/emby", dependencies=[Depends(require_admin)])
 def add_emby_source(body: EmbySourceCreateReq):
     """新增外部 Emby 源：支持「纯供源池（0污染）」「仅拉收藏」「收藏+供源」「全量归档」四种角色。"""
@@ -3646,6 +3715,8 @@ def add_emby_source(body: EmbySourceCreateReq):
         tok, uid, sname = EmbyConnector.authenticate_by_name(base_url, username, body.password)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"连接或登录外部 Emby 失败：{exc}")
+
+    from ...services.provider_credentials import encrypt_password
 
     mode = (body.mode or "provider_only").strip().lower()
     if mode == "full":
@@ -3674,6 +3745,8 @@ def add_emby_source(body: EmbySourceCreateReq):
             enabled=True,
             config_json={
                 "access_token": tok,
+                # v2.4.54 密码加密存储（密钥与密文分离），401 自动重登用；明文不回显
+                "password_enc": encrypt_password(body.password),
                 "user_id": uid,
                 "username": username,
                 "remote_server_name": sname,
@@ -3801,6 +3874,59 @@ def sync_base_source():
     return result
 
 
+@router.get("/providers/stats", dependencies=[Depends(require_admin)])
+def get_providers_stats(hours: int = Query(default=24, ge=1, le=720), fresh: int = Query(default=0)):
+    """供源 Emby 请求统计看板（v2.4.53）：每源请求/成功/401/错误率/峰值时段/趋势/熔断/告警。
+
+    每日监控读 alerts：critical=token 失效已熔断，warning=24h 401 多或错误率过高。
+    """
+    from ...services.provider_stats import provider_stats_overview_cached
+
+    return provider_stats_overview_cached(hours=hours, fresh=bool(fresh))
+
+
+@router.post("/providers/{source_id}/circuit/reset", dependencies=[Depends(require_admin)])
+def reset_provider_circuit(source_id: str):
+    """手动重置供源熔断（换好 token 后立即恢复探测，不等退避到期）。"""
+    from ...services.provider_stats import provider_stats_overview, reset_circuit
+    from ...services.stream_resolver import clear_provider_cooldown
+
+    if not reset_circuit(source_id):
+        raise HTTPException(status_code=404, detail="source not found")
+    clear_provider_cooldown(source_id)
+    clear_resolve_cache()
+    return {"ok": True, "stats": provider_stats_overview(hours=24)}  # reset 已失效缓存
+
+
+@router.post("/providers/{source_id}/relogin", dependencies=[Depends(require_admin)])
+def relogin_provider(source_id: str, body: ProviderReloginReq):
+    """重新登录换 token（v2.4.54）：输密码登录成功才覆盖 token 并加密存密码，
+    保留线路/优先级/角色，成功自动重置熔断并测速验证；失败不覆盖旧 token。"""
+    from ...services.provider_credentials import ReloginError, relogin_source
+
+    try:
+        res = relogin_source(source_id, body.password, username=body.username.strip() or None)
+    except ReloginError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    test = test_provider_connectivity(source_id)
+    with Session() as s:
+        providers = list_provider_sources(s)
+    return {"ok": True, "name": res.get("name"), "password_saved": True,
+            "test": test, "providers": providers}
+
+
+@router.post("/providers/{source_id}/password/clear", dependencies=[Depends(require_admin)])
+def clear_provider_password(source_id: str):
+    """清除已存密码（v2.4.54）：清后 401 不再自动重登，走熔断告警。"""
+    from ...services.provider_credentials import clear_saved_password
+
+    if not clear_saved_password(source_id):
+        raise HTTPException(status_code=404, detail="source not found")
+    with Session() as s:
+        providers = list_provider_sources(s)
+    return {"ok": True, "providers": providers}
+
+
 @router.get("/providers", dependencies=[Depends(require_admin)])
 def get_providers_overview():
     """获取多 Emby 供源池列表（按线路优先级排序）与全局策略配置。"""
@@ -3865,11 +3991,8 @@ def toggle_provider_enabled(source_id: str, body: ProviderToggleReq):
 
 @router.post("/providers/{source_id}/test", dependencies=[Depends(require_admin)])
 def test_provider_connectivity(source_id: str):
-    """快速探测单个 Emby 供源服连通性与延迟（毫秒）。"""
-    import time as _time
-    import httpx as _httpx
-    from ...services.stream_resolver import _source_credentials, clear_provider_cooldown
-
+    """单服测速：逐条启用线路探测，每线延迟/异常写回 lines 供展开区显示。"""
+    from ...services.stream_resolver import clear_provider_cooldown, test_all_providers_latency
     try:
         sid = uuid.UUID(source_id)
     except ValueError:
@@ -3879,32 +4002,15 @@ def test_provider_connectivity(source_id: str):
         if not src:
             raise HTTPException(status_code=404, detail="source not found")
         clear_provider_cooldown(str(sid))
-        base, tok, _, _ = _source_credentials(src)
-        if not base or not tok:
-            return {"ok": False, "error": "缺少服务器地址或凭据"}
-        t0 = _time.monotonic()
-        try:
-            r = _httpx.get(
-                base.rstrip("/") + "/emby/System/Info/Public",
-                headers={"X-Emby-Token": tok},
-                timeout=6.0,
-            )
-            r.raise_for_status()
-            info = r.json()
-            lat = int((_time.monotonic() - t0) * 1000)
-            cfg = dict(src.config_json or {})
-            cfg["last_latency_ms"] = lat
-            src.config_json = cfg
-            src.health_status = "ok"
-            src.last_error = ""
-            s.commit()
-            return {"ok": True, "latency_ms": lat, "server_name": str(info.get("ServerName") or src.name)}
-        except Exception as exc:
-            lat = int((_time.monotonic() - t0) * 1000)
-            src.health_status = "degraded"
-            src.last_error = f"{type(exc).__name__}: {exc}"[:240]
-            s.commit()
-            return {"ok": False, "latency_ms": lat, "error": str(exc)}
+        r = test_all_providers_latency(s, only_source_id=str(sid))
+        prov = (r.get("providers") or [{}])
+        me = next((x for x in prov if x.get("source_id")==str(sid)), {})
+        lines = me.get("lines") or []
+        ok_lines = [x for x in lines if x.get("test_status")=="ok"]
+        best = min([x["latency_ms"] for x in ok_lines if x.get("latency_ms") is not None], default=None)
+        return {"ok": bool(ok_lines), "latency_ms": best,
+                "error": "" if ok_lines else (src.last_error or "全部启用线路不可达"),
+                "lines": lines}
 
 
 @router.post("/providers/{source_id}/public-url", dependencies=[Depends(require_admin)])
@@ -3973,6 +4079,13 @@ def update_provider_lines(source_id: str, body: ProviderLinesReq):
         if not src:
             raise HTTPException(status_code=404, detail="source not found")
         cfg = dict(src.config_json or {})
+        # 保存不丢最近实际路径/测速结果（v2.4.69）：前端未带回时按 URL 合并旧值
+        _old_by_url = {ln["url"]: ln for ln in normalize_source_lines(cfg, src.base_url or "")}
+        for ln in lines:
+            old = _old_by_url.get(ln["url"]) or {}
+            for k in ("route_used", "latency_ms", "test_status", "test_error"):
+                if not ln.get(k) and old.get(k):
+                    ln[k] = old[k]
         cfg["lines"] = lines
         enabled = [x["url"] for x in lines if x["enabled"]]
         cfg["backup_endpoints"] = enabled[1:]
@@ -4493,7 +4606,7 @@ def probe_work_streams(
                        (not str((e.meta_json or {}).get("premiere_date") or "")[:10] or
                         str((e.meta_json or {}).get("premiere_date") or "")[:10] <= today)),
                       eps[0] if eps else None)
-        res = resolve_streams_for_work(s, w, episode=ep, force_refresh=refresh)
+        res = resolve_streams_for_work(s, w, episode=ep, force_refresh=refresh, on_demand=True)
         if ep is not None:
             res["probe_episode"] = {"season": ep.season_number, "episode": ep.episode_number,
                                     "title": ep.title or f"第 {ep.episode_number} 集"}
@@ -4796,6 +4909,60 @@ def read_custom_cover_status(scope: str = Query(default="shared"), item_id: str 
     found = custom_cover_exists(_users.cover_scope(scope_map[scope]), item_id, "Primary", level=lv)
     return {"scope": scope, "item_id": item_id, "level": lv, "has_custom": bool(found),
             "tag": _custom_cover_tag(_users.cover_scope(scope_map[scope]), item_id, "Primary", level=lv) if found else ""}
+
+class SyncPolicyReq(BaseModel):
+    watch_interval_days: Optional[int] = Field(default=None, ge=0, le=30)
+    today_watch_interval_hours: Optional[int] = Field(default=None, ge=0, le=72)
+    sync_interval_hours: Optional[int] = Field(default=None, ge=1, le=168)
+    event_notify_enabled: Optional[bool] = None
+    on_demand_query_enabled: Optional[bool] = None
+    auto_relogin_enabled: Optional[bool] = None
+
+
+def _sync_policy_public() -> Dict[str, Any]:
+    with Session() as s:
+        ps = get_provider_settings(s)
+        sp = get_sync_policy_settings(s)
+    wt_hours = int(ps.get("watch_interval_hours") or 0)
+    return {
+        "watch_interval_hours": wt_hours,
+        "watch_interval_days": round(wt_hours / 24, 2) if wt_hours else 0,
+        "today_watch_interval_hours": sp["today_watch_interval_hours"],
+        "sync_interval_hours": int(config.SYNC_INTERVAL_HOURS),
+        "event_notify_enabled": sp["event_notify_enabled"],
+        "on_demand_query_enabled": sp["on_demand_query_enabled"],
+        "auto_relogin_enabled": sp["auto_relogin_enabled"],
+        "cache_days": ps.get("cache_days", 30),
+        "missing_cache_days": ps.get("missing_cache_days", 7),
+        "last_watch_probe_at": ps.get("last_watch_probe_at"),
+        "last_today_watch_probe_at": sp.get("last_today_watch_probe_at"),
+        "last_today_watch_summary": sp.get("last_today_watch_summary") or {},
+    }
+
+
+@router.get("/settings/sync-policy", dependencies=[Depends(require_admin)])
+def read_sync_policy():
+    """同步与请求设置（v2.4.56）：看板统计卡弹窗的数据源。"""
+    return _sync_policy_public()
+
+
+@router.post("/settings/sync-policy", dependencies=[Depends(require_admin)])
+def update_sync_policy(body: SyncPolicyReq):
+    """保存即生效：巡检周期 worker 每轮读、基本盘周期 runtime 覆盖、开关即时门控。"""
+    if body.watch_interval_days is not None:
+        with Session() as s:
+            save_provider_settings(s, {"watch_interval_hours": int(body.watch_interval_days) * 24})
+    sp_cfg = {k: getattr(body, k) for k in
+              ("today_watch_interval_hours", "event_notify_enabled",
+               "on_demand_query_enabled", "auto_relogin_enabled")
+              if getattr(body, k) is not None}
+    if sp_cfg:
+        with Session() as s:
+            save_sync_policy_settings(s, sp_cfg)
+    if body.sync_interval_hours is not None:
+        save_runtime_config({"sync_interval_hours": int(body.sync_interval_hours)}, [])
+    return _sync_policy_public()
+
 
 @router.get("/settings/runtime-config", dependencies=[Depends(require_admin)])
 def read_runtime_config():

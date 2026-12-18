@@ -18,8 +18,9 @@ os.environ["DATABASE_URL"] = f"sqlite:///{_TMP}/vl_test.db"
 os.environ["VL_API_TOKEN"] = "test-secret-token"
 os.environ["VL_POSTER_DIR"] = f"{_TMP}/posters"
 os.environ["VL_BACKUP_DIR"] = f"{_TMP}/backups"
-os.environ["VL_EMBY_USERNAME"] = "owner"
-os.environ["VL_EMBY_SERVER_NAME"] = "owner"
+os.environ["VL_SECRET_DIR"] = f"{_TMP}/secrets"
+os.environ["VL_EMBY_USERNAME"] = "TheOne"
+os.environ["VL_EMBY_SERVER_NAME"] = "TheOne"
 
 # v2.4.34：测试库不导入分发内置初始源快照（2026 部会污染存量用例计数）；
 # 初始源专项用例用 monkeypatch 指向自制小快照。

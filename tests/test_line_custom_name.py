@@ -19,14 +19,14 @@ from app.services.stream_resolver import (
 
 def test_custom_name_wins_over_server_name():
     src = Source(kind="emby", name="基本盘 Emby",
-                 config_json={"server_name": "HomeEmby（New）", "display_name": "家里主线"})
+                 config_json={"server_name": "TheOne（New）", "display_name": "家里主线"})
     assert display_source_name(src) == "家里主线"
 
 
 def test_default_name_unchanged_without_custom():
     src = Source(kind="emby", name="基本盘 Emby",
-                 config_json={"server_name": "HomeEmby（New）"})
-    assert display_source_name(src) == "基本盘 Emby（HomeEmby（New））"
+                 config_json={"server_name": "TheOne（New）"})
+    assert display_source_name(src) == "基本盘 Emby（TheOne（New））"
     src2 = Source(kind="emby_provider", name="公益服A", config_json={})
     assert display_source_name(src2) == "公益服A"
     assert display_source_name(None) == ""

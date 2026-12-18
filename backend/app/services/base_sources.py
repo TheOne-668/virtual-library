@@ -62,7 +62,7 @@ def probe_emby_status(host: str, api_key: str) -> tuple[str, str]:
     try:
         import httpx
 
-        with httpx.Client(timeout=6, follow_redirects=True) as c:
+        with httpx.Client(timeout=6, follow_redirects=True, trust_env=False) as c:
             r = c.get(f"{host}/System/Info", headers={"X-Emby-Token": api_key})
             if r.status_code != 200:
                 # Key 无效也先拿到真实服名（免认证公开接口），名称自动变、错误照报

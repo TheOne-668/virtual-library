@@ -30,7 +30,7 @@ Virtual Library registers, aggregates, and manages titles scattered across diffe
 
 ---
 
-Register your Emby libraries into a virtual film & TV library: only IDs and metadata are stored, never files; sync is append-only, and the result is mapped back over the standard Emby protocol to players such as Vidora / SenPlayer / Infuse. Features include multi-server aggregation, smart playlists, watch history, watchlist/watching queues, midnight-library isolation, MoviePilot subscription center, Trakt sync, multi-user roles, level-aware covers (landscape for top level, portrait for sub level), and a virtual Emby server dashboard. Current version: v2.4.52.
+Register your Emby libraries into a virtual film & TV library: only IDs and metadata are stored, never files; sync is append-only, and the result is mapped back over the standard Emby protocol to players such as Vidora / SenPlayer / Infuse. Features include multi-server aggregation, smart playlists, watch history, watchlist/watching queues, midnight-library isolation, MoviePilot subscription center, Trakt sync, multi-user roles, level-aware covers (landscape for top level, portrait for sub level), and a virtual Emby server dashboard. Current version: v2.4.74.
 
 > Open source under GPL-3.0 (see [LICENSE](LICENSE)). All features available — no activation, no trial period, no feature downgrade.
 

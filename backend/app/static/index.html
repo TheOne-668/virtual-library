@@ -805,6 +805,41 @@ code{background:var(--card2);padding:2px 6px;border-radius:5px;color:var(--accen
 /* 保存按钮反馈（v2.3.101 老板定）：成功变绿5秒复原，失败变红 */
 button.save-ok{background:#16a34a!important;border-color:#16a34a!important;color:#fff!important;transition:background .2s}
 button.save-fail{background:#dc2626!important;border-color:#dc2626!important;color:#fff!important;transition:background .2s}
+/* Emby 源请求统计看板（v2.4.53，Apple 深色） */
+.pvst-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px}
+.pvst-card{background:var(--card-solid);border:1px solid var(--border);border-radius:16px;padding:14px 16px}
+.pvst-card.alert{border-color:rgba(248,113,113,.55)}
+.pvst-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.pvst-name{font-weight:700;font-size:14.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pvst-badge{flex:none;font-size:11px;font-weight:700;padding:2px 8px;border-radius:999px}
+.pvst-badge.ok{background:rgba(52,211,153,.14);color:var(--green)}
+.pvst-badge.warn{background:rgba(245,185,66,.15);color:var(--gold)}
+.pvst-badge.bad{background:rgba(248,113,113,.16);color:var(--red)}
+.pvst-badge.off{background:rgba(255,255,255,.07);color:var(--muted)}
+.pvst-nums{display:flex;gap:14px;flex-wrap:wrap;margin:6px 0 2px}
+.pvst-num b{font-size:19px;font-weight:750;letter-spacing:-.3px}
+.pvst-num span{display:block;font-size:11px;color:var(--muted);margin-top:1px}
+.pvst-bar{height:6px;border-radius:3px;background:rgba(255,255,255,.08);overflow:hidden;margin:8px 0 4px}
+.pvst-bar i{display:block;height:100%;border-radius:3px}
+.pvst-trend{display:flex;align-items:flex-end;gap:2px;height:44px;margin-top:10px}
+.pvst-trend i{flex:1;min-height:2px;border-radius:2px 2px 0 0;background:rgba(96,165,250,.55);position:relative}
+.pvst-trend i.err{background:rgba(248,113,113,.75)}
+.pvst-alert{border:1px solid rgba(248,113,113,.4);background:rgba(248,113,113,.08);color:#fca5a5;border-radius:12px;padding:10px 12px;font-size:12.5px;margin-bottom:10px;line-height:1.55}
+.pvst-alert.warn{border-color:rgba(245,185,66,.4);background:rgba(245,185,66,.07);color:#fcd34d}
+.pvst-lines{margin-top:8px;border-top:1px solid var(--border);padding-top:8px;display:flex;flex-direction:column;gap:5px}
+.pvst-line{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--muted);flex-wrap:wrap}
+.pvst-line .dot{width:8px;height:8px;border-radius:50%;flex:none;background:#64748b}
+.pvst-line.ok .dot{background:var(--green)}.pvst-line.bad{color:#fca5a5}.pvst-line.bad .dot{background:var(--red)}
+.pvst-line b{color:inherit;font-weight:600}
+.pvst-status{display:none;align-items:center;gap:10px;margin:4px 0 10px;font-size:12.5px;color:var(--muted)}
+.pvst-status.show{display:flex}
+.pvst-status .track{flex:1;height:6px;border-radius:3px;background:rgba(255,255,255,.08);overflow:hidden}
+.pvst-status .fill{display:block;height:100%;width:0;border-radius:3px;background:#60a5fa;transition:width .35s ease}
+.pvst-status.loading .fill{width:70%;animation:pvstPulse 1.1s ease-in-out infinite}
+.pvst-status.done{color:var(--green)}.pvst-status.done .fill{width:100%;background:var(--green)}
+.pvst-status.fail{color:#fca5a5}.pvst-status.fail .fill{width:100%;background:var(--red)}
+@keyframes pvstPulse{0%{opacity:.45}50%{opacity:1}100%{opacity:.45}}
+button.pvst-loading{opacity:.65;pointer-events:none}
 </style>
 </head>
 <body>
@@ -974,6 +1009,29 @@ button.save-fail{background:#dc2626!important;border-color:#dc2626!important;col
     <!-- ========== 虚拟 Emby 服看板（独立页，左上角标题进入，老板 2026-12-15） ========== -->
     <section id="tab-board" style="display:none">
       <div class="home-board" id="homeBoard"></div>
+      <div class="card" id="boardProviderStatsCard" style="margin-top:14px">
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:6px">
+          <div>
+            <h2 style="margin:0">Emby 源请求统计 <span class="note" id="boardPvStatsBadge" style="font-weight:400;margin-left:6px"></span></h2>
+            <div class="note" style="margin-top:3px">对每台外部 Emby 服的 API 请求量与 401 熔断状态；token 失效先用已存密码自动重新登录一次，失败才熔断告警</div>
+            <div class="note" style="margin-top:3px" id="boardSyncPolicyNote">口径：基本盘 24 小时全量 + 事件即时增量 · 今日播出每 6 小时优先查新集 · 普通供源每周一轮 · 点开详情/播放按需单独询问各源 · 有源缓存 30 天 / 缺源缓存 7 天</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <select id="boardPvStatsHours" class="sel" onchange="loadProviderStats('board',true)">
+              <option value="24" selected>近 24 小时</option>
+              <option value="168">近 7 天</option>
+              <option value="720">近 30 天</option>
+            </select>
+            <button class="btn ghost sm" onclick="openSyncPolicy()">同步与请求设置</button>
+            <button class="btn ghost sm" id="boardPvStatsRefreshBtn" onclick="loadProviderStats('board',true)">刷新统计</button>
+          </div>
+        </div>
+        <div class="pvst-status" id="boardPvStatsStatus"><span id="boardPvStatsStatusTxt"></span><span class="track"><i class="fill"></i></span></div>
+        <div id="boardProviderStatsAlerts"></div>
+        <div id="boardProviderStats" class="note">加载中…</div>
+        <script>try{var _c=JSON.parse(localStorage.getItem('vlPvStatsCache:24')||'null');if(_c&&_c.html){document.getElementById('boardProviderStats').innerHTML=_c.html;var _b=document.getElementById('boardPvStatsBadge');if(_b&&_c.badge)_b.textContent=_c.badge;var _a=document.getElementById('boardProviderStatsAlerts');if(_a)_a.innerHTML=_c.alerts||'';}}catch(e){}</script>
+      </div>
+
     </section>
 
     <!-- ========== 2. 自定义片单 ========== -->
@@ -1094,7 +1152,7 @@ button.save-fail{background:#dc2626!important;border-color:#dc2626!important;col
       <div class="bar-header">
         <div>
           <h2 class="page-title">观看历史</h2>
-          <div class="page-sub">融合 Trakt 历史日志 + Vidora 实时播放 + 基本盘 Emby历史记录，按日期回看「啥时候看了啥」</div>
+          <div class="page-sub">融合 Trakt 历史日志 + Vidora 实时播放 + TheOne（New）历史记录，按日期回看「啥时候看了啥」</div>
         </div>
         <div class="toolbar">
           <div class="search-wrap" style="width:210px">
@@ -1204,9 +1262,10 @@ button.save-fail{background:#dc2626!important;border-color:#dc2626!important;col
             <input type="checkbox" id="wtEnabled" checked> 启用定时活跃盯源
           </label>
           <select id="wtInterval" class="sel">
-            <option value="12">每 12 小时巡检一次</option>
-            <option value="24">每天巡检一次（24 小时 · 推荐）</option>
+            <option value="24">每天巡检一次</option>
             <option value="72">每 3 天巡检一次</option>
+            <option value="168">每周巡检一次（7 天 · 推荐）</option>
+            <option value="336">每 2 周巡检一次</option>
             <option value="0">仅手动触发（关闭定时）</option>
           </select>
           <span class="note" id="wtLastInfo"></span>
@@ -1644,7 +1703,7 @@ button.save-fail{background:#dc2626!important;border-color:#dc2626!important;col
           <div class="v-card">
             <div class="v-num">VISION 03 · 播放器原生映射</div>
             <h3>多端汇聚，Vidora 一键聚合播放</h3>
-            <p>基本盘 Emby全量托底、外服 1 秒拉收藏、Trakt 同步历史与评分、豆瓣/IMDb/AI 导入片单；全部以标准 Emby 协议映射给 Vidora，自动生成智能场景合集、直显个人评分短评，并跨服聚合实体源秒播。</p>
+            <p>TheOne（New）全量托底、外服 1 秒拉收藏、Trakt 同步历史与评分、豆瓣/IMDb/AI 导入片单；全部以标准 Emby 协议映射给 Vidora，自动生成智能场景合集、直显个人评分短评，并跨服聚合实体源秒播。</p>
           </div>
           <div class="v-card">
             <div class="v-num">VISION 04 · 绝对掌控与防灾</div>
@@ -1663,7 +1722,7 @@ button.save-fail{background:#dc2626!important;border-color:#dc2626!important;col
               <marker id="arrG" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/></marker>
             </defs>
             <rect x="12" y="14" width="278" height="62" rx="10" fill="#131c2c" stroke="#60a5fa" stroke-opacity=".55"/>
-            <text x="28" y="38" fill="#f3f6fb" font-size="13.5" font-weight="700">① 基本盘 · 基本盘 Emby</text>
+            <text x="28" y="38" fill="#f3f6fb" font-size="13.5" font-weight="700">① 基本盘 · TheOne（New）</text>
             <text x="28" y="59" fill="#8b9bb4" font-size="11.5">全量归档：作品/季集/收藏/已看/播放断点</text>
 
             <rect x="12" y="88" width="278" height="62" rx="10" fill="#131c2c" stroke="#60a5fa" stroke-opacity=".35"/>
@@ -1708,7 +1767,7 @@ button.save-fail{background:#dc2626!important;border-color:#dc2626!important;col
 
             <rect x="710" y="20" width="258" height="134" rx="12" fill="#0f231e" stroke="#34d399" stroke-opacity=".6"/>
             <text x="728" y="47" fill="#34d399" font-size="14" font-weight="700">Vidora 播放器（主消费端）</text>
-            <text x="728" y="70" fill="#d1fae5" font-size="11.5">· 标准 Emby 挂载（用户 owner）</text>
+            <text x="728" y="70" fill="#d1fae5" font-size="11.5">· 标准 Emby 挂载（用户 TheOne）</text>
             <text x="728" y="90" fill="#d1fae5" font-size="11.5">· 首页媒体库排序/显隐自由定制</text>
             <text x="728" y="110" fill="#d1fae5" font-size="11.5">· 自动场景合集 + 详情直显评分短评</text>
             <text x="728" y="130" fill="#d1fae5" font-size="11.5">· 按 TMDB ID 跨服聚合其他服播放</text>
@@ -1923,7 +1982,7 @@ button.save-fail{background:#dc2626!important;border-color:#dc2626!important;col
           <h3>挂载信息与安全红线</h3>
           <ul>
             <li><b>服务器地址</b>：三档各一个——常规 <code>http://<本机IP>:18097/regular</code>、全库 <code>http://<本机IP>:18097/full</code>、午夜 <code>http://<本机IP>:18097/midnight</code>（局域网把主机换成本机局域网地址）；旧地址 <code>http://<本机IP>:18097</code> 继续可用、跟随映射模式。</li>
-            <li><b>登录账号</b>：用户名严格校验 <code>owner</code>（默认，可在设置里改）（不区分大小写，错误用户名返回 401），内网密码留空，<b>严禁直接暴露到公网</b>。</li>
+            <li><b>登录账号</b>：用户名严格校验 <code>TheOne</code>（不区分大小写，错误用户名返回 401），内网密码留空，<b>严禁直接暴露到公网</b>。</li>
             <li><b>只增不减铁律</b>：外部取消收藏、删片、关服永不自动删库；任何时候不删除历史冷备。</li>
           </ul>
         </div>
@@ -2033,13 +2092,15 @@ const esc=s=>String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 let _saveBtn=null,_saveBtnAt=0;
 document.addEventListener('click',e=>{
   const b=e.target.closest&&e.target.closest('button');
-  if(b&&/保存/.test(b.textContent)){_saveBtn=b;_saveBtnAt=Date.now();}
+  if(b){const oc=b.getAttribute('onclick')||'';const tx=b.textContent.trim();
+    /* 全局规则（哥哥2026-12-18）：不管什么按钮，保存成功变绿「保存成功」5秒，失败变红 */
+    if(/保存|确定|应用|提交|启用|添加|创建|更新|改名|改服名|置顶|加入|确认/.test(tx)||/save|submit|apply|update|create|edit|confirm|add|rename/i.test(oc)){_saveBtn=b;_saveBtnAt=Date.now();}}
 },true);
 function saveFeedback(ok){
   const btn=_saveBtn;_saveBtn=null;
   if(!btn)return;
   const orig=btn.textContent.trim();
-  const label=ok?'✓ 保存成功':'✕ 保存失败';
+  const label=ok?'保存成功':'保存失败';
   const cls=ok?'save-ok':'save-fail';
   let target=btn;
   const apply=t=>{t.classList.remove('save-ok','save-fail');t.classList.add(cls);t.textContent=label;};
@@ -2513,7 +2574,7 @@ async function loadCoverTargets(level){
     const prefix=_coverScopePrefix(scope)||'/full';
     const seen=new Set();const targets=[];
     if(level==='primary'){
-      const views=await fetch(prefix+'/emby/Users/owner/Views').then(r=>r.json());
+      const views=await fetch(prefix+'/emby/Users/TheOne/Views').then(r=>r.json());
       (views.Items||[]).forEach(v=>{if(!seen.has(v.Id)){seen.add(v.Id);targets.push({id:v.Id,name:v.Name});}});
     }else{
       const subs=await api('/api/v1/mapping/sublists?adult_mode='+_coverAdultMode(scope));
@@ -2851,6 +2912,7 @@ function switchTab(t){
   if(t==='subs')loadSubsWall();
   if(t==='center'){loadBaseSources();loadProviders();loadMpSubs();loadCoverStyle();loadCoverTargets();loadRuntimeConfig();}
   if(t==='mapping'){loadEmbyViewsSettings();loadBoxsetsOrder();}
+  if(t==='board')loadProviderStats('board');
 }
 function syncMidnightBtn(){
   const m=state.viewMode||(state.midnightMode?'midnight':'normal');
@@ -3178,7 +3240,7 @@ async function loadDashboard(){
   document.getElementById('mountInfo').innerHTML=
     `在播放器中选择「添加 Emby 服务器」，三档模式各加一个服、地址固定模式互不串（地址只读联动配置总览「Vidora 挂载」组，改那里六地址全更新）：`+_mountRows+
     `<div style="margin-top:8px">· 旧地址：<code>${_lanBase}</code>${_tsBase?`（Tailscale：<code>${_tsBase}</code>）`:''}继续可用，跟随映射设置的播放器模式。<br>`+
-    `· 用户名：<code>${esc(m.username||'owner')}</code>（严格校验） · 密码：留空（内网免密）<br>`+
+    `· 用户名：<code>${esc(m.username||'TheOne')}</code>（严格校验） · 密码：留空（内网免密）<br>`+
     `· 模式 A 流转：未看收藏置顶「待观看」，看完自动归库，9~10 分或重刷汇聚「百看不厌」。</div>`;
   document.getElementById('vmsHint').textContent='虚拟 MediaSource '+(m.virtual_media_source?'已开启':'已关闭')+'，开关在上方配置总览「Vidora 挂载」组。';
   document.getElementById('tmdbStatus').textContent=d.tmdb_configured?'已配置 TMDB API Key（导入外部片单时自动补全 TMDB ID 与离线海报）':'未配置（填入后可自动补全豆瓣/IMDb/文本片单的海报与 TMDB ID）';
@@ -3201,13 +3263,14 @@ async function loadDashboard(){
   }
 
   document.getElementById('srcList').innerHTML=(d.sources||[]).map(s=>{
-    const role=s.kind==='emby_provider'?'纯供源池（0污染）':(s.kind==='emby_favorites'?'仅同步收藏':'全量基本盘');
+    const role=s.kind==='mp'?'订阅中心（置顶）':(s.kind==='emby_provider'?'纯供源池（0污染）':(s.kind==='emby_favorites'?'仅同步收藏':'全量基本盘'));
     return `<div class="row">
       <div><b>${esc(s.name)}</b> <span class="note">· ${role} · ${s.health}</span></div>
       <div style="display:flex;gap:6px;align-items:center">
-        ${s.kind!=='emby_provider'?`<span class="note">${s.last_success_at?new Date(s.last_success_at).toLocaleDateString('zh-CN'):'未同步'}</span><button class="btn ghost sm" onclick="syncSource('${s.source_id}','${esc(s.name)}','${s.kind}')">同步</button>`:'<span class="note">按需实时查源</span>'}
+        ${s.kind!=='emby_provider'?`<span class="note">${s.last_success_at?new Date(s.last_success_at).toLocaleDateString('zh-CN'):'未同步'}</span><button class="btn ghost sm" onclick="syncSource('${s.source_id}','${esc(s.name)}','${s.kind}')">同步</button>`:''}
+        ${s.username?`<button class="btn ghost sm" data-relogin-sid="${s.source_id}" style="${reloginStyle(s.source_id)}" onclick="openReloginModal('${s.source_id}','${esc(s.name)}','${esc(s.username)}',${!!s.has_saved_password})" title="输密码重新登录换 token，密码加密存储，401 时自动重登">${reloginLabel(s.source_id)}</button>`:''}
         <button class="btn ghost sm" onclick="editSourceDisplayName('${s.source_id}','${esc(s.name)}','${esc(s.custom_name||'')}')" title="自定义这台 Emby 服的名称，同步到播放器显示">改服名</button>
-        ${s.kind!=='emby'?`<button class="btn danger sm" onclick="deleteSource('${s.source_id}','${esc(s.name)}')">移除</button>`:''}
+        ${s.kind!=='emby'&&s.kind!=='mp'?`<button class="btn danger sm" onclick="deleteSource('${s.source_id}','${esc(s.name)}')">移除</button>`:''}
       </div>
     </div>`;
   }).join('')||'<div class="note">暂无来源</div>';
@@ -3546,6 +3609,7 @@ async function setViewMode(mode,opts){
   else if(state.tab==='missing')tasks.push(loadMissingCenter());
   else if(state.tab==='subs')tasks.push(loadSubsWall());
   else if(state.tab==='mapping')tasks.push(loadEmbyViewsSettings(),loadBoxsetsOrder());
+  else if(state.tab==='board')tasks.push(loadProviderStats('board'));
   else tasks.push(loadWorks());
   await Promise.all(tasks);
   if(state.tab!=='subs')loadSubsWall().catch(()=>{});
@@ -4543,6 +4607,7 @@ async function loadProviders(){
     _sortStrategy=st.sort_strategy||'hybrid';
     renderSortChainBar();
     renderProviderList();
+    loadProviderStats();
   }catch(_){}
 }
 const SCOPE_LABEL={all:'全部影视',movie:'电影',tv:'剧集',anime:'动漫',doc_variety:'综艺纪录',midnight:'午夜剧场'};
@@ -4556,7 +4621,7 @@ async function testAllProviders(){
   toast('正在并发测速全部 10 台供源服及其所有启用线路…');
   try{
     const r=await api('/api/v1/providers/test-all',{method:'POST'});
-    _providers=r.providers||_providers;renderProviderList();
+    _providers=r.providers||_providers;renderProviderList();loadProviderStats();
     toast(`全服测速完成：${r.ok_servers}/${r.total_servers} 台连通正常`);
   }catch(e){toast('测速失败：'+e.message);}
   if(btn)btn.disabled=false;
@@ -4624,7 +4689,7 @@ async function loadMissingCenter(){
     const ws=d.watch_settings||{};
     const lsum=ws.last_watch_summary||{};
     document.getElementById('wtEnabled').checked=ws.watch_enabled!==false;
-    document.getElementById('wtInterval').value=String(ws.watch_interval_hours??24);
+    document.getElementById('wtInterval').value=String(ws.watch_interval_hours??168);
     const ams=document.getElementById('wtAutoMpSub');if(ams)ams.checked=!!ws.auto_mp_subscribe;
     const amm=document.getElementById('wtAutoMpMid');if(amm)amm.checked=!!ws.auto_mp_subscribe_include_midnight;
     const amx=document.getElementById('wtAutoMpMax');if(amx)amx.value=String(ws.auto_mp_subscribe_max_per_run||3);
@@ -4652,7 +4717,7 @@ function renderMissingCenterUI(){
       +mcCard('missing',d.missing_count,'全服缺源（橙点）')
       +mcCard('unmatched',d.unmatched_count,'待匹配（无TMDB/IMDb）')
       +mcCard('stale',d.stale_count,'主服疑似断源')
-      +`<div class="kpi"><div class="n" style="font-size:20px">${ws.watch_enabled?'每 '+(ws.watch_interval_hours||24)+'h':'已关闭'}</div><div class="l">定时活跃盯源${ws.auto_mp_subscribe?' · 自动推MP已开':''}</div></div>`
+      +`<div class="kpi"><div class="n" style="font-size:20px">${ws.watch_enabled?((ws.watch_interval_hours||168)>=24?'每 '+Math.round((ws.watch_interval_hours||168)/24)+' 天':'每 '+(ws.watch_interval_hours||168)+'h'):'已关闭'}</div><div class="l">定时活跃盯源${ws.auto_mp_subscribe?' · 自动推MP已开':''}</div></div>`
       +`<div class="kpi"><div class="n" style="font-size:20px">${lastStr}</div><div class="l">上次轻巡检</div></div>`;
   }
   const fb=document.getElementById('mcFilterBar');
@@ -4862,14 +4927,14 @@ async function openDetailToStreams(workId){
 }
 function renderSortChainBar(){
   const el=document.getElementById('sortChainBar');if(!el)return;
-  el.innerHTML=`<span class="mt">${{server_first:'服优先',quality_first:'画质优先',hybrid:'混合：同档比服',custom:'自定义'}[_sortStrategy]||_sortStrategy}</span><span class="sc-pill" title="固定前置：在线可播、精确集优先，离线熔断降级"><span class="sc-idx">0</span><span>可用性（固定）</span></span><span class="note" style="opacity:.45">→</span>`+_sortChain.map((k,i)=>`
+  el.innerHTML=`<span class="sc-pill" title="固定前置：在线可播、精确集优先，离线熔断降级"><span class="sc-idx">0</span><span>可用性（固定）</span></span><span class="note" style="opacity:.45">→</span>`+_sortChain.map((k,i)=>`
     ${i>0?'<span class="note" style="opacity:.45">→</span>':''}
     <span class="sc-pill">
       <span class="sc-idx">${i+1}</span>
       <span>${esc(SORT_DIM_LABEL[k]||k)}</span>
       <button ${i===0?'disabled':''} onclick="moveSortDim(${i},-1)" title="前移优先级">←</button>
       <button ${i===_sortChain.length-1?'disabled':''} onclick="moveSortDim(${i},1)" title="后移优先级">→</button>
-    </span>`).join('');
+    </span>`).join('')+`<div style="flex-basis:100%;margin-top:2px"><span class="mt">${{server_first:'服优先',quality_first:'画质优先',hybrid:'混合：同档比服',custom:'自定义'}[_sortStrategy]||_sortStrategy}</span></div>`;
 }
 async function moveSortDim(idx,delta){
   const to=idx+delta;if(to<0||to>=_sortChain.length)return;
@@ -4900,13 +4965,24 @@ async function probeMissingWorks(fromCenter){
 }
 
 function lineRowHtml(sid,ln){
-  ln=ln||{url:'',enabled:true,note:''};
-  const lms=ln.latency_ms!=null?`<span class="mt" style="color:${ln.latency_ms<300?'#34d399':(ln.latency_ms<900?'var(--gold)':'#fb923c')}">${ln.latency_ms}ms</span>`:'';
+  ln=ln||{url:'',enabled:true,note:'',route_mode:'direct'};
+  const rm=ln.route_mode||'direct';
+  const routeSel=`<select class="sel" data-ln-route title="该线路出站规则：直连=只直连（默认）；只走代理；直连优先=失败切代理、恢复自动切回；代理优先=失败切直连、恢复自动切回" style="flex-shrink:0">
+    <option value="direct" ${rm==='direct'?'selected':''}>直连</option>
+    <option value="proxy" ${rm==='proxy'?'selected':''}>只走代理</option>
+    <option value="direct_first" ${rm==='direct_first'?'selected':''}>直连优先</option>
+    <option value="proxy_first" ${rm==='proxy_first'?'selected':''}>代理优先</option>
+  </select>`;
+  const isErr=ln.test_status==='error';
+  const latBadge=ln.latency_ms!=null?`<span class="mt" style="color:${ln.latency_ms<300?'#34d399':(ln.latency_ms<900?'var(--gold)':'#fb923c')}">${ln.latency_ms}ms</span>`:'';
+  const errBadge=isErr?`<span class="mt" style="color:#f87171;border:1px solid rgba(248,113,113,.45);background:rgba(248,113,113,.12);font-weight:700">${esc(ln.test_error||'异常')}</span>`:'';
+  const routeBadge=ln.route_used?`<span class="mt" style="${isErr?'color:#f87171;border:1px solid rgba(248,113,113,.45);background:rgba(248,113,113,.12);font-weight:700':'color:var(--muted)'}">${esc(ln.route_used)}</span>`:'';
   return `<div data-line-row="${sid}" style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">
     <label class="note" style="display:flex;gap:3px;align-items:center"><input type="checkbox" data-ln-en ${ln.enabled?'checked':''}>启用</label>
     <input class="search" data-ln-url value="${esc(ln.url)}" placeholder="https://线路地址" style="flex:2;min-width:200px">
     <input class="search" data-ln-note value="${esc(ln.name||ln.note||'')}" placeholder="线路名称（同步播放器，如：直连/中转）" style="flex:1;min-width:150px">
-    ${lms}
+    ${routeSel}
+    ${latBadge}${errBadge}${routeBadge}
     <button class="btn danger sm" onclick="if(confirm('确认删除这条线路？保存后生效，删除后不可恢复。'))this.closest('[data-line-row]').remove()">删</button>
   </div>`;
 }
@@ -4915,11 +4991,148 @@ function addLineRow(sid){
 }
 async function saveProviderLines(sid){
   const rows=[...document.querySelectorAll(`[data-line-row="${sid}"]`)];
-  const lines=rows.map(r=>{const nm=r.querySelector('[data-ln-note]').value.trim();return{url:r.querySelector('[data-ln-url]').value.trim(),enabled:r.querySelector('[data-ln-en]').checked,name:nm,note:nm};}).filter(x=>x.url);
+  const lines=rows.map(r=>{const nm=r.querySelector('[data-ln-note]').value.trim();return{url:r.querySelector('[data-ln-url]').value.trim(),enabled:r.querySelector('[data-ln-en]').checked,name:nm,note:nm,route_mode:r.querySelector('[data-ln-route]')?.value||'direct'};}).filter(x=>x.url);
   if(!lines.length){toast('至少保留一条线路（可禁用）');return;}
   const r=await api(`/api/v1/providers/${sid}/lines`,{method:'POST',body:JSON.stringify({lines})});
   _providers=r.providers||_providers;renderProviderList();toast('线路已保存，名称将同步到播放器');
 }
+
+/* 同步与请求设置弹窗（v2.4.56，哥哥定：放看板统计卡，保存即生效） */
+async function openSyncPolicy(){
+  document.getElementById('modalBody').innerHTML=`<div class="modal-body" style="padding-top:24px"><div class="note">加载同步与请求设置…</div></div>`;
+  document.getElementById('modalBg').classList.add('open');
+  let d;
+  try{d=await api('/api/v1/settings/sync-policy');}
+  catch(e){document.getElementById('modalBody').innerHTML=`<div class="modal-body" style="padding-top:24px"><div class="note">加载失败：${esc(e.message)}</div><div style="margin-top:14px"><button class="btn ghost sm" onclick="closeModal()">关闭</button></div></div>`;return;}
+  const row=(label,note,ctrl)=>`<div style="display:flex;align-items:center;justify-content:space-between;gap:14px;padding:13px 2px;border-bottom:1px solid var(--border)"><div style="min-width:0"><div style="font-size:14px;font-weight:600;color:var(--text)">${label}</div><div class="note" style="margin-top:2px">${note}</div></div><div style="flex-shrink:0">${ctrl}</div></div>`;
+  const num=(id,val,unit)=>`<span style="display:inline-flex;align-items:center;gap:6px"><input id="${id}" type="number" min="0" max="168" value="${val}" class="sel" style="width:76px;text-align:center"><span class="note">${unit}</span></span>`;
+  const tog=(id,on)=>`<label style="display:inline-flex;align-items:center;gap:7px;cursor:pointer" class="note"><input type="checkbox" id="${id}" ${on?'checked':''}> ${on?'开':'关'}</label>`;
+  document.getElementById('modalBody').innerHTML=`
+  <div class="modal-body" style="padding-top:24px">
+    <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px">
+      <div><h2 style="margin:0;font-size:19px">同步与请求设置</h2>
+      <div class="note" style="margin-top:4px">保存即生效（worker 约 30 秒内跟上）。有源缓存 ${d.cache_days} 天 · 缺源缓存 ${d.missing_cache_days} 天（与每周巡检同周期）。</div></div>
+      <button class="btn ghost sm" onclick="closeModal()">关闭</button>
+    </div>
+    <div style="margin-top:8px">
+      ${row('基本盘全量同步周期','基本盘 Emby 全量归档同步；有人播放自动让路',num('spSyncHours',d.sync_interval_hours,'小时'))}
+      ${row('事件通知','Emby 新入库/删除事件即时增量同步；关时只靠全量周期兜底',tog('spEvent',d.event_notify_enabled))}
+      ${row('供源巡检周期','活跃范围（待观看/观看中/订阅未入库/缺源/勾选片单，含追看）温和巡检，0=仅手动',num('spWatchDays',Math.round(d.watch_interval_days||7),'天'))}
+      ${row('今日播出巡检间隔','只查今日播出作品查新集（不受有源缓存挡）；默认 6 小时=一天 4 次，0=关闭',num('spTodayHours',d.today_watch_interval_hours,'小时'))}
+      ${row('按需查询','点开详情/播放单独询问各启用源，缺源缓存不挡（5 分钟内连点去重，熔断源自动跳过）',tog('spOnDemand',d.on_demand_query_enabled))}
+      ${row('401 自动重新登录','token 失效用已存密码自动重登换 token；关时 401 直接熔断告警',tog('spRelogin',d.auto_relogin_enabled))}
+    </div>
+    <div style="display:flex;align-items:center;gap:10px;margin-top:18px">
+      <button class="btn sm" id="spSaveBtn" onclick="saveSyncPolicy()">保存设置</button>
+      <span class="note" id="spStatus"></span>
+    </div>
+  </div>`;
+  ['spEvent','spOnDemand','spRelogin'].forEach(id=>{const el=document.getElementById(id);el.addEventListener('change',()=>{el.parentElement.lastChild.textContent=' '+(el.checked?'开':'关');});});
+}
+async function saveSyncPolicy(){
+  const btn=document.getElementById('spSaveBtn'),st=document.getElementById('spStatus');
+  const body={
+    sync_interval_hours:Number(document.getElementById('spSyncHours').value),
+    watch_interval_days:Number(document.getElementById('spWatchDays').value),
+    today_watch_interval_hours:Number(document.getElementById('spTodayHours').value),
+    event_notify_enabled:document.getElementById('spEvent').checked,
+    on_demand_query_enabled:document.getElementById('spOnDemand').checked,
+    auto_relogin_enabled:document.getElementById('spRelogin').checked,
+  };
+  if(!(body.sync_interval_hours>=1&&body.sync_interval_hours<=168)){st.textContent='基本盘周期须在 1–168 小时之间';return;}
+  if(!(body.watch_interval_days>=0&&body.watch_interval_days<=30)){st.textContent='普通巡检周期须在 0–30 天之间';return;}
+  if(!(body.today_watch_interval_hours>=0&&body.today_watch_interval_hours<=72)){st.textContent='今日播出间隔须在 0–72 小时之间';return;}
+  btn.disabled=true;st.textContent='保存中…';
+  try{
+    const d=await api('/api/v1/settings/sync-policy',{method:'POST',body:JSON.stringify(body)});
+    st.textContent=`已保存并生效：基本盘 ${d.sync_interval_hours} 小时 · 事件${d.event_notify_enabled?'开':'关'} · 巡检 ${d.watch_interval_days} 天 · 今日播出每 ${d.today_watch_interval_hours} 小时 · 按需${d.on_demand_query_enabled?'开':'关'} · 401重登${d.auto_relogin_enabled?'开':'关'}`;
+    toast('同步与请求设置已保存并生效');
+  }catch(e){st.textContent='保存失败：'+e.message;}
+  btn.disabled=false;
+}
+let _pvStatsLoading=false;
+function pvStatsStatus(state,msg){
+  const st=document.getElementById('boardPvStatsStatus'),tx=document.getElementById('boardPvStatsStatusTxt'),btn=document.getElementById('boardPvStatsRefreshBtn'),sel=document.getElementById('boardPvStatsHours');
+  if(st){st.className='pvst-status show '+state;}
+  if(tx)tx.innerHTML=msg;
+  if(btn){btn.disabled=state==='loading';btn.classList.toggle('pvst-loading',state==='loading');btn.textContent=state==='loading'?'刷新中…':'刷新统计';}
+  if(sel)sel.disabled=state==='loading';
+}
+async function loadProviderStats(prefix,manual){
+  const P=prefix==='board'?'board':'';
+  const el=document.getElementById(P==='board'?'boardProviderStats':'providerStats');
+  if(!el)return;
+  const hours=(document.getElementById(P==='board'?'boardPvStatsHours':'pvStatsHours')||{}).value||24;
+  const _ck='vlPvStatsCache:'+hours;
+  let _hasCache=false;
+  const _PVST_TTL=6*60*60*1000;
+  if(P==='board'&&!manual){
+    try{const c=JSON.parse(localStorage.getItem(_ck)||'null');
+      if(c&&c.html){_hasCache=true;el.innerHTML=c.html;
+        const b=document.getElementById('boardPvStatsBadge');if(b&&c.badge)b.textContent=c.badge;
+        const a=document.getElementById('boardProviderStatsAlerts');if(a)a.innerHTML=c.alerts||'';
+        pvStatsStatus('done','已更新 '+(c.at||''));
+        if(c.ts&&Date.now()-c.ts<_PVST_TTL)return;}
+    }catch(e){}
+  }
+  if(P==='board'){if(_pvStatsLoading)return;_pvStatsLoading=true;if(manual||!_hasCache)pvStatsStatus('loading',manual?'正在逐线测速（每服串行、限流防刷）…':'正在刷新统计…');}
+  try{
+    if(P==='board'&&manual){
+      try{const tr=await api('/api/v1/providers/test-all',{method:'POST'});
+        if(tr.providers){_providers=tr.providers;try{renderProviderList();}catch(e){}}
+        pvStatsStatus('loading',`测速完成 ${tr.ok_servers}/${tr.total_servers} 台连通，正在刷新统计…`);
+      }catch(e){pvStatsStatus('loading','测速失败（'+e.message+'），继续刷新统计…');}
+    }
+    const d=await api('/api/v1/providers/stats?hours='+hours+(manual?'&fresh=1':''));applyReloginBad(d.sources);
+    const badge=document.getElementById(P==='board'?'boardPvStatsBadge':'pvStatsBadge');
+    if(badge)badge.textContent=`${d.window_label||''} · 共 ${fmt(d.totals?.total||0)} 次 · 成功 ${fmt(d.totals?.ok||0)} · 401 ${fmt(d.totals?.auth_error||0)} · 错误率 ${d.totals?.error_rate||0}%${d.data_since?' · 记账自 '+d.data_since.replace('T',' ').slice(5,16):''}`;
+    const alertsEl=document.getElementById(P==='board'?'boardProviderStatsAlerts':'providerStatsAlerts');
+    if(alertsEl)alertsEl.innerHTML=(d.alerts||[]).map(a=>`<div class="pvst-alert ${a.level==='warning'?'warn':''}"><b>${a.level==='critical'?'🔴':'🟡'} ${esc(a.name)}</b>：${esc(a.message)}</div>`).join('');
+    const srcs=(d.sources||[]).filter(x=>x.kind!=='emby'||x.total>0);
+    if(!srcs.length){el.innerHTML='<div class="note">暂无统计数据（v2.4.53 起开始记账，聚合/搜索/测速后此处显示）</div>';if(P==='board'){_pvStatsLoading=false;pvStatsStatus('done','已更新 '+new Date().toLocaleTimeString('zh-CN',{hour12:false}));}return;}
+    el.innerHTML='<div class="pvst-grid">'+srcs.map(x=>{
+      const c=x.circuit||{};
+      const open=c.state&&c.state!=='closed';
+      const badgeCls=open?'bad':(!x.provider_enabled?'off':((x.error_rate>50&&x.total>=20&&x.health_status!=='ok')?'warn':((x.auth_error>0&&x.circuit&&x.circuit.consecutive_auth_failures>0)?'warn':'ok')));
+      const badgeTxt=x.kind==='mp'?'订阅中心':(open?(c.reason==='auth'?'🔴 token失效·熔断中':'🔴 熔断中'):(!x.provider_enabled?'未启用':(x.total===0?'无请求':((x.error_rate>50&&x.total>=20&&x.health_status!=='ok')?'错误率高':'正常'))));
+      const rateColor=x.error_rate>50?'var(--red)':(x.error_rate>10?'var(--gold)':'var(--green)');
+      const trend=(hours<=24?(x.hourly||[]):(x.daily||[]));
+      const _ep=x.endpoints||{};const _epN=k=>((_ep[k]||{}).total||0);
+      const _epParts=[`聚合 ${fmt(_epN('items')+_epN('episodes'))}（items ${fmt(_epN('items'))}/episodes ${fmt(_epN('episodes'))}）`,`测速 ${fmt(_epN('test'))}`,`搜索 ${fmt(_epN('search'))}`,`重登 ${fmt(_epN('relogin'))}`];
+      Object.keys(_ep).forEach(k=>{if(!['items','episodes','test','search','relogin'].includes(k)&&_epN(k)>0)_epParts.push(`${k==='playback_info'?'播放信息':k} ${fmt(_epN(k))}`);});
+      const maxT=Math.max(1,...trend.map(t=>t.total));
+      const bars=trend.length?trend.map(t=>`<i class="${t.errors>0&&t.errors>=t.ok?'err':''}" style="height:${Math.max(4,Math.round(t.total*100/maxT))}%" title="${esc(t.label)} 共${t.total} 成功${t.ok} 401:${t.auth_error}"></i>`).join(''):'<span class="note">暂无趋势数据</span>';
+      return `<div class="pvst-card ${open?'alert':''}">
+        <div class="pvst-head"><span class="pvst-name" title="${esc(x.name)}">${esc(x.name)}</span><span class="pvst-badge ${badgeCls}">${badgeTxt}</span></div>
+        <div class="pvst-nums">
+          <div class="pvst-num"><b>${fmt(x.total)}</b><span>请求</span></div>
+          <div class="pvst-num"><b style="color:var(--green)">${fmt(x.ok)}</b><span>成功</span></div>
+          <div class="pvst-num"><b style="color:${x.auth_error?'var(--red)':'inherit'}">${fmt(x.auth_error)}</b><span>401/403</span></div>
+          <div class="pvst-num"><b style="color:${rateColor}">${x.error_rate}%</b><span>错误率</span></div>
+          <div class="pvst-num"><b>${x.avg_latency_ms||0}<small style="font-size:11px;color:var(--muted)">ms</small></b><span>平均延迟（含失败）</span></div>
+        </div>
+        <div class="pvst-bar"><i style="width:${Math.min(100,x.error_rate)}%;background:${rateColor}"></i></div>
+        <div class="note">峰值时段 ${esc(x.peak_hour||'-')}（${fmt(x.peak_hour_total||0)} 次）· 5xx ${fmt(x.server_error)} · 网络 ${fmt(x.network_error+x.timeout_error)} · 近24h ${fmt(x.last_24h?.total||0)} 次/401 ${fmt(x.last_24h?.auth_error||0)}</div>
+        <div class="note">端点构成：${_epParts.join(' · ')}</div>
+        ${open?`<div class="note" style="color:#fca5a5;margin-top:4px">连续401 ${c.consecutive_auth_failures} 次 · 熔断至 ${esc((c.open_until||'').replace('T',' ').slice(0,16))} 后自动探测</div>`:''}
+        ${x.last_error?`<div class="note" style="margin-top:4px">最近错误：${esc(x.last_error)}</div>`:''}
+        ${((x.lines&&x.lines.length)||x.unassigned_total)?`<div class="pvst-lines">${(x.lines||[]).map(L=>`<div class="pvst-line ${L.bad?'bad':(L.state==='ok'?'ok':'')}"><span class="dot"></span><b>${esc(L.label)}</b><span>${esc(L.state_text)}${L.last_status?' · HTTP '+L.last_status:''}</span>${L.latency_ms?`<span>${L.latency_ms}ms</span>`:''}<span>${L.last_success_at?'最近成功 '+esc(L.last_success_at):'无成功记录'}</span><span title="累计共${L.cumulative_total||0}次/错${L.cumulative_errors||0}">本时段共${L.total||0}次/错${L.errors||0}</span></div>`).join('')}${x.unassigned_total?`<div class="pvst-line"><span class="dot"></span><b>未归线</b><span>历史数据/无线路请求</span><span>本时段共${x.unassigned_total}次/错${x.unassigned_errors||0}</span></div>`:''}</div>`:''}
+        <div class="pvst-trend">${bars}</div>
+        <div class="note" style="display:flex;justify-content:space-between"><span>${esc(trend[0]?.label||'')}</span><span>${hours<=24?'每小时趋势':'每日趋势'}</span><span>${esc(trend[trend.length-1]?.label||'')}</span></div>
+        ${open?`<div style="margin-top:10px"><button class="btn ghost sm" onclick="resetProviderCircuit('${x.source_id}','${esc(x.name)}')">换好 token 后重置熔断</button></div>`:''}
+      </div>`;
+    }).join('')+'</div><div class="note" style="margin-top:10px">'+esc(d.scope_note||'')+' · 生成于 '+esc((d.generated_at||'').replace('T',' ').slice(0,19))+'</div>';
+    if(P==='board'){try{localStorage.setItem(_ck,JSON.stringify({html:el.innerHTML,badge:(document.getElementById('boardPvStatsBadge')||{}).textContent||'',alerts:(document.getElementById('boardProviderStatsAlerts')||{}).innerHTML||'',at:new Date().toLocaleTimeString('zh-CN',{hour12:false}),ts:Date.now()}));}catch(e){}
+      _pvStatsLoading=false;pvStatsStatus('done','已更新 '+new Date().toLocaleTimeString('zh-CN',{hour12:false}));}
+  }catch(e){if(!_hasCache)el.innerHTML='<div class="note">统计加载失败：'+esc(e.message)+'</div>';if(P==='board'){_pvStatsLoading=false;pvStatsStatus('fail','刷新失败：'+esc(e.message)+' <button class="btn ghost sm" onclick="loadProviderStats(\'board\')">重试</button>');}}
+}
+if(!window._pvStatsTimer){window._pvStatsTimer=setInterval(()=>{if(document.getElementById('boardProviderStats'))loadProviderStats('board');},6*60*60*1000);}
+async function resetProviderCircuit(sid,name){
+  if(!confirm(`确认重置「${name}」的熔断？请先确认 token 已换好，重置后立即恢复探测。`))return;
+  try{await api(`/api/v1/providers/${sid}/circuit/reset`,{method:'POST'});toast('熔断已重置，恢复探测');loadProviderStats();loadProviderStats('board');}
+  catch(e){toast('重置失败：'+e.message);}
+}
+const _openProviderLines=new Set();
 function renderProviderList(){
   const el=document.getElementById('providerList');if(!el)return;
   const badge=document.getElementById('pvCountBadge');
@@ -4933,6 +5146,7 @@ function renderProviderList(){
     const scTxt=formatScopeText(p.category_scope);
     const scBadge=`<span class="mt" style="${scTxt!=='全部'?'color:var(--gold);border:1px solid rgba(245,185,66,.35)':''}">范围：${esc(scTxt)}</span>`;
     const cdBadge=p.in_cooldown?`<span class="mt" style="color:#f97316;border:1px solid rgba(249,115,22,.4)">故障熔断冷却中</span>`:'';
+    const badBadge=(p.bad_line_count>0)?`<span class="mt" style="color:#f87171;border:1px solid rgba(248,113,113,.45);background:rgba(248,113,113,.12);font-weight:700">异常 ${p.bad_line_count} 条</span>`:'';
     const warnPub=p.needs_public_url?`<span style="color:var(--gold);font-size:11.5px;margin-left:6px">⚠ 当前为容器内网地址，点「对外直链」设成局域网/Tailscale IP 后 Vidora 即可 302 播放</span>`:'';
     return `<div class="vm-row ${p.provider_enabled?'':'is-hidden'}">
       <div style="display:flex;align-items:center;gap:11px;min-width:0;flex:1">
@@ -4942,13 +5156,13 @@ function renderProviderList(){
             <span>${esc(p.name)}</span>
             <span class="mt">${esc(p.role_label)}</span>
             <span class="mt" style="${p.provider_enabled?'color:var(--accent)':''}">${rankLabel}</span>
-            ${bkBadge}${scBadge}${cdBadge}
+            ${bkBadge}${badBadge}${scBadge}${cdBadge}${p.username?`<span class="mt" style="${p.has_saved_password?'color:#34d399;border:1px solid rgba(52,211,153,.35)':'color:var(--gold);border:1px solid rgba(245,185,66,.35)'}">${p.has_saved_password?'已存密码·401自动重登':'未存密码'}</span>`:''}
             <span class="note" style="font-size:11.5px">${esc(p.health)} · ${latStr}</span>
           </div>
           <div class="note" style="font-size:11.5px;margin-top:2px">
             直链基址：<code>${esc(p.effective_public_url||'—')}</code>${warnPub}
           </div>
-          <details style="margin-top:6px">
+          <details style="margin-top:6px" data-lines-sid="${p.source_id}" ${_openProviderLines.has(p.source_id)?'open':''} ontoggle="this.open?_openProviderLines.add('${p.source_id}'):_openProviderLines.delete('${p.source_id}')">
             <summary class="note" style="cursor:pointer;font-size:12px">线路 ${(p.lines||[]).length} 条 · 启用 ${(p.lines||[]).filter(x=>x.enabled).length} 条（点开增删 / 启停 / 改服名同步播放器 / 择优）</summary>
             <div id="lines-${p.source_id}" style="margin-top:6px;display:grid;gap:5px">
               ${(p.lines||[]).map(ln=>lineRowHtml(p.source_id,ln)).join('')}
@@ -4967,7 +5181,6 @@ function renderProviderList(){
         <button class="btn ghost sm" ${i===0?'disabled':''} onclick="topProvider(${i})" title="设为主线路">置顶</button>
         <button class="btn ghost sm" onclick="openScopeModal('${p.source_id}')">适用范围</button>
         <button class="btn ghost sm" onclick="testProvider('${p.source_id}','${esc(p.name)}')">测速</button>
-        <button class="btn ghost sm" onclick="editSourceDisplayName('${p.source_id}','${esc(p.name)}','${esc(p.custom_name||'')}')" title="自定义这台 Emby 服的名称，同步到 Vidora/SenPlayer/Infuse 显示">改服名</button>
         <button class="btn ghost sm" onclick="editProviderPublicUrl('${p.source_id}','${esc(p.name)}','${esc(p.public_url||p.effective_public_url||'')}')">对外直链</button>
         <button class="btn ${p.provider_enabled?'':'ghost'} sm" onclick="toggleProvider('${p.source_id}',${!p.provider_enabled})">${p.provider_enabled?'已加入线路':'未加入'}</button>
         ${p.kind!=='emby'?`<button class="btn danger sm" onclick="deleteSource('${p.source_id}','${esc(p.name)}')">移除</button>`:''}
@@ -5094,8 +5307,67 @@ async function testProvider(sid,name){
   toast(r.ok?`「${name}」连通正常（${r.latency_ms}ms）`:`「${name}」连接异常：${r.error||'超时'}`);
   await loadProviders();
 }
+const _reloginOk={},_reloginBad={};
+function reloginOkActive(sid){return _reloginOk[sid]&&_reloginOk[sid]>Date.now();}
+function reloginLabel(sid){return reloginOkActive(sid)?'登录成功':(_reloginBad[sid]?'需重新登录':'重新登录');}
+function reloginStyle(sid){return reloginOkActive(sid)?'background:#123524;color:#3ddc84;border-color:#1f6b43':(_reloginBad[sid]?'background:#3a1518;color:#ff7a72;border-color:#7a2b31':'');}
+function refreshReloginButtons(){
+  document.querySelectorAll('[data-relogin-sid]').forEach(b=>{const sid=b.getAttribute('data-relogin-sid');b.textContent=reloginLabel(sid);b.style.cssText=reloginStyle(sid);});
+}
+function applyReloginBad(sources){
+  (sources||[]).forEach(x=>{const c=x.circuit||{};const bad=c.reason==='auth'&&(c.state==='open'||c.state==='half_open'||(c.consecutive_auth_failures||0)>0);if(bad)_reloginBad[x.source_id]=true;else delete _reloginBad[x.source_id];});
+  refreshReloginButtons();
+}
+function markReloginOk(sid){
+  delete _reloginBad[sid];
+  _reloginOk[sid]=Date.now()+30000;
+  document.querySelectorAll(`[data-relogin-sid="${sid}"]`).forEach(b=>{b.textContent='登录成功';b.style.cssText=reloginStyle(sid);});
+  setTimeout(()=>{delete _reloginOk[sid];refreshReloginButtons();},30000);
+}
+function openReloginModal(sid,name,username,hasSaved){
+  document.getElementById('modalBody').innerHTML=`
+    <div style="padding:24px 26px">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+        <h2 style="margin:0;font-size:18px">重新登录「${esc(name)}」</h2>
+        <button class="btn ghost sm" onclick="closeModal()">关闭</button>
+      </div>
+      <div class="note" style="margin-bottom:14px">输密码登录成功即换新 token 并加密存储密码（密钥与密文分离、不回显明文）；之后 token 失效会自动重新登录一次。线路、优先级、角色不变；登录失败不覆盖旧 token。${hasSaved?'当前已存密码，可改密码重新存入或清除。':'当前未存密码，本次登录后存入。'}</div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+        <div><div class="note" style="margin-bottom:4px">登录用户名</div>
+          <input class="search" id="rlUser" value="${esc(username||'')}" style="width:100%"></div>
+        <div><div class="note" style="margin-bottom:4px">登录密码（无则留空）</div>
+          <input class="search" id="rlPass" type="password" placeholder="密码" style="width:100%" autocomplete="current-password"></div>
+      </div>
+      <div class="note" id="rlOut" style="margin-top:10px;min-height:20px"></div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;flex-wrap:wrap">
+        ${hasSaved?`<button class="btn danger" onclick="clearProviderPassword('${sid}','${esc(name)}')">清除已存密码</button>`:''}
+        <button class="btn ghost" onclick="closeModal()">取消</button>
+        <button class="btn" id="rlBtn" onclick="submitRelogin('${sid}','${esc(name)}')">登录换 token 并存密码</button>
+      </div>
+    </div>`;
+  document.getElementById('modalBg').classList.add('open');
+  setTimeout(()=>document.getElementById('rlPass')?.focus(),50);
+}
+async function submitRelogin(sid,name){
+  const btn=document.getElementById('rlBtn'),out=document.getElementById('rlOut');
+  const username=document.getElementById('rlUser').value.trim(),password=document.getElementById('rlPass').value;
+  btn.disabled=true;out.textContent='正在登录换 token…';
+  try{
+    const r=await api(`/api/v1/providers/${sid}/relogin`,{method:'POST',body:JSON.stringify({username,password})});
+    _providers=r.providers||_providers;renderProviderList();loadProviderStats();loadProviderStats('board',true);markReloginOk(sid);
+    toast(r.test&&r.test.ok?`「${name}」重新登录成功，测速 ${r.test.latency_ms}ms`:`「${name}」已换 token，测速异常：${(r.test||{}).error||''}`);
+    closeModal();
+  }catch(e){out.innerHTML=`<span style="color:var(--red)">重新登录失败：${esc(e.message)}（旧 token 未覆盖）</span>`;}
+  btn.disabled=false;
+}
+async function clearProviderPassword(sid,name){
+  if(!confirm(`确认清除「${name}」已存密码？清除后 token 失效不再自动重新登录，走熔断告警。`))return;
+  const r=await api(`/api/v1/providers/${sid}/password/clear`,{method:'POST'});
+  _providers=r.providers||_providers;renderProviderList();closeModal();
+  toast(`已清除「${name}」已存密码`);
+}
 async function editProviderPublicUrl(sid,name,cur){
-  const val=prompt(`设置「${name}」给 Vidora 302 跳转用的客户端可达地址（如 http://192.168.1.10:8096，留空则沿用原地址）：`,cur||'');
+  const val=prompt(`设置「${name}」给 Vidora 302 跳转用的客户端可达地址（如 http://100.64.0.10:8096，留空则沿用原地址）：`,cur||'');
   if(val===null)return;
   const r=await api(`/api/v1/providers/${sid}/public-url`,{method:'POST',body:JSON.stringify({public_url:val.trim()})});
   _providers=r.providers||_providers;renderProviderList();
@@ -5893,7 +6165,7 @@ function isVlSuper(){return !_me||_me.role==='super_admin';}
 function vlRoleLabel(r){return r==='super_admin'?'超级管理员':(r==='admin'?'管理员':'普通用户');}
 function renderUserChip(){
   const el=document.getElementById('userChip');if(!el)return;
-  const name=_me?(_me.display_name||_me.username):'owner';
+  const name=_me?(_me.display_name||_me.username):'TheOne';
   const role=_me?vlRoleLabel(_me.role):'超级管理员';
   el.innerHTML='<span role="button" tabindex="0" title="切换用户" aria-label="切换用户" onclick="openVlLogin()" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();openVlLogin();}" style="display:inline-block;text-align:right;vertical-align:middle;cursor:pointer"><b>'+esc(name)+'</b><br><span style="opacity:.65">'+role+'</span></span>';
   const uc=document.getElementById('usersCard');
@@ -6034,6 +6306,7 @@ async function bootBackend(){
   if(_bootStarted)return;_bootStarted=true;
   if(isVlAdmin())loadVlUsers();
   const _restoredRoute=restoreRoute();
+  if(state.tab==='board')loadProviderStats('board'); /* v2.4.68 刷新停留看板也要加载统计（此前漏触发，永远加载中） */
   try{
     const _md=await api('/api/v1/settings/emby-views?adult_mode='+currentAdultMode());
     const _pm=_md.midnight_mode||'normal';
@@ -6062,6 +6335,7 @@ async function bootBackend(){
   else if(state.tab==='tombstones')_bootTasks.push(loadTombstones());
   else if(state.tab==='center')_bootTasks.push(loadBaseSources(),loadProviders(),loadMpSubs(),loadCoverStyle(),loadCoverTargets(),loadRuntimeConfig(),loadVlUsers());
   else if(state.tab==='mapping')_bootTasks.push(loadEmbyViewsSettings(),loadBoxsetsOrder());
+  else if(state.tab==='board')_bootTasks.push(loadProviderStats('board'));
   Promise.allSettled(_bootTasks).then(async()=>{
     if(_routeDetailId){try{await openDetail(_routeDetailId);}catch(_){}}
     if(_routeScrollY>0)requestAnimationFrame(()=>window.scrollTo(0,_routeScrollY));
@@ -6073,7 +6347,6 @@ async function bootBackend(){
   }).catch(()=>{});
 }
 (async()=>{
-  try{const _ss=await fetch('/api/v1/setup/status').then(r=>r.json());if(_ss&&_ss.needs_setup){location.replace('/setup');return;}}catch(_){}
   await loadMe();
   if(_authInfo&&(_authInfo.explicit_session||_authInfo.trusted_super_available)){
     enterBackend();bootBackend();

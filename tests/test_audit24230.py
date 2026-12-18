@@ -75,7 +75,7 @@ def test_setup_status_and_opensource_license_status():
     assert set(body) <= {"completed", "needs_setup", "version", "works", "initial_works", "configured"}
     assert all(isinstance(v, bool) for v in body["configured"].values())
     lic = client.get("/api/v1/setup/license/status").json()
-    # 开源口径：无激活/试用/降级，全部功能可用，不透序列号等旧授权字段
+    # 无激活/试用/降级，全部功能可用，不透序列号等旧授权字段
     assert lic["edition"] == "open-source" and lic["enforcement"] is False
     for secret_key in ("serial", "issued_to", "features", "machine_id"):
         assert secret_key not in lic

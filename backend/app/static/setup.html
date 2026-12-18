@@ -42,7 +42,7 @@ async function render(){
   ${field('https_proxy','HTTPS 代理（留空与上面相同）','http://192.168.1.10:7899')}
   ${field('no_proxy','不走代理 NO_PROXY（可留空，自动绕过局域网）','localhost,127.0.0.1,192.168.0.0/16')}
   ${nav(true,'testProxy()','测试代理并继续',true)}`;}
- if(step===2){c.innerHTML=`<h2>连接基本盘 Emby<span class="tag opt">可选</span></h2><div class="hint">你的主 Emby 服务器，填了自动登记为基本盘源并同步你的库。API Key 在 Emby 后台 → 高级 → API 密钥新建。同机部署地址可用 <code>http://host.docker.internal:8096</code>。<b>不强制填，可跳过</b>：跳过后库为空，之后在设置页补填基本盘再同步。<b>没填的影响：海报墙与资源信息获取会受影响——没有你自己库的海报、播放线路与新片同步。</b></div>
+ if(step===2){c.innerHTML=`<h2>连接基本盘 Emby<span class="tag opt">可选</span></h2><div class="hint">你的主 Emby 服务器，填了自动登记为基本盘源并同步你的库。API Key 在 Emby 后台 → 高级 → API 密钥新建。同机部署地址可用 <code>http://host.docker.internal:8096</code>。<b>不强制填，可跳过</b>：跳过后只能看内置初始源的影视资源，之后在设置页补填基本盘再同步。<b>没填的影响：海报墙与资源信息获取会受影响——没有你自己库的海报、播放线路与新片同步。</b></div>
   ${field('emby_new_host','Emby 地址（可留空跳过）','http://192.168.1.10:8096')}${field('emby_new_apikey','Emby API Key（可留空跳过）','粘贴 API Key','password')}
   ${nav(true,'testEmby()','测试连接并继续',true)}`;}
  if(step===3){c.innerHTML=`<h2>连接 MoviePilot<span class="tag opt">可选</span></h2><div class="hint">订阅中心同步与推送订阅用。没有 MP 可跳过。</div>
@@ -54,14 +54,14 @@ async function render(){
   ${field('trakt_client_id','Trakt Client ID')}<div class="row"><button onclick="traktStart()">发起设备授权</button></div>
   <div id="traktBox" class="hint" style="margin-top:14px"></div>${nav(true,'go(6)','继续',true)}`;}
  if(step===6){c.innerHTML=`<h2>媒体库映射</h2><div class="hint">默认一级 12 项：追看、我的、订阅中心、自定义片单与八大类（电影/电视剧/动漫/综艺/纪录片/演唱会/儿童片/午夜剧场），地区二级子片单，午夜常规隔离。顺序、平铺/合集、二级升主之后在「映射设置」随时调。</div>
-  ${field('emby_server_name','虚拟服名称','Virtual Library')}${field('emby_username','播放器登录用户名','owner')}
+  ${field('emby_server_name','虚拟服名称','Virtual Library')}${field('emby_username','播放器登录用户名','TheOne')}
   ${field('emby_password','播放器登录密码（可留空，内网免密）','','password')}${nav(true,'saveMapping()','使用默认映射继续')}`;}
- if(step===7){const hasEmby=!!(V.emby_new_host&&V.emby_new_apikey);c.innerHTML=`<h2>首次同步</h2><div class="hint">${hasEmby?'保存配置并开始从基本盘 Emby 全量同步。库大时需要几分钟，可先进入管理台，同步后台继续。':'未配置基本盘 Emby：将跳过首次同步，库暂为空。海报墙与资源信息获取会受影响，之后在设置页补填基本盘 Emby 即自动登记并同步。'}${(!V.http_proxy&&!V.https_proxy)?'<br>未配置网络代理：TMDB 元数据、海报等外网资源信息获取可能失败或很慢，之后可在设置页补。':''}</div>
+ if(step===7){const hasEmby=!!(V.emby_new_host&&V.emby_new_apikey);c.innerHTML=`<h2>首次同步</h2><div class="hint">${hasEmby?'保存配置并开始从基本盘 Emby 全量同步。库大时需要几分钟，可先进入管理台，同步后台继续。':'未配置基本盘 Emby：将跳过首次同步，当前只能看内置初始源的影视资源。海报墙与资源信息获取会受影响，之后在设置页补填基本盘 Emby 即自动登记并同步。'}${(!V.http_proxy&&!V.https_proxy)?'<br>未配置网络代理：TMDB 元数据、海报等外网资源信息获取可能失败或很慢，之后可在设置页补。':''}</div>
   <div class="bar"><i id="bar"></i></div><div class="hint" id="syncMsg">尚未开始</div>
   ${nav(true,'finishSync()',hasEmby?'保存并开始同步':'保存并完成（跳过同步）')}`;}
  if(step===8){const o=location.origin;c.innerHTML=`<h2>完成 🎉</h2><div class="hint">在 Vidora / SenPlayer / Infuse 添加 Emby 服务器，三档各一个地址：</div>
   <ul><li>常规（隐藏午夜）：<code>${o}/regular</code></li><li>全库（含午夜）：<code>${o}/full</code></li>
-  <li>午夜剧场：<code>${o}/midnight</code></li><li>用户名：<code>${V.emby_username||'owner'}</code>，密码：${V.emby_password?'你刚设置的密码':'留空'}</li></ul>
+  <li>午夜剧场：<code>${o}/midnight</code></li><li>用户名：<code>${V.emby_username||'TheOne'}</code>，密码：${V.emby_password?'你刚设置的密码':'留空'}</li></ul>
   <div class="row"><button class="primary" onclick="location.href='/'">进入管理台</button></div>`;}
 }
 async function testProxy(){grab(['http_proxy','https_proxy','no_proxy']);

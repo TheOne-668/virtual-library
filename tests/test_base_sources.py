@@ -32,7 +32,7 @@ def _engine():
 def test_initial_overlay_hide_delete():
     Session = _engine()
     with Session() as s:
-        emby = Source(kind="emby", name="HomeEmby（New）", base_url="http://x", enabled=True)
+        emby = Source(kind="emby", name="TheOne（New）", base_url="http://x", enabled=True)
         s.add(emby); s.flush()
         w1 = Work(media_type="movie", canonical_title="Emby片")
         w2 = Work(media_type="movie", canonical_title="初始独有")
@@ -65,11 +65,11 @@ def test_initial_overlay_hide_delete():
 
 
 def test_display_source_name_shows_real_server_name():
-    generic = Source(kind="emby", name="基本盘 Emby", config_json={"server_name": "HomeEmby（New）"})
-    assert bs.display_source_name(generic) == "基本盘 Emby（HomeEmby（New））"
-    remote = Source(kind="emby", name="基本盘 Emby", config_json={"remote_server_name": "HomeEmby（影视）"})
-    assert bs.display_source_name(remote) == "基本盘 Emby（HomeEmby（影视））"
+    generic = Source(kind="emby", name="基本盘 Emby", config_json={"server_name": "TheOne（New）"})
+    assert bs.display_source_name(generic) == "基本盘 Emby（TheOne（New））"
+    remote = Source(kind="emby", name="基本盘 Emby", config_json={"remote_server_name": "TheOne（影视）"})
+    assert bs.display_source_name(remote) == "基本盘 Emby（TheOne（影视））"
     unknown = Source(kind="emby", name="基本盘 Emby", config_json={})
     assert bs.display_source_name(unknown) == "基本盘 Emby"
-    named = Source(kind="emby", name="HomeEmby（New）", config_json={"server_name": "HomeEmby（New）"})
-    assert bs.display_source_name(named) == "HomeEmby（New）"
+    named = Source(kind="emby", name="TheOne（New）", config_json={"server_name": "TheOne（New）"})
+    assert bs.display_source_name(named) == "TheOne（New）"

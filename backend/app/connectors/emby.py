@@ -6,43 +6,73 @@ import httpx
 from ..core import config
 
 
+class EmbyAuthError(RuntimeError):
+    """登录被拒/登录接口异常，带 HTTP 状态码供上层区分账号问题与线路问题。"""
+
+    def __init__(self, message: str, status_code=None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
 class EmbyConnector:
-    def __init__(self, host: Optional[str] = None, apikey: Optional[str] = None, timeout: float = 60.0):
+    def __init__(self, host: Optional[str] = None, apikey: Optional[str] = None, timeout: float = 60.0,
+                 route_mode: str = "direct", route_key: str = ""):
         self.host = (host or config.EMBY_NEW_HOST).rstrip("/")
         self.base = self.host + "/emby"
         self.apikey = apikey if apikey is not None else config.EMBY_NEW_APIKEY
-        self.client = httpx.Client(
-            timeout=timeout,
-            headers={"X-Emby-Token": self.apikey, "Accept": "application/json"},
-        )
+        self.timeout = timeout
+        # 每线代理规则（v2.4.69）：默认直连，私网强制直连，不吃 env 全局代理
+        self.route_mode = route_mode or "direct"
+        self.route_key = route_key or ""
 
     def close(self) -> None:
-        self.client.close()
+        pass
+
+    def _request(self, path: str, params: Any = None, timeout: Optional[float] = None):
+        from ..services import route_policy as _route
+
+        resp, _used = _route.routed_request(
+            "GET", self.base + path, route_mode=self.route_mode,
+            route_key=self.route_key, timeout=timeout or self.timeout,
+            headers={"X-Emby-Token": self.apikey, "Accept": "application/json"},
+            params=params, follow_redirects=True)
+        return resp
 
     @staticmethod
-    def authenticate_by_name(host: str, username: str, password: str = "", timeout: float = 20.0) -> Tuple[str, str, str]:
-        """使用普通 Emby 账号密码登录外部 Emby 服，返回 (access_token, user_id, server_name)。无需管理员 API Key。"""
+    def authenticate_by_name(host: str, username: str, password: str = "", timeout: float = 20.0,
+                             route_mode: str = "direct", route_key: str = "") -> Tuple[str, str, str]:
+        """使用普通 Emby 账号密码登录外部 Emby 服，返回 (access_token, user_id, server_name)。无需管理员 API Key。
+        按该线 route_mode 走直连/代理（v2.4.69，默认直连）；transport 失败按规则切路。"""
+        from ..services import route_policy as _route
+
         base = host.rstrip("/") + "/emby"
         headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
             "X-Emby-Authorization": 'MediaBrowser Client="VirtualLibrary", Device="NAS", DeviceId="vl-sync-client", Version="1.3.0"',
         }
-        with httpx.Client(timeout=timeout, headers=headers) as cli:
-            r = cli.post(f"{base}/Users/AuthenticateByName", json={"Username": username, "Pw": password})
-            r.raise_for_status()
-            data = r.json()
-            tok = str(data.get("AccessToken") or "")
-            uid = str((data.get("User") or {}).get("Id") or "")
-            if not tok or not uid:
-                raise RuntimeError("Emby 登录未返回 AccessToken 或 UserId")
-            sname = ""
-            try:
-                info = cli.get(f"{base}/System/Info/Public").json()
-                sname = str(info.get("ServerName") or "")
-            except Exception:
-                pass
-            return tok, uid, sname
+        r, _used = _route.routed_request(
+            "POST", f"{base}/Users/AuthenticateByName",
+            route_mode=route_mode, route_key=route_key,
+            timeout=timeout, headers=headers,
+            json={"Username": username, "Pw": password})
+        if r.status_code >= 400:
+            raise EmbyAuthError(f"HTTP {r.status_code}", status_code=int(r.status_code))
+        data = r.json()
+        tok = str(data.get("AccessToken") or "")
+        uid = str((data.get("User") or {}).get("Id") or "")
+        if not tok or not uid:
+            raise RuntimeError("Emby 登录未返回 AccessToken 或 UserId")
+        sname = ""
+        try:
+            info_resp, _used = _route.routed_request(
+                "GET", f"{base}/System/Info/Public",
+                route_mode=route_mode, route_key=route_key,
+                timeout=timeout, headers=headers)
+            sname = str(info_resp.json().get("ServerName") or "")
+        except Exception:
+            pass
+        return tok, uid, sname
 
     def fetch_user_favorites(self, user_id: str, fields: str = "") -> List[Dict[str, Any]]:
         """仅拉取指定用户的收藏列表（Movie & Series），1 秒完成、绝不扫描外服全库。"""
@@ -59,7 +89,7 @@ class EmbyConnector:
         return list(data.get("Items") or [])
 
     def get(self, path: str, **params: Any) -> Any:
-        r = self.client.get(self.base + path, params=params)
+        r = self._request(path, params=params)
         r.raise_for_status()
         return r.json()
 
@@ -143,8 +173,8 @@ class EmbyConnector:
             return 0
 
     def fetch_image(self, item_id: str, image_type: str = "Primary", max_width: int = 400) -> Optional[Tuple[bytes, str]]:
-        r = self.client.get(
-            f"{self.base}/Items/{item_id}/Images/{image_type}",
+        r = self._request(
+            f"/Items/{item_id}/Images/{image_type}",
             params={"maxWidth": max_width, "quality": 85},
             timeout=30.0,
         )

@@ -606,7 +606,7 @@ def get_provider_settings(session) -> dict:
             "cache_days": max(1, min(365, int(v.get("cache_days", 30) or 30))),
             "missing_cache_days": max(1, min(60, int(v.get("missing_cache_days", 7) or 7))),
             "watch_enabled": bool(v.get("watch_enabled", True)),
-            "watch_interval_hours": max(0, min(168, int(v.get("watch_interval_hours", 24) if v.get("watch_interval_hours") is not None else 24))),
+            "watch_interval_hours": max(0, min(720, int(v.get("watch_interval_hours", 168) if v.get("watch_interval_hours") is not None else 168))),
             "watch_scopes": scopes,
             "watch_collection_ids": [str(x) for x in (v.get("watch_collection_ids") or []) if str(x).strip()],
             "auto_mp_subscribe": bool(v.get("auto_mp_subscribe", False)),
@@ -626,7 +626,7 @@ def get_provider_settings(session) -> dict:
         "cache_days": 30,
         "missing_cache_days": 7,
         "watch_enabled": True,
-        "watch_interval_hours": 24,
+        "watch_interval_hours": 168,
         "watch_scopes": list(DEFAULT_WATCH_SCOPES),
         "watch_collection_ids": [],
         "auto_mp_subscribe": False,
@@ -664,7 +664,7 @@ def save_provider_settings(session, cfg: dict) -> dict:
     if cfg.get("watch_enabled") is not None:
         cur["watch_enabled"] = bool(cfg["watch_enabled"])
     if cfg.get("watch_interval_hours") is not None:
-        cur["watch_interval_hours"] = max(0, min(168, int(cfg["watch_interval_hours"])))
+        cur["watch_interval_hours"] = max(0, min(720, int(cfg["watch_interval_hours"])))
     if isinstance(cfg.get("watch_scopes"), list):
         cur["watch_scopes"] = [str(x) for x in cfg["watch_scopes"] if str(x) in ("watchlist", "watching", "subs_missing", "recent", "missing")]
     if isinstance(cfg.get("watch_collection_ids"), list):
@@ -682,6 +682,57 @@ def save_provider_settings(session, cfg: dict) -> dict:
     session.merge(AppState(key="provider_settings", value=cur))
     session.commit()
     return cur
+
+
+# ---- 同步与请求策略（v2.4.56，哥哥定：巡检每周/今日播出每天/点开按需/事件+401重登开关）----
+SYNC_POLICY_DEFAULTS = {
+    "today_watch_interval_hours": 6,  # 今日播出优先巡检间隔（小时，默认6=一天4次，0=关闭）
+    "event_notify_enabled": True,     # Emby library.new/deleted 事件通知增量同步
+    "on_demand_query_enabled": True,  # 点开详情/播放单独询问各启用源（缺源缓存不挡）
+    "auto_relogin_enabled": True,     # 401 用已存密码自动重新登录（关=直接熔断）
+    "last_today_watch_probe_at": None,
+    "last_today_watch_summary": {},
+}
+
+
+def get_sync_policy_settings(session) -> dict:
+    row = session.get(AppState, "sync_policy_settings")
+    v = row.value if row and isinstance(row.value, dict) else {}
+    out = dict(SYNC_POLICY_DEFAULTS)
+    try:
+        out["today_watch_interval_hours"] = max(0, min(72, int(v.get("today_watch_interval_hours", 6))))
+    except (TypeError, ValueError):
+        out["today_watch_interval_hours"] = 6
+    for k in ("event_notify_enabled", "on_demand_query_enabled", "auto_relogin_enabled"):
+        out[k] = bool(v.get(k, True))
+    out["last_today_watch_probe_at"] = v.get("last_today_watch_probe_at")
+    out["last_today_watch_summary"] = v.get("last_today_watch_summary") if isinstance(v.get("last_today_watch_summary"), dict) else {}
+    return out
+
+
+def save_sync_policy_settings(session, cfg: dict) -> dict:
+    cur = get_sync_policy_settings(session)
+    if cfg.get("today_watch_interval_hours") is not None:
+        cur["today_watch_interval_hours"] = max(0, min(72, int(cfg["today_watch_interval_hours"])))
+    for k in ("event_notify_enabled", "on_demand_query_enabled", "auto_relogin_enabled"):
+        if cfg.get(k) is not None:
+            cur[k] = bool(cfg[k])
+    if "last_today_watch_probe_at" in cfg:
+        cur["last_today_watch_probe_at"] = cfg["last_today_watch_probe_at"]
+    if isinstance(cfg.get("last_today_watch_summary"), dict):
+        cur["last_today_watch_summary"] = cfg["last_today_watch_summary"]
+    session.merge(AppState(key="sync_policy_settings", value=cur))
+    session.commit()
+    return cur
+
+
+def sync_policy_enabled(key: str) -> bool:
+    """开关门控（事件通知/按需查询/401自动重登共用）；读不到时默认开，不因设置故障停功能。"""
+    try:
+        with Session() as s:
+            return bool(get_sync_policy_settings(s).get(key, True))
+    except Exception:
+        return True
 
 
 def _ensure_columns() -> None:
@@ -736,7 +787,7 @@ def init_db() -> None:
             ensure_base_sources(s)
         except Exception:
             s.rollback()
-        # 多用户（v2.4.15/2.4.17）：登记唯一超级管理员（默认 owner），存量数据归超级管理员不迁移
+        # 多用户（v2.4.15/2.4.17）：登记唯一超级管理员 TheOne，存量数据归超级管理员不迁移
         try:
             from ..services.users import ensure_admin
 

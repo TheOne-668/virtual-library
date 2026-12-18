@@ -25,9 +25,11 @@ import httpx
 from sqlalchemy import select
 
 from ..core import config
-from ..db.session import get_provider_settings, save_provider_settings
-from ..models.schema import CollectionItem, Episode, Source, Tombstone, Work, utcnow
+from ..db.session import get_provider_settings, get_sync_policy_settings, save_provider_settings, save_sync_policy_settings
+from ..models.schema import CollectionItem, Episode, ProviderLineStatus, Source, Tombstone, Work, utcnow
 from .base_sources import display_source_name, line_source_name, plain_line_source_name, source_custom_name
+from . import provider_stats as _pstats
+from . import route_policy as _route
 
 CACHE_TTL_SECONDS = 300
 TOKEN_TTL_SECONDS = 7200
@@ -49,6 +51,9 @@ _WORK_LOCKS: Dict[str, threading.Lock] = {}
 _WORK_LOCKS_GUARD = threading.Lock()
 # 后台缓存自愈去重表：work_id_hex -> last_ts
 _HEAL_INFLIGHT: Dict[str, float] = {}
+# 按需查询去重表（v2.4.56）：(work_id_hex, season, episode) -> 上次实时询问 ts，5 分钟内连点不重复刷外服
+_ON_DEMAND_LAST: Dict[Tuple[str, int, int], float] = {}
+ON_DEMAND_DEDUP_SECONDS = 300
 
 COOLDOWN_SECONDS = 180
 PREFLIGHT_CACHE_SECONDS = 90
@@ -197,15 +202,20 @@ def _probe_stream_url_status(
     code = 0
     headers = {"X-Emby-Authorization": _build_outbound_auth_header(client_identity)}
     try:
-        with httpx.Client(timeout=2.8, headers=headers, follow_redirects=False) as cli:
-            r = cli.head(eff_url)
-            code = int(r.status_code)
-            if code in (200, 206, 301, 302, 303, 307, 308):
-                ok = True
-            elif code == 405:
-                r2 = cli.get(eff_url, headers={**headers, "Range": "bytes=0-0"})
-                code = int(r2.status_code)
-                ok = code in (200, 206, 301, 302, 303, 307, 308)
+        _mode, _rkey = route_mode_for_url(eff_url)
+        r, _used = _route.routed_request(
+            "HEAD", eff_url, route_mode=_mode, route_key=_rkey,
+            timeout=2.8, headers=headers, follow_redirects=False)
+        code = int(r.status_code)
+        if code in (200, 206, 301, 302, 303, 307, 308):
+            ok = True
+        elif code == 405:
+            r2, _used = _route.routed_request(
+                "GET", eff_url, route_mode=_mode, route_key=_rkey,
+                timeout=2.8, headers={**headers, "Range": "bytes=0-0"},
+                follow_redirects=False)
+            code = int(r2.status_code)
+            ok = code in (200, 206, 301, 302, 303, 307, 308)
     except Exception:
         ok = False
         code = 0
@@ -443,6 +453,7 @@ def _prune_caches() -> None:
 def clear_resolve_cache(work_id_hex: str = "") -> None:
     if not work_id_hex:
         _RESOLVE_CACHE.clear()
+        clear_route_lookup_cache()
         return
     for k in [k for k in _RESOLVE_CACHE if k[0] == work_id_hex]:
         _RESOLVE_CACHE.pop(k, None)
@@ -563,12 +574,98 @@ def normalize_source_lines(cfg: Dict[str, Any], base_url: str = "") -> List[Dict
             "name": line_name,
             "note": line_name,
             "latency_ms": it.get("latency_ms"),
+            "test_status": it.get("test_status"),
+            "test_error": it.get("test_error"),
+            # 每线代理规则（v2.4.69 哥哥定稿）：默认 direct 只直连，
+            # 存量无 route_mode 一律 direct；route_used=最近实际路径
+            "route_mode": _route.normalize_route_mode(it.get("route_mode")),
+            "route_used": str(it.get("route_used") or ""),
         })
     return out
 
 
 def enabled_line_urls(cfg: Dict[str, Any], base_url: str = "") -> List[str]:
     return [x["url"] for x in normalize_source_lines(cfg, base_url) if x["enabled"]]
+
+
+def line_mode_for_base(src: Source, base_url: str) -> str:
+    cfg = src.config_json if isinstance(src.config_json, dict) else {}
+    target = str(base_url or "").rstrip("/")
+    for ln in normalize_source_lines(cfg, src.base_url or ""):
+        if ln["url"] == target:
+            return ln["route_mode"]
+    return "direct"
+
+
+def line_route_key(source_id: str, line_url: str) -> str:
+    """恢复切回状态机键：同服同线跨请求共享冷却状态。"""
+    return f"{source_id}|{str(line_url or '').rstrip('/')}"
+
+
+def _overlay_route_state(source_id: str, lines: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """把进程内最新实际路径/冷却状态叠加到线路列表（测速写回的 route_used 为底）。"""
+    for ln in lines:
+        st = _route.route_state_for(line_route_key(source_id, ln.get("url") or ""),
+                                     ln.get("url") or "", ln.get("route_mode") or "direct")
+        if st.get("route_used"):
+            ln["route_used"] = st["route_used"]
+        for k in ("route_current", "route_fail_count", "route_cooldown_until",
+                  "route_next_probe_in_seconds"):
+            if k in st:
+                ln[k] = st[k]
+    return lines
+
+
+_ROUTE_LOOKUP_CACHE: Dict[str, Any] = {"at": 0.0, "rows": []}
+
+
+def clear_route_lookup_cache() -> None:
+    _ROUTE_LOOKUP_CACHE["at"] = 0.0
+    _ROUTE_LOOKUP_CACHE["rows"] = []
+
+
+def route_mode_for_url(url: str, session=None) -> Tuple[str, str]:
+    """按线路 URL 前缀匹配该线 route_mode（最长匹配优先），返回 (mode, route_key)。
+
+    播放代理/取流预检只有上游 URL、没有线路上下文时用；匹配不到
+    （如 HLS 分片 CDN 域名）按默认 direct（无全局默认代理）。
+    """
+    target = str(url or "").strip()
+    if not target or _route.is_forced_direct(target):
+        return "direct", ""
+    now = _now_ts()
+    if session is None and now - float(_ROUTE_LOOKUP_CACHE["at"] or 0) < 30:
+        rows = _ROUTE_LOOKUP_CACHE["rows"]
+    else:
+        rows = []
+        own = session is None
+        sess = session
+        if own:
+            from ..db.session import Session as _Session
+            sess = _Session()
+        try:
+            for r in sess.scalars(select(Source)).all():
+                if not _is_emby_kind(r.kind):
+                    continue
+                cfg = r.config_json if isinstance(r.config_json, dict) else {}
+                for ln in normalize_source_lines(cfg, r.base_url or ""):
+                    rows.append((ln["url"], ln["route_mode"], str(r.source_id)))
+        except Exception:
+            rows = []
+        finally:
+            if own:
+                sess.close()
+        if session is None:
+            _ROUTE_LOOKUP_CACHE["at"] = now
+            _ROUTE_LOOKUP_CACHE["rows"] = rows
+    best: Optional[Tuple[str, str, str]] = None
+    for line_url, mode, sid in rows:
+        if target == line_url or target.startswith(line_url + "/"):
+            if best is None or len(line_url) > len(best[0]):
+                best = (line_url, mode, sid)
+    if best is None:
+        return "direct", ""
+    return best[1], line_route_key(best[2], best[0])
 
 
 
@@ -578,7 +675,8 @@ def _source_credentials(src: Source) -> Tuple[str, str, str, str]:
     base = (src.base_url or "").strip().rstrip("/")
     _enabled = enabled_line_urls(cfg, base)
     if _enabled:
-        base = _enabled[0]
+        # v2.4.74 默认走测速缓存最快线（搜索/同步/直链基址同口径）
+        base = _pstats.ranked_line_urls(str(src.source_id), _enabled)[0]
     elif isinstance(cfg.get("lines"), list) and cfg.get("lines"):
         base = ""  # 线路全禁用：该服不参与同步/播放
     tok = str(cfg.get("access_token") or cfg.get("api_key") or "").strip()
@@ -609,6 +707,13 @@ def list_provider_sources(session) -> List[Dict[str, Any]]:
         return (int(prio), 0 if r.kind == "emby" else 1, r.name)
 
     emby_rows.sort(key=sort_key)
+    # v2.4.65 异常线路计数：启用线路最近实测非 ok 的条数（供源池行红色徽标）
+    _line_states = {}
+    try:
+        for _r in session.scalars(select(ProviderLineStatus)).all():
+            _line_states.setdefault(str(_r.source_id), {})[_r.line_key] = _r.last_category or ""
+    except Exception:
+        _line_states = {}
     out: List[Dict[str, Any]] = []
     for idx, r in enumerate(emby_rows, start=1):
         cfg = r.config_json if isinstance(r.config_json, dict) else {}
@@ -639,13 +744,18 @@ def list_provider_sources(session) -> List[Dict[str, Any]]:
                 "health": "cooldown" if is_provider_in_cooldown(str(r.source_id)) else (r.health_status or "unknown"),
                 "in_cooldown": is_provider_in_cooldown(str(r.source_id)),
                 "backup_endpoint_count": max(0, len(enabled_line_urls(cfg, r.base_url or "")) - 1),
-                "lines": normalize_source_lines(cfg, r.base_url or ""),
+                "lines": _overlay_route_state(str(r.source_id), normalize_source_lines(cfg, r.base_url or "")),
                 "line_count": len(normalize_source_lines(cfg, r.base_url or "")),
                 "enabled_line_count": len(enabled_line_urls(cfg, r.base_url or "")),
+                "bad_line_count": sum(1 for _ln in normalize_source_lines(cfg, r.base_url or "")
+                                      if _ln.get("enabled") and (_c := _line_states.get(str(r.source_id), {}).get(
+                                          hashlib.md5(str(_ln.get("url") or "").rstrip("/").encode("utf-8")).hexdigest()[:10], ""))
+                                      and _c != "ok"),
                 "category_scope": normalize_category_scope(cfg.get("category_scope")),
                 "last_latency_ms": cfg.get("last_latency_ms"),
                 "last_error": r.last_error or "",
                 "username": str(cfg.get("username") or ""),
+                "has_saved_password": bool(str(cfg.get("password_enc") or "").strip()),
                 "remote_server_name": str(cfg.get("remote_server_name") or ""),
             }
         )
@@ -815,7 +925,15 @@ def _extract_ms_summary(ms: Dict[str, Any]) -> Dict[str, Any]:
                     return idx
         return first if stype == "Audio" else -1
 
-    fname = str(ms.get("Name") or ms.get("Path") or "").rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    _path = str(ms.get("Path") or "")
+    fname = str(ms.get("Name") or _path or "").rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    _pl = _path.lower()
+    if _pl.endswith(".strm") or _pl.startswith(("http://", "https://")) or any(k in _path for k in ("网盘", "夸克", "阿里云盘")):
+        storage_kind = "网盘"
+    elif _path.startswith(("/", "\\")) or (len(_path) > 2 and _path[1] == ":"):
+        storage_kind = "本地"
+    else:
+        storage_kind = ""  # 判断不了不标不猜（哥哥定）
     q_parts = [x for x in (res_label, dr if dr != "SDR" else "", vcodec) if x]
     return {
         "media_source_id": str(ms.get("Id") or ""),
@@ -829,6 +947,7 @@ def _extract_ms_summary(ms: Dict[str, Any]) -> Dict[str, Any]:
         "video_codec": vcodec,
         "dynamic_range": dr,
         "quality_label": " ".join(q_parts) or "标清",
+        "storage_kind": storage_kind,
         "audio_summary": " / ".join(audios),
         "subtitle_summary": " / ".join(subs),
         "media_streams": streams,
@@ -864,17 +983,26 @@ def _query_single_emby_provider(
     sid = str(provider.get("source_id") or "")
     if sid and is_provider_in_cooldown(sid):
         return [], 0, "故障熔断冷却中（自动跳过）"
-    if sid and not _allow_provider_request(sid):
-        return [], 0, "触发单服频控保护（限流跳过）"
+    # v2.4.53 token 失效持久熔断闸门（跨 app/worker）：401 连续 3 次熔断退避，
+    # 到期半开单探针；旧逻辑把 401 当无资源吞掉并清冷却，失效 token 被每部作品狂刷。
+    if sid:
+        _allowed, _why = _pstats.circuit_allows(sid)
+        if not _allowed:
+            return [], 0, _why
 
     _lines_meta = provider.get("_lines_meta") or []
     _note_by_url = {str(x.get("url") or "").rstrip("/"): str(x.get("name") or x.get("note") or "") for x in _lines_meta if isinstance(x, dict)}
-    candidate_urls: List[Tuple[str, str, str]] = [(base_url.rstrip("/"), (public_url or base_url).rstrip("/"), _note_by_url.get(base_url.rstrip("/"), ""))]
+    _mode_by_url = {str(x.get("url") or "").rstrip("/"): _route.normalize_route_mode(x.get("route_mode")) for x in _lines_meta if isinstance(x, dict)}
+    candidate_urls: List[Tuple[str, str, str, str]] = [(
+        base_url.rstrip("/"), (public_url or base_url).rstrip("/"),
+        _note_by_url.get(base_url.rstrip("/"), ""),
+        _mode_by_url.get(base_url.rstrip("/"), "direct"))]
     for bu in (backup_endpoints or []):
         bu_s = str(bu.get("url") if isinstance(bu, dict) else bu or "").strip().rstrip("/")
         bu_note = str(bu.get("name") or bu.get("note") or "") if isinstance(bu, dict) else _note_by_url.get(bu_s, "")
+        bu_mode = _route.normalize_route_mode(bu.get("route_mode")) if isinstance(bu, dict) else _mode_by_url.get(bu_s, "direct")
         if bu_s and bu_s.startswith(("http://", "https://")) and all(bu_s != x[0] for x in candidate_urls):
-            candidate_urls.append((bu_s, bu_s, bu_note))
+            candidate_urls.append((bu_s, bu_s, bu_note, bu_mode))
 
     headers = {
         "X-Emby-Token": token,
@@ -882,10 +1010,15 @@ def _query_single_emby_provider(
         "X-Emby-Authorization": _build_outbound_auth_header(client_identity, fallback_device_id=fallback_device_id),
     }
     last_err = ""
-    for cand_base, cand_pub, cand_note in candidate_urls:
+    # v2.4.74 测速缓存排名：只走已知最快线，失败才切下一条（最多3条），不逐线查
+    _ranked=_pstats.ranked_line_urls(sid,[c[0] for c in candidate_urls]) if sid else [c[0] for c in candidate_urls]
+    _by_url={c[0]:c for c in candidate_urls}
+    candidate_urls=[_by_url[u] for u in _ranked if u in _by_url]
+    for cand_base, cand_pub, cand_note, cand_mode in candidate_urls[:3]:
         api_base = cand_base + "/emby"
         try:
-            with httpx.Client(timeout=PROVIDER_TIMEOUT, headers=headers, follow_redirects=True) as cli:
+            if True:  # 每请求按该线 route_mode 走 routed_request（v2.4.69）
+                _cand_rkey = line_route_key(sid, cand_base)
                 item_type = "Movie" if work_media_type == "movie" else "Series"
                 uid_prefix = f"/Users/{user_id}" if user_id else ""
                 matched_item = None
@@ -898,17 +1031,62 @@ def _query_single_emby_provider(
                 elif imdb_id:
                     prov_tokens.append(f"imdb.{imdb_id}")
 
+                def _get(url, params, endpoint, _retried=False):
+                    # 逐 HTTP 请求限流+记账（v2.4.53）：旧版每部作品只计 1 次，
+                    # 备用线/Episodes/PlaybackInfo 全部漏计，狂刷无账可查。
+                    nonlocal token, user_id
+                    if sid and not _allow_provider_request(sid):
+                        raise RuntimeError("触发单服频控保护（限流跳过）")
+                    _t = time.monotonic()
+                    try:
+                        _r, _route_used = _route.routed_request(
+                            "GET", url, route_mode=cand_mode, route_key=_cand_rkey,
+                            timeout=PROVIDER_TIMEOUT, headers=dict(headers),
+                            params=params, follow_redirects=True)
+                    except Exception as _exc:
+                        _pstats.record_request(sid, endpoint, None,
+                                               int((time.monotonic() - _t) * 1000),
+                                               f"{type(_exc).__name__}", line_url=cand_base, line_name=cand_note)
+                        raise
+                    _pstats.record_request(sid, endpoint, int(_r.status_code),
+                                           int((time.monotonic() - _t) * 1000),
+                                           "" if _r.status_code < 400 else f"HTTP {_r.status_code}",
+                                           line_url=cand_base, line_name=cand_note)
+                    # v2.4.54：401 用已存密码自动重新登录换 token 一次，成功重试原请求；
+                    # 失败/无存密码走原熔断告警，不逐线放大。
+                    if _r.status_code in (401, 403) and sid and not _retried:
+                        from .provider_credentials import auto_relogin_on_auth
+
+                        _res = auto_relogin_on_auth(sid, failed_token=token)
+                        if _res and _res.get("token"):
+                            _old_uid = user_id
+                            token = str(_res["token"])
+                            user_id = str(_res.get("user_id") or user_id)
+                            headers["X-Emby-Token"] = token
+                            _url2 = url
+                            if _old_uid and user_id and _old_uid != user_id:
+                                _url2 = url.replace(f"/Users/{_old_uid}/", f"/Users/{user_id}/")
+                            _params2 = dict(params) if isinstance(params, dict) else params
+                            if isinstance(_params2, dict) and _params2.get("UserId"):
+                                _params2["UserId"] = user_id
+                            return _get(_url2, _params2, endpoint, _retried=True)
+                    return _r
+
                 if prov_tokens:
-                    r = cli.get(
+                    r = _get(
                         f"{api_base}{uid_prefix}/Items",
-                        params={
+                        {
                             "Recursive": "true",
                             "IncludeItemTypes": item_type,
                             "AnyProviderIdEquals": ",".join(prov_tokens),
                             "Fields": "MediaSources,ProviderIds,Path,ProductionYear",
                             "Limit": 5,
                         },
+                        "items",
                     )
+                    if r.status_code in (401, 403):
+                        # token 对所有线路同等失效：立即停，不试备用线、不清冷却
+                        return [], int((time.monotonic() - t0) * 1000), f"HTTP {r.status_code} 供源授权失效（token 无效，已记账熔断）"
                     if r.status_code == 200:
                         for c in (r.json().get("Items") or []):
                             pids = c.get("ProviderIds") or {}
@@ -921,9 +1099,10 @@ def _query_single_emby_provider(
                                 break
                     elif r.status_code >= 500:
                         raise httpx.HTTPStatusError(f"HTTP {r.status_code}", request=r.request, response=r)
-
-                if sid:
-                    clear_provider_cooldown(sid)
+                    elif r.status_code >= 400:
+                        return [], int((time.monotonic() - t0) * 1000), f"HTTP {r.status_code} 供源请求被拒"
+                    if sid:
+                        clear_provider_cooldown(sid)
 
                 if not matched_item:
                     return [], int((time.monotonic() - t0) * 1000), ""
@@ -932,17 +1111,19 @@ def _query_single_emby_provider(
                 if work_media_type == "tv":
                     series_id = str(matched_item.get("Id") or "")
                     if season_num is not None and episode_num is not None:
-                        er = cli.get(
+                        er = _get(
                             f"{api_base}/Shows/{series_id}/Episodes",
-                            params={
+                            {
                                 "UserId": user_id or None,
                                 "Season": season_num,
                                 "Fields": "MediaSources,Path",
                                 "Limit": 300,
                             },
+                            "episodes",
                         )
                         if er.status_code != 200:
-                            return [], int((time.monotonic() - t0) * 1000), ""
+                            _e = f"HTTP {er.status_code} 供源授权失效（token 无效，已记账熔断）" if er.status_code in (401, 403) else ""
+                            return [], int((time.monotonic() - t0) * 1000), _e
                         ep_match = None
                         for ep in (er.json().get("Items") or []):
                             if int(ep.get("ParentIndexNumber") or -1) == int(season_num) and int(ep.get("IndexNumber") or -1) == int(episode_num):
@@ -953,16 +1134,18 @@ def _query_single_emby_provider(
                         target_item = ep_match
                     else:
                         # 剧集整部探测：取首集样本核验实体视频流与画质，避免 Series 无 MediaSources 误判缺源
-                        er = cli.get(
+                        er = _get(
                             f"{api_base}/Shows/{series_id}/Episodes",
-                            params={
+                            {
                                 "UserId": user_id or None,
                                 "Fields": "MediaSources,Path",
                                 "Limit": 1,
                             },
+                            "episodes",
                         )
                         if er.status_code != 200:
-                            return [], int((time.monotonic() - t0) * 1000), ""
+                            _e = f"HTTP {er.status_code} 供源授权失效（token 无效，已记账熔断）" if er.status_code in (401, 403) else ""
+                            return [], int((time.monotonic() - t0) * 1000), _e
                         ep_items = er.json().get("Items") or []
                         if not ep_items:
                             return [], int((time.monotonic() - t0) * 1000), ""
@@ -971,9 +1154,10 @@ def _query_single_emby_provider(
                 remote_item_id = str(target_item.get("Id") or "")
                 media_sources = list(target_item.get("MediaSources") or [])
                 if not media_sources and remote_item_id:
-                    pbr = cli.get(
+                    pbr = _get(
                         f"{api_base}/Items/{remote_item_id}/PlaybackInfo",
-                        params={"UserId": user_id} if user_id else None,
+                        {"UserId": user_id} if user_id else None,
+                        "playback_info",
                     )
                     if pbr.status_code == 200:
                         media_sources = list(pbr.json().get("MediaSources") or [])
@@ -1108,6 +1292,23 @@ def _bitrate_bucket(bitrate: int) -> int:
     return int(math.floor(math.log(br) / math.log(1.5))) if br > 0 else 0
 
 
+def dedupe_streams(streams):
+    """聚合去重（v2.4.74）：只删完全重复（同服同条目同MediaSource同线路）。
+
+    同服网盘与本地两份不同来源保留，展示名标注网盘/本地区分（哥哥定）。
+    """
+    seen=set(); out=[]
+    for st in streams or []:
+        if st.get("is_custom_backup"):
+            out.append(st); continue
+        k=(str(st.get("source_id") or ""), str(st.get("remote_item_id") or ""),
+           str(st.get("remote_media_source_id") or ""), str(st.get("line_host") or ""))
+        if k in seen and k[2]:
+            continue
+        seen.add(k); out.append(st)
+    return out
+
+
 def sort_streams(streams, strategy: str, sort_chain, pref_key: str = ""):
     """线路排序（v2.3.60 优化，老板确认）：
     固定前置可用性（在线可播/精确集优先，离线熔断降级），所有预设与自定义都先过；
@@ -1149,7 +1350,7 @@ def sort_streams(streams, strategy: str, sort_chain, pref_key: str = ""):
             v = d.get(k, 0)
             flat.extend(v if isinstance(v, tuple) else (v,))
         return (pref, d["availability"], *flat, d["subtitle"], d["audio"], d["codec"], d["size"])
-    return sorted(streams, key=key)
+    return dedupe_streams(sorted(streams, key=key))
 
 
 def _annotate_stream_display(all_streams: List[Dict[str, Any]], pref_key: str) -> None:
@@ -1175,7 +1376,7 @@ def _annotate_stream_display(all_streams: List[Dict[str, Any]], pref_key: str) -
         if note in ("主线路", role_tag, str(st.get("source_name") or "")):
             note = ""
         line_tag = " · ".join(x for x in (role_tag, st["source_name"], note) if x)
-        parts = [line_tag, st.get("quality_label") or "", st["size_label"], st["bitrate_label"]]
+        parts = [line_tag, st.get("storage_kind") or "", st.get("quality_label") or "", st["size_label"], st["bitrate_label"]]
         st["display_name"] = " · ".join(x for x in parts if x)
         if st.get("file_name"):
             st["display_name"] += f" | {st['file_name']}"
@@ -1339,6 +1540,7 @@ def resolve_streams_for_work(
     force_refresh: bool = False,
     client_identity: Optional[Dict[str, str]] = None,
     max_age_override_days: Optional[int] = None,
+    on_demand: bool = False,
 ) -> Dict[str, Any]:
     """点进全服聚合：读取内存热缓存 → 30 天 PostgreSQL 持久化缓存 → 实时并发探测（按适用范围过滤 + 并发去重锁）。"""
     ps = get_provider_settings(session)
@@ -1407,6 +1609,18 @@ def resolve_streams_for_work(
             db_hydrated = _try_hydrate_from_db_cache(
                 session, work, providers_by_id, eligible_sig, cache_days, missing_cache_days, max_age_override_days
             )
+            # v2.4.56 按需查询（哥哥定）：点开详情/播放时缺源缓存不再挡住单独询问各启用源；
+            # 有源缓存（30 天）照常命中不刷外服；5 分钟内刚实时问过则用缓存防连点狂刷；
+            # 熔断/限流/401 自动重登在单源查询内照常。开关关闭走旧缓存策略。
+            if (db_hydrated is not None and not db_hydrated and on_demand
+                    and max_age_override_days is None
+                    and _now_ts() - _ON_DEMAND_LAST.get((work.work_id.hex, season_num, episode_num), 0) >= ON_DEMAND_DEDUP_SECONDS):
+                try:
+                    _od_enabled = bool(get_sync_policy_settings(session).get("on_demand_query_enabled", True))
+                except Exception:
+                    _od_enabled = True
+                if _od_enabled:
+                    db_hydrated = None
             if db_hydrated is not None:
                 combined = db_hydrated + _custom_backup_streams(work)
                 combined = sort_streams(combined, strategy, sort_chain, pref_key)
@@ -1511,9 +1725,17 @@ def resolve_streams_for_work(
 
         _prune_caches()
         _RESOLVE_CACHE[cache_key] = (_now_ts() + CACHE_TTL_SECONDS, all_streams)
+        if on_demand:
+            _ON_DEMAND_LAST[(work.work_id.hex, season_num, episode_num)] = _now_ts()
 
         # 写入 30 天 PostgreSQL 持久化缓存（无密钥、无冗长 media_streams）+ 更新橙点可用性
-        if episode is None:
+        # v2.4.53：任一供源 401/熔断且无线路时不写「缺源」缓存——token 失效不是真缺源，
+        # 旧逻辑误标橙点且 7 天内不再重探，换好 token 也看不到资源。
+        _auth_blocked = (not all_streams) and any(
+            ("授权失效" in str(x.get("error") or "")) or ("熔断" in str(x.get("error") or ""))
+            for x in provider_status
+        )
+        if episode is None and not _auth_blocked:
             try:
                 w_db = session.get(Work, work.work_id)
                 if w_db:
@@ -1601,23 +1823,52 @@ def search_provider_items(session, source_id: str, query: str, media_type: str =
     base, tok, uid, _ = _source_credentials(src)
     if not base or not tok or not query.strip():
         return []
+    _allowed, _why = _pstats.circuit_allows(str(src.source_id))
+    if not _allowed:
+        return []
     api_base = base.rstrip("/") + "/emby"
     headers = {"X-Emby-Token": tok, "Accept": "application/json"}
     uid_prefix = f"/Users/{uid}" if uid else ""
     itype = "Movie" if media_type == "movie" else "Series"
     out: List[Dict[str, Any]] = []
+    _mode = line_mode_for_base(src, base)
+    _rkey = line_route_key(str(src.source_id), base)
     try:
-        with httpx.Client(timeout=8.0, headers=headers) as cli:
-            r = cli.get(
-                f"{api_base}{uid_prefix}/Items",
-                params={
-                    "Recursive": "true",
-                    "IncludeItemTypes": itype,
-                    "SearchTerm": query.strip(),
-                    "Fields": "MediaSources,ProviderIds,ProductionYear",
-                    "Limit": 12,
-                },
-            )
+        if True:
+            def _search_once(_uid_prefix):
+                _t0 = time.monotonic()  # v2.4.71 单次请求计时，不累计重登耗时
+                try:
+                    _r, _used = _route.routed_request(
+                        "GET", f"{api_base}{_uid_prefix}/Items",
+                        route_mode=_mode, route_key=_rkey,
+                        timeout=8.0, headers=dict(headers),
+                        params={
+                            "Recursive": "true",
+                            "IncludeItemTypes": itype,
+                            "SearchTerm": query.strip(),
+                            "Fields": "MediaSources,ProviderIds,ProductionYear",
+                            "Limit": 12,
+                        },
+                    )
+                except Exception as _exc:
+                    _pstats.record_request(str(src.source_id), "search", None,
+                                           int((time.monotonic() - _t0) * 1000),
+                                           type(_exc).__name__, line_url=base)
+                    raise
+                _pstats.record_request(str(src.source_id), "search", int(_r.status_code),
+                                       int((time.monotonic() - _t0) * 1000),
+                                       "" if _r.status_code < 400 else f"HTTP {_r.status_code}", line_url=base)
+                return _r
+
+            r = _search_once(uid_prefix)
+            if r.status_code in (401, 403):
+                from .provider_credentials import auto_relogin_on_auth
+
+                _res = auto_relogin_on_auth(str(src.source_id), failed_token=tok)
+                if _res and _res.get("token"):
+                    headers["X-Emby-Token"] = str(_res["token"])
+                    _uid2 = str(_res.get("user_id") or uid)
+                    r = _search_once(f"/Users/{_uid2}" if _uid2 else "")
             r.raise_for_status()
             for it in (r.json().get("Items") or []):
                 rid = str(it.get("Id") or "")
@@ -1637,6 +1888,7 @@ def search_provider_items(session, source_id: str, query: str, media_type: str =
                     }
                 )
     except Exception:
+        # search 请求已在 _search_once 内逐次记账（含网络异常），此处不重复记
         return []
     return out
 
@@ -1823,35 +2075,138 @@ def run_targeted_watch_probe(session, max_items: int = 80, force: bool = False) 
     return summary
 
 
-def test_all_providers_latency(session) -> Dict[str, Any]:
-    """全服一键并发测速：测试每台 Emby 供源服的全部启用 lines 延迟并回写每条线路 latency_ms。"""
-    rows = [r for r in session.scalars(select(Source)).all() if _is_emby_kind(r.kind)]
-    tasks: List[Tuple[str, str, str, str]] = []  # (source_id, line_id, url, token)
+def run_today_airing_probe(session, max_items: int = 30, fresh_skip_hours: float = 4.0) -> Dict[str, Any]:
+    """今日播出优先巡检（v2.4.57 定稿）：默认每 6 小时一轮（一天 4 次），只查今日播出集所属
+    作品查新集（每天 1–5 部量级）；force_refresh 不受有源 30 天/缺源 7 天缓存挡（查新集例外），
+    仅 fresh_skip_hours 内刚实时核查过的跳过防重复刷；其余（含追看）每周巡检 + 点开按需。单部间隔 1.2s。"""
+    today_s = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime("%Y-%m-%d")
+    wids = []
+    seen = set()
+    for e in session.scalars(select(Episode)).all():
+        if str((e.meta_json or {}).get("premiere_date") or "")[:10] == today_s and e.work_id not in seen:
+            seen.add(e.work_id)
+            wids.append(e.work_id)
+    dead = set(session.scalars(select(Tombstone.work_id).where(
+        Tombstone.active.is_(True), Tombstone.scope == "work", Tombstone.work_id.is_not(None))).all())
+    checked = newly_available = still_missing = skipped_fresh = 0
+    for wid in wids:
+        if checked >= max_items:
+            break
+        if wid in dead:
+            continue
+        w = session.get(Work, wid)
+        if not w or w.merged_into_work_id is not None:
+            continue
+        meta = w.meta_json if isinstance(w.meta_json, dict) else {}
+        pc = meta.get("provider_streams_cache") if isinstance(meta.get("provider_streams_cache"), dict) else {}
+        checked_s = str(pc.get("checked_at") or "")
+        if checked_s:
+            try:
+                cdt = datetime.fromisoformat(checked_s.replace("Z", "+00:00"))
+                if cdt.tzinfo is None:
+                    cdt = cdt.replace(tzinfo=timezone.utc)
+                if utcnow() - cdt < timedelta(hours=max(0.1, float(fresh_skip_hours))):
+                    skipped_fresh += 1
+                    continue
+            except Exception:
+                pass
+        was_missing = is_work_missing_source(w)
+        res = resolve_streams_for_work(session, w, episode=None, force_refresh=True)
+        checked += 1
+        if len(res.get("streams") or []) > 0:
+            if was_missing:
+                newly_available += 1
+        else:
+            still_missing += 1
+        time.sleep(1.2)
+    summary = {"date": today_s, "total_today": len(wids), "checked": checked,
+               "skipped_fresh": skipped_fresh, "newly_available": newly_available,
+               "still_missing": still_missing}
+    save_sync_policy_settings(session, {"last_today_watch_probe_at": utcnow().isoformat(),
+                                        "last_today_watch_summary": summary})
+    return summary
+
+
+def test_all_providers_latency(session, only_source_id=None) -> Dict[str, Any]:
+    """全服一键测速（v2.4.53 改鉴权探测）：逐服并发、服内逐线串行。
+
+    旧版打 /System/Info/Public，token 失效也 200，测速永远报连通正常；
+    现打鉴权 Items?Limit=1 真验 token，401 立即停该服剩余线路并记账熔断，
+    成功则关闭熔断（手动恢复探测路径）。"""
+    rows = [r for r in session.scalars(select(Source)).all() if _is_emby_kind(r.kind) and (only_source_id is None or str(r.source_id)==str(only_source_id))]
+    jobs: List[Tuple[str, str, str, List[Tuple[str, str, str, str]]]] = []  # sid, token, uid, [(line_id,url,name,route_mode)]
     for r in rows:
         cfg = r.config_json if isinstance(r.config_json, dict) else {}
-        _, tok, _, _ = _source_credentials(r)
+        _, tok, uid, _ = _source_credentials(r)
         if not tok:
             continue
-        for ln in normalize_source_lines(cfg, r.base_url or ""):
-            if ln.get("enabled"):
-                tasks.append((str(r.source_id), ln["id"], ln["url"], tok))
+        lines = [(ln["id"], ln["url"], ln.get("name") or "", ln.get("route_mode") or "direct") for ln in normalize_source_lines(cfg, r.base_url or "") if ln.get("enabled")]
+        if lines:
+            jobs.append((str(r.source_id), tok, uid or "", lines))
 
-    def _probe_one(sid: str, lid: str, url: str, tok: str) -> Tuple[str, str, bool, int, str]:
-        t0 = time.monotonic()
-        try:
-            resp = httpx.get(url.rstrip("/") + "/emby/System/Info/Public", headers={"X-Emby-Token": tok}, timeout=5.5)
-            resp.raise_for_status()
-            return sid, lid, True, int((time.monotonic() - t0) * 1000), ""
-        except Exception as exc:
-            return sid, lid, False, int((time.monotonic() - t0) * 1000), str(exc)[:140]
+    def _probe_source(sid: str, tok: str, uid: str, lines: List[Tuple[str, str, str, str]]):
+        out: Dict[str, Tuple[bool, int, str, str]] = {}
+        for lid, url, lname, lmode in lines:
+            t0 = time.monotonic()
+            _rkey = line_route_key(sid, url)
+            _used = ""
+            try:
+                if uid:
+                    resp, _used = _route.routed_request(
+                        "GET", url.rstrip("/") + f"/emby/Users/{uid}/Items",
+                        route_mode=lmode, route_key=_rkey,
+                        params={"Recursive": "true", "IncludeItemTypes": "Movie", "Limit": 1, "Fields": "ProviderIds"},
+                        headers={"X-Emby-Token": tok, "Accept": "application/json"}, timeout=5.5,
+                    )
+                else:
+                    resp, _used = _route.routed_request(
+                        "GET", url.rstrip("/") + "/emby/Users/Me",
+                        route_mode=lmode, route_key=_rkey,
+                        headers={"X-Emby-Token": tok}, timeout=5.5)
+                lat = int((time.monotonic() - t0) * 1000)
+                _pstats.record_request(sid, "test", int(resp.status_code), lat,
+                                       "" if resp.status_code < 400 else f"HTTP {resp.status_code}",
+                                       line_url=url, line_name=lname)
+                if resp.status_code in (401, 403):
+                    # v2.4.54 先用已存密码自动重登一次，成功换新 token 重测本线
+                    from .provider_credentials import auto_relogin_on_auth
 
-    res_map: Dict[Tuple[str, str], Tuple[bool, int, str]] = {}
-    if tasks:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, len(tasks))) as ex:
-            futs = [ex.submit(_probe_one, *t) for t in tasks]
+                    _res = auto_relogin_on_auth(sid, failed_token=tok)
+                    if _res and _res.get("token"):
+                        tok = str(_res["token"])
+                        uid = str(_res.get("user_id") or uid)
+                        t0 = time.monotonic()  # v2.4.71 重测单次计时，不累计首次+重登
+                        resp, _used = _route.routed_request(
+                            "GET", url.rstrip("/") + f"/emby/Users/{uid}/Items",
+                            route_mode=lmode, route_key=_rkey,
+                            params={"Recursive": "true", "IncludeItemTypes": "Movie", "Limit": 1, "Fields": "ProviderIds"},
+                            headers={"X-Emby-Token": tok, "Accept": "application/json"}, timeout=5.5,
+                        )
+                        lat = int((time.monotonic() - t0) * 1000)
+                        _pstats.record_request(sid, "test", int(resp.status_code), lat,
+                                               "" if resp.status_code < 400 else f"HTTP {resp.status_code}",
+                                               line_url=url, line_name=lname)
+                    if resp.status_code in (401, 403):
+                        out[lid] = (False, lat, f"HTTP {resp.status_code} 供源授权失效（token 无效）", _used)
+                        break  # token 对全线同等失效，不逐线再打
+                resp.raise_for_status()
+                out[lid] = (True, lat, "", _used)
+            except Exception as exc:
+                lat = int((time.monotonic() - t0) * 1000)
+                if not isinstance(exc, httpx.HTTPStatusError):
+                    _pstats.record_request(sid, "test", None, lat, type(exc).__name__, line_url=url, line_name=lname)
+                out[lid] = (False, lat, f"{type(exc).__name__}: {exc}"[:140],
+                            str(getattr(exc, "route_used", "") or _used))
+        return sid, out
+
+    res_map: Dict[Tuple[str, str], Tuple[bool, int, str, str]] = {}
+    if jobs:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(jobs))) as ex:
+            futs = [ex.submit(_probe_source, *j) for j in jobs]
             for fut in concurrent.futures.as_completed(futs):
-                sid, lid, ok, lat, err = fut.result()
-                res_map[(sid, lid)] = (ok, lat, err)
+                sid, out = fut.result()
+                for lid, st in out.items():
+                    res_map[(sid, lid)] = st
 
     ok_servers = 0
     for r in rows:
@@ -1865,8 +2220,14 @@ def test_all_providers_latency(session) -> Dict[str, Any]:
             st = res_map.get((sid, ln["id"]))
             if not st:
                 continue
-            ok, lat, err = st
+            ok, lat, err, used = st
+            if used:
+                ln["route_used"] = used
             ln["latency_ms"] = lat if ok else None
+            ln["test_status"] = "ok" if ok else "error"
+            _e = err or "连接异常"
+            _m = __import__("re").search(r"\b(4\d\d|5\d\d)\b", _e)
+            ln["test_error"] = "" if ok else (f"HTTP {_m.group(1)}" if _m else ("超时" if "Timeout" in _e else _e.split(":")[0][:30]))
             if ok:
                 any_ok = True
                 if best_lat is None or lat < best_lat:
@@ -1887,7 +2248,6 @@ def test_all_providers_latency(session) -> Dict[str, Any]:
             r.last_error = last_err or "全部启用线路不可达"
     session.commit()
     return {"ok": True, "total_servers": len(rows), "ok_servers": ok_servers, "providers": list_provider_sources(session)}
-
 
 
 def media_source_display_path(display_name: str, container: str = "mkv") -> str:
@@ -2052,6 +2412,8 @@ def prepare_transcode_job(session, stream_rec: Dict[str, Any]) -> Optional[Dict[
         "base_url": base, "token": tok, "user_id": uid,
         "remote_item_id": remote_item_id,
         "remote_media_source_id": str(stream_rec.get("remote_media_source_id") or remote_item_id),
+        "route_mode": line_mode_for_base(src, base),
+        "route_key": line_route_key(source_id, base),
     }
 
 
@@ -2144,15 +2506,18 @@ def _normalize_device_profile(profile: Optional[Dict[str, Any]]) -> Dict[str, An
 _PROVIDER_UID_CACHE: Dict[str, str] = {}
 
 
-def _resolve_provider_user_id(base_url: str, token: str, headers: Dict[str, str]) -> str:
+def _resolve_provider_user_id(base_url: str, token: str, headers: Dict[str, str],
+                              route_mode: str = "direct", route_key: str = "") -> str:
     """供源未配 user_id 时用凭据查用户列表补齐（缺 UserId 时供源转码判定会 500）。"""
     cache_key = hashlib.sha256(f"{base_url}|{token}".encode("utf-8")).hexdigest()
     if cache_key in _PROVIDER_UID_CACHE:
         return _PROVIDER_UID_CACHE[cache_key]
     uid = ""
     try:
-        with httpx.Client(timeout=8.0, headers=headers, follow_redirects=True) as cli:
-            r = cli.get(base_url.rstrip("/") + "/emby/Users")
+        r, _used = _route.routed_request(
+            "GET", base_url.rstrip("/") + "/emby/Users",
+            route_mode=route_mode, route_key=route_key,
+            timeout=8.0, headers=dict(headers), follow_redirects=True)
         if r.status_code == 200:
             users = r.json()
             if isinstance(users, list) and users and isinstance(users[0], dict):
@@ -2185,8 +2550,10 @@ def fetch_transcoding_info(
         "X-Emby-Authorization": _build_outbound_auth_header(client_identity),
     }
     url = f"{base}/emby/Items/{remote_item_id}/PlaybackInfo"
+    _mode = _route.normalize_route_mode(job.get("route_mode"))
+    _rkey = str(job.get("route_key") or "")
     if not uid:
-        uid = _resolve_provider_user_id(base, tok, headers)
+        uid = _resolve_provider_user_id(base, tok, headers, _mode, _rkey)
 
     def _call(enable_direct: bool, use_profile: Optional[Dict[str, Any]] = None,
               use_max_bitrate: Optional[int] = None) -> Optional[Dict[str, Any]]:
@@ -2209,8 +2576,10 @@ def fetch_transcoding_info(
         if start_time_ticks:
             body["StartTimeTicks"] = int(start_time_ticks)
         try:
-            with httpx.Client(timeout=9.0, headers=headers, follow_redirects=True) as cli:
-                r = cli.post(url, json=body, params={"UserId": uid} if uid else None)
+            r, _used = _route.routed_request(
+                "POST", url, route_mode=_mode, route_key=_rkey,
+                timeout=9.0, headers=dict(headers), follow_redirects=True,
+                json=body, params={"UserId": uid} if uid else None)
             if r.status_code != 200:
                 return None
             data = r.json()

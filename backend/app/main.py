@@ -121,8 +121,8 @@ class UserContextMiddleware:
                 user = admin_user_dict(s)
                 s.commit()
         except Exception:
-            user = {"user_id": "", "username": config.EMBY_USERNAME or "owner",
-                    "display_name": config.EMBY_USERNAME or "owner",
+            user = {"user_id": "", "username": config.EMBY_USERNAME or "TheOne",
+                    "display_name": config.EMBY_USERNAME or "TheOne",
                     "role": "super_admin", "enabled": True,
                     "has_password": bool(config.EMBY_PASSWORD)}
         self._admin_cache.update(at=now, user=user, epoch=ADMIN_CACHE_EPOCH)

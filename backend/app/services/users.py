@@ -1,7 +1,7 @@
 """多用户系统核心（v2.4.15；v2.4.17 三级权限，老板定）。
 
 口径：
-- 超级管理员唯一（默认 owner）：最高权限，管管理员与系统；存量个人数据
+- 超级管理员唯一（现有 TheOne）：最高权限，管管理员与系统；存量个人数据
   （works 个人字段、片单、观看历史、映射、封面）全部归超级管理员、零迁移；
   内网免登与旧播放器 token 继续以超级管理员身份工作，不打扰老板。
 - 管理员：管普通用户与日常同步/配置，不能动超级管理员与其他管理员；
@@ -31,7 +31,7 @@ from sqlalchemy import select
 from ..core import config
 from ..models.schema import UserEpisodeState, UserWorkState, VlSession, VlUser
 
-ADMIN_USERNAME = "owner"
+ADMIN_USERNAME = "TheOne"
 SESSION_COOKIE = "vl_session"
 SESSION_DAYS = 90
 ADMIN_CACHE_EPOCH = 0  # 超级管理员改名/改密时递增，main 的内网自动进入缓存据此失效
@@ -175,7 +175,7 @@ def user_public(u: VlUser) -> Dict[str, Any]:
 
 
 def ensure_admin(session) -> VlUser:
-    """登记唯一超级管理员（默认 owner）：已有 super 直接用；旧版最早的 admin 升超级管理员。"""
+    """登记唯一超级管理员 TheOne：已有 super 直接用；旧版最早的 admin 升超级管理员。"""
     admin = session.scalar(select(VlUser).where(VlUser.role == "super_admin").order_by(VlUser.created_at))
     if admin is not None:
         return admin
@@ -186,7 +186,7 @@ def ensure_admin(session) -> VlUser:
         session.flush()
         return legacy
     if admin is None:
-        # 管理员名以页面覆盖的挂载用户名为准
+        # 管理员名以页面覆盖的挂载用户名为准（TheOne），环境变量默认值不算
         name = (config.EMBY_USERNAME or "").strip()
         try:
             from ..models.schema import AppState
@@ -196,7 +196,7 @@ def ensure_admin(session) -> VlUser:
                 name = str(row.value["emby_username"]).strip()
         except Exception:
             pass
-        if not name:
+        if not name or name == "owner":
             name = ADMIN_USERNAME
         admin = VlUser(
             username=name,

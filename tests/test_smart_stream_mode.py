@@ -20,10 +20,10 @@ def req(host="", client="", device=""):
                            client=SimpleNamespace(host=client) if client else None)
 
 # 来源 IP 优先于 Host：局域网 IP 在家、Tailscale IP 待分、公网外地
-assert _stream_network_kind(req("100.64.0.10:18097", "192.168.1.50")) == "lan"
+assert _stream_network_kind(req("100.64.0.10:18097", "192.168.31.50")) == "lan"
 assert _stream_network_kind(req("192.168.1.10:18097", "100.90.1.2")) == "tailscale"
 assert _stream_network_kind(req("192.168.1.10:18097", "203.0.113.9")) == "remote"
-assert _stream_network_kind(req("", "192.168.1.50")) == "lan"
+assert _stream_network_kind(req("", "192.168.31.50")) == "lan"
 assert _stream_network_kind(req("", "100.90.1.2")) == "tailscale"
 assert _stream_network_kind(req("", "8.8.8.8")) == "remote"
 # 来源被 Docker 桥网关掩盖（172.16/12）才回退 Host
@@ -34,17 +34,17 @@ assert _stream_network_kind(None) == "lan"
 
 smart_auto = {"stream_mode": "smart", "smart_tailscale_mode": "auto"}
 # 局域网来源代理、公网 302
-assert _stream_transport_decision(smart_auto, req(client="192.168.1.50")) == (True, "lan", "smart")
+assert _stream_transport_decision(smart_auto, req(client="192.168.31.50")) == (True, "lan", "smart")
 assert _stream_transport_decision(smart_auto, req(client="203.0.113.9")) == (False, "remote", "smart")
 # Tailscale auto：同设备近期在局域网出现=在家走代理；没出现=外地 302
 R._DEVICE_LAN_SEEN.clear()
 assert _stream_transport_decision(smart_auto, req(client="100.90.1.2", device="phone1")) == (False, "tailscale_away", "smart")
-R.note_device_presence("192.168.1.50", {"authorization": 'MediaBrowser DeviceId="phone1"'})
+R.note_device_presence("192.168.31.50", {"authorization": 'MediaBrowser DeviceId="phone1"'})
 assert _stream_transport_decision(smart_auto, req(client="100.90.1.2", device="phone1")) == (True, "tailscale_home", "smart")
 # 在场过期（>30 分钟）回外地口径；别的设备不串
 R._DEVICE_LAN_SEEN["phone1"] = time.time() - 1801
 assert _stream_transport_decision(smart_auto, req(client="100.90.1.2", device="phone1"))[0] is False
-R.note_device_presence("192.168.1.50", {"authorization": 'MediaBrowser DeviceId="phone1"'})
+R.note_device_presence("192.168.31.50", {"authorization": 'MediaBrowser DeviceId="phone1"'})
 assert _stream_transport_decision(smart_auto, req(client="100.90.1.2", device="other"))[0] is False
 # Tailscale 来源不记在场（不能自己证明在家）
 R._DEVICE_LAN_SEEN.clear()
@@ -57,7 +57,7 @@ assert _stream_transport_decision({"stream_mode": "smart", "smart_tailscale_mode
                                   req(client="100.90.1.2", device="phone1"))[0] is False
 # 显式三档覆盖智能判定
 assert _stream_transport_decision({"stream_mode": "proxy"}, req(client="203.0.113.9"))[0] is True
-assert _stream_transport_decision({"stream_mode": "redirect_302"}, req(client="192.168.1.50"))[0] is False
+assert _stream_transport_decision({"stream_mode": "redirect_302"}, req(client="192.168.31.50"))[0] is False
 
 class FakeRow:
     def __init__(self, v): self.value = v

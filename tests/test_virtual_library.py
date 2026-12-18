@@ -122,12 +122,12 @@ class VirtualLibraryTest(unittest.TestCase):
         # 1. 服务器发现 & 登录
         r_info = self.client.get("/emby/System/Info/Public")
         self.assertEqual(r_info.status_code, 200)
-        self.assertEqual(r_info.json()["ServerName"], "owner")  # conftest VL_EMBY_SERVER_NAME
+        self.assertEqual(r_info.json()["ServerName"], "TheOne")  # conftest VL_EMBY_SERVER_NAME
 
         # 错误用户名必须 401 拒绝
         r_bad = self.client.post("/emby/Users/AuthenticateByName", json={"Username": "wrong_user", "Pw": ""})
         self.assertEqual(r_bad.status_code, 401)
-        r_auth = self.client.post("/emby/Users/AuthenticateByName", json={"Username": "owner", "Pw": ""})
+        r_auth = self.client.post("/emby/Users/AuthenticateByName", json={"Username": "TheOne", "Pw": ""})
         self.assertEqual(r_auth.status_code, 200)
         tok = r_auth.json()["AccessToken"]
         hdrs = {"X-Emby-Token": tok}
@@ -188,7 +188,7 @@ class VirtualLibraryTest(unittest.TestCase):
         self.assertTrue(any(w["tmdb_id"] == "335984" for w in works_after))
 
     def test_06_emby_resume_nextup_and_progress(self):
-        tok = self.client.post("/emby/Users/AuthenticateByName", json={"Username": "owner", "Pw": ""}).json()["AccessToken"]
+        tok = self.client.post("/emby/Users/AuthenticateByName", json={"Username": "TheOne", "Pw": ""}).json()["AccessToken"]
         hdrs = {"X-Emby-Token": tok}
 
         # 给电影和剧集补齐 runtime_ticks 以便计算播放百分比
@@ -242,7 +242,7 @@ class VirtualLibraryTest(unittest.TestCase):
         self.assertTrue(any(x["IndexNumber"] == 2 for x in nextup))
 
     def test_07_emby_boxset_and_filters(self):
-        tok = self.client.post("/emby/Users/AuthenticateByName", json={"Username": "owner", "Pw": ""}).json()["AccessToken"]
+        tok = self.client.post("/emby/Users/AuthenticateByName", json={"Username": "TheOne", "Pw": ""}).json()["AccessToken"]
         hdrs = {"X-Emby-Token": tok}
 
         # 1. Views 应包含「我的片单」(boxsets)
@@ -324,7 +324,7 @@ class VirtualLibraryTest(unittest.TestCase):
         self.assertTrue(legacy.exists())
 
     def test_10_watchlist_mode_a_and_emby_variants(self):
-        tok = self.client.post("/emby/Users/AuthenticateByName", json={"Username": "owner", "Pw": ""}).json()["AccessToken"]
+        tok = self.client.post("/emby/Users/AuthenticateByName", json={"Username": "TheOne", "Pw": ""}).json()["AccessToken"]
         hdrs = {"X-Emby-Token": tok}
         # 先找《银翼杀手2049》(欧美电影)，重置为未看+未收藏
         items = self.client.get(f"/emby/Users/{EMBY_USER_ID}/Items", headers=hdrs).json()["Items"]
@@ -492,7 +492,7 @@ class VirtualLibraryTest(unittest.TestCase):
 
     def test_14_personal_rating_and_rewatch_channel(self):
         hdrs = {"Authorization": "Bearer test-secret-token"}
-        tok = self.client.post("/emby/Users/AuthenticateByName", json={"Username": "owner", "Pw": ""}).json()["AccessToken"]
+        tok = self.client.post("/emby/Users/AuthenticateByName", json={"Username": "TheOne", "Pw": ""}).json()["AccessToken"]
         ehdrs = {"X-Emby-Token": tok}
 
         works = self.client.get("/api/v1/works?page_size=50", headers=hdrs).json()["items"]
@@ -536,7 +536,7 @@ class VirtualLibraryTest(unittest.TestCase):
 
     def test_15_rewatch_pyramid_smart_boxsets_and_nostalgia(self):
         hdrs = {"Authorization": "Bearer test-secret-token"}
-        tok = self.client.post("/emby/Users/AuthenticateByName", json={"Username": "owner", "Pw": ""}).json()["AccessToken"]
+        tok = self.client.post("/emby/Users/AuthenticateByName", json={"Username": "TheOne", "Pw": ""}).json()["AccessToken"]
         ehdrs = {"X-Emby-Token": tok}
 
         # 1. 收紧准入：9 分未标重刷 -> 不进入「百看不厌」；午夜剧场打 10 分 -> 不串入普通「百看不厌」
@@ -578,7 +578,7 @@ class VirtualLibraryTest(unittest.TestCase):
 
     def test_16_pin_to_top_and_midnight_frequency_sort(self):
         hdrs = {"Authorization": "Bearer test-secret-token"}
-        tok = self.client.post("/emby/Users/AuthenticateByName", json={"Username": "owner", "Pw": ""}).json()["AccessToken"]
+        tok = self.client.post("/emby/Users/AuthenticateByName", json={"Username": "TheOne", "Pw": ""}).json()["AccessToken"]
         ehdrs = {"X-Emby-Token": tok}
 
         # 再建一部更晚年份的午夜片，验证给旧年份午夜片置顶后，Web 和 Emby 午夜剧场都排首位！
@@ -660,7 +660,7 @@ class VirtualLibraryTest(unittest.TestCase):
 
     def test_18_emby_views_custom_order_hide_and_personal_taglines(self):
         hdrs = {"Authorization": "Bearer test-secret-token"}
-        tok = self.client.post("/emby/Users/AuthenticateByName", json={"Username": "owner", "Pw": ""}).json()["AccessToken"]
+        tok = self.client.post("/emby/Users/AuthenticateByName", json={"Username": "TheOne", "Pw": ""}).json()["AccessToken"]
         ehdrs = {"X-Emby-Token": tok}
 
         # 1. 给《银翼杀手2049》加自定义场景标签「周末必看」并校验详情页 Taglines/Overview 个人印记映射
@@ -700,7 +700,7 @@ class VirtualLibraryTest(unittest.TestCase):
         """整部剧完整显示：缺号占位 + 未播集保留；资源名带服名/画质，Path 不再是 ep_<hash>.mkv。"""
         from app.models.schema import ResourceEpisodeLink
         with Session() as sess:
-            src = Source(name="HomeEmby（New）-test19", kind="emby", base_url="http://x")
+            src = Source(name="TheOne（New）-test19", kind="emby", base_url="http://x")
             w = Work(media_type="tv", canonical_title="完整集表测试剧", year=2026, tmdb_id="999001",
                      primary_category="国产剧", episode_count=3, season_count=1)
             sess.add_all([src, w]); sess.flush()
@@ -724,13 +724,13 @@ class VirtualLibraryTest(unittest.TestCase):
         self.assertEqual([e["episode"] for e in detail["episodes"]], [1, 2, 3, 4])
         self.assertTrue(detail["episodes"][1]["is_placeholder"])
         self.assertEqual(detail["episodes"][3]["air_status"], "unaired")
-        self.assertIn("HomeEmby（New）-test19", detail["episodes"][0]["resources"][0]["display_name"])
+        self.assertIn("TheOne（New）-test19", detail["episodes"][0]["resources"][0]["display_name"])
         self.assertIn("2160p", detail["episodes"][0]["resources"][0]["display_name"])
         ehdrs = {"X-Emby-Token": "test-secret-token"}
         items = self.client.get(f"/emby/Shows/{whex}/Episodes", headers=ehdrs).json()["Items"]
         self.assertEqual([i["IndexNumber"] for i in items], [1, 2, 3, 4])
         ms = items[0]["MediaSources"][0]
-        self.assertIn("HomeEmby（New）-test19", ms["Name"])
+        self.assertIn("TheOne（New）-test19", ms["Name"])
         self.assertIn("2160p", ms["Path"])
         self.assertNotIn("ep_", ms["Path"])
         self.assertEqual(items[3].get("Tags"), ["未播"])
