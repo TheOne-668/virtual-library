@@ -36,7 +36,11 @@ class VirtualLibraryTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         init_db()
-        cls.client = TestClient(app)
+        # v2.5.21 空密码仅可信网段：模拟局域网客户端来源
+        async def _lan_app(scope, receive, send):
+            scope = dict(scope); scope["client"] = ("192.168.1.10", 50000)
+            await app(scope, receive, send)
+        cls.client = TestClient(_lan_app)
 
     def test_01_auto_classifier(self):
         self.assertEqual(classify_work("tv", genres=["Animation"], origin_country=["CN"]), ("国漫", "auto"))
@@ -386,11 +390,11 @@ class VirtualLibraryTest(unittest.TestCase):
             [{"media_type": "movie", "title": "午夜测试片", "year": 2022, "tmdb_id": "998877", "genres": ["情色"]}],
             intake_kind="manual",
         )
-        all_vis = self.client.get("/api/v1/works?hide_adult=false", headers=hdrs).json()["items"]
+        all_vis = self.client.get("/api/v1/works?hide_adult=false&adult_mode=all", headers=hdrs).json()["items"]
         self.assertTrue(any(w["tmdb_id"] == "998877" for w in all_vis))
         hide_vis = self.client.get("/api/v1/works?hide_adult=true", headers=hdrs).json()["items"]
         self.assertFalse(any(w["tmdb_id"] == "998877" for w in hide_vis))
-        adult_only = self.client.get("/api/v1/works?category=午夜剧场", headers=hdrs).json()["items"]
+        adult_only = self.client.get("/api/v1/works?category=午夜剧场&adult_mode=only", headers=hdrs).json()["items"]
         self.assertTrue(any(w["tmdb_id"] == "998877" for w in adult_only))
 
         # 排序与批量改分类锁定
@@ -547,7 +551,7 @@ class VirtualLibraryTest(unittest.TestCase):
             ],
             intake_kind="manual",
         )
-        all_w = self.client.get("/api/v1/works?page_size=100", headers=hdrs).json()["items"]
+        all_w = self.client.get("/api/v1/works?page_size=100&adult_mode=all", headers=hdrs).json()["items"]
         w9 = next(w for w in all_w if w["tmdb_id"] == "556601")
         w_ad = next(w for w in all_w if w["tmdb_id"] == "556602")
         self.client.patch(f"/api/v1/works/{w9['work_id']}/review", json={"personal_rating": 9, "rewatch_worthy": False}, headers=hdrs)
@@ -586,31 +590,31 @@ class VirtualLibraryTest(unittest.TestCase):
             [{"media_type": "movie", "title": "午夜2026新片", "year": 2026, "tmdb_id": "556603", "genres": ["情色"]}],
             intake_kind="manual",
         )
-        mids = self.client.get("/api/v1/works?category=午夜剧场&sort_by=featured", headers=hdrs).json()["items"]
+        mids = self.client.get("/api/v1/works?category=午夜剧场&sort_by=featured&adult_mode=only", headers=hdrs).json()["items"]
         old_mid = next(w for w in mids if w["tmdb_id"] == "556602")
         # 置顶 + 观看 2 次（通过 Emby PlayedItems 验证自动累计频次）
         self.client.patch(f"/api/v1/works/{old_mid['work_id']}/review", json={"is_pinned": True, "rewatch_count": 3}, headers=hdrs)
-        self.client.post(f"/emby/Users/{EMBY_USER_ID}/PlayedItems/{old_mid['emby_id']}", headers=ehdrs)
+        self.client.post(f"/full/emby/Users/{EMBY_USER_ID}/PlayedItems/{old_mid['emby_id']}", headers=ehdrs)
 
         # Web 午夜剧场首位必须是置顶的那部，且观看频次已自动累加为 4
-        mids_after = self.client.get("/api/v1/works?category=午夜剧场&sort_by=featured", headers=hdrs).json()["items"]
+        mids_after = self.client.get("/api/v1/works?category=午夜剧场&sort_by=featured&adult_mode=only", headers=hdrs).json()["items"]
         self.assertEqual(mids_after[0]["tmdb_id"], "556602")
         self.assertTrue(mids_after[0]["is_pinned"])
         self.assertEqual(mids_after[0]["rewatch_count"], 4)
 
         # 仅看置顶筛选
-        pinned_only = self.client.get("/api/v1/works?category=午夜剧场&pinned_only=true", headers=hdrs).json()["items"]
+        pinned_only = self.client.get("/api/v1/works?category=午夜剧场&pinned_only=true&adult_mode=only", headers=hdrs).json()["items"]
         self.assertEqual(len(pinned_only), 1)
         self.assertEqual(pinned_only[0]["tmdb_id"], "556602")
 
         # Emby 午夜剧场现行结构：二级为质感/地区子片单，逐个子片单找置顶片，
         # 其所在子片单内首位必须是置顶的那部，且 PlayCount=4
-        views = self.client.get(f"/emby/Users/{EMBY_USER_ID}/Views", headers=ehdrs).json()["Items"]
+        views = self.client.get(f"/full/emby/Users/{EMBY_USER_ID}/Views", headers=ehdrs).json()["Items"]
         mid_view = next(v for v in views if v["Name"] == "午夜剧场")
-        mid_subs = self.client.get(f"/emby/Users/{EMBY_USER_ID}/Items?ParentId={mid_view['Id']}", headers=ehdrs).json()["Items"]
+        mid_subs = self.client.get(f"/full/emby/Users/{EMBY_USER_ID}/Items?ParentId={mid_view['Id']}", headers=ehdrs).json()["Items"]
         found_first = None
         for sub in mid_subs:
-            sub_items = self.client.get(f"/emby/Users/{EMBY_USER_ID}/Items?ParentId={sub['Id']}", headers=ehdrs).json()["Items"]
+            sub_items = self.client.get(f"/full/emby/Users/{EMBY_USER_ID}/Items?ParentId={sub['Id']}", headers=ehdrs).json()["Items"]
             if any(x.get("ProviderIds", {}).get("Tmdb") == "556602" for x in sub_items):
                 found_first = sub_items[0]
                 break
@@ -664,7 +668,7 @@ class VirtualLibraryTest(unittest.TestCase):
         ehdrs = {"X-Emby-Token": tok}
 
         # 1. 给《银翼杀手2049》加自定义场景标签「周末必看」并校验详情页 Taglines/Overview 个人印记映射
-        all_w = self.client.get("/api/v1/works?page_size=100", headers=hdrs).json()["items"]
+        all_w = self.client.get("/api/v1/works?page_size=100&adult_mode=all", headers=hdrs).json()["items"]
         blade = next(w for w in all_w if w["tmdb_id"] == "335984")
         self.client.patch(
             f"/api/v1/works/{blade['work_id']}/review",
@@ -683,17 +687,17 @@ class VirtualLibraryTest(unittest.TestCase):
         # 3. 自定义 Vidora 映射媒体库排序与隐藏（把「我的片单」置顶、隐藏「午夜剧场」）
         r_set = self.client.post(
             "/api/v1/settings/emby-views",
-            json={"order": ["我的片单", "追看", "我的"], "hidden": ["午夜剧场"]},
+            json={"order": ["我的片单", "追看", "我的"], "hidden": ["午夜剧场"], "adult_mode": "all"},
             headers=hdrs,
         )
         self.assertEqual(r_set.status_code, 200)
-        views = self.client.get(f"/emby/Users/{EMBY_USER_ID}/Views", headers=ehdrs).json()["Items"]
+        views = self.client.get(f"/full/emby/Users/{EMBY_USER_ID}/Views", headers=ehdrs).json()["Items"]
         vnames = [v["Name"] for v in views]
         self.assertEqual(vnames[0], "我的片单")
         self.assertNotIn("午夜剧场", vnames)
         # 恢复默认后「午夜剧场」回归
-        self.client.post("/api/v1/settings/emby-views", json={"order": [], "hidden": []}, headers=hdrs)
-        views_restored = self.client.get(f"/emby/Users/{EMBY_USER_ID}/Views", headers=ehdrs).json()["Items"]
+        self.client.post("/api/v1/settings/emby-views", json={"order": [], "hidden": [], "adult_mode": "all"}, headers=hdrs)
+        views_restored = self.client.get(f"/full/emby/Users/{EMBY_USER_ID}/Views", headers=ehdrs).json()["Items"]
         self.assertIn("午夜剧场", [v["Name"] for v in views_restored])
 
     def test_19_complete_episodes_and_resource_display_name(self):

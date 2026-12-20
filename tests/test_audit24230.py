@@ -124,18 +124,15 @@ def test_poster_singleflight_concurrent(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "EMBY_NEW_APIKEY", "")
     calls = {"n": 0}
 
-    class FakeResp:
-        status_code = 200
-        content = b"\xff\xd8\xff" + b"x" * 5000
-        headers = {"content-type": "image/jpeg"}
-
-    def fake_get(url, **kwargs):
+    # v2.5.13 清账：海报拉取已走 http_guard.fetch_capped（SSRF 守卫），
+    # mock 点随之迁移，singleflight 断言不变
+    def fake_fetch(url, **kwargs):
         calls["n"] += 1
         import time as _t
         _t.sleep(0.05)
-        return FakeResp()
+        return b"\xff\xd8\xff" + b"x" * 5000, "image/jpeg", url
 
-    monkeypatch.setattr(poster_cache.httpx, "get", fake_get)
+    monkeypatch.setattr(poster_cache, "fetch_capped", fake_fetch)
     with Session() as s:
         w = s.query(Work).filter_by(tmdb_id="42424202").first()
         if w is None:

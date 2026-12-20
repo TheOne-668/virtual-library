@@ -5,7 +5,7 @@ import html
 import re
 from typing import Any, Dict, List
 
-import httpx
+from .http_guard import fetch_capped
 
 _RE_LINE_NUM = re.compile(r"^\s*(?:\d+[\.\)、\s]+|[-*•·]+\s*)")
 _RE_YEAR = re.compile(r"[（(\[\s]((?:19|20)\d{2})[）)\]\s]?")
@@ -63,8 +63,10 @@ def parse_text_list(text: str, default_media_type: str = "movie") -> List[Dict[s
 def fetch_and_parse_list_url(url: str) -> Dict[str, Any]:
     """抓取公开豆瓣豆列 / IMDb 列表 / Trakt 公开片单链接并解析条目。"""
     u = (url or "").strip()
-    if not u.startswith(("http://", "https://")):
-        return {"ok": False, "error": "仅支持 http/https 链接", "items": [], "title": ""}
+    if u.startswith("http://"):
+        u = "https://" + u[len("http://"):]
+    if not u.startswith("https://"):
+        return {"ok": False, "error": "仅支持 https 链接", "items": [], "title": ""}
     # 0. 豆瓣个人主页 URL 自动转为公开 RSS（想看 / 在看 / 看过）
     pm = re.match(r"^https?://(?:www\.)?douban\.com/people/([^/?#]+)", u, re.I)
     if pm and "/feed/" not in u.lower():
@@ -75,9 +77,13 @@ def fetch_and_parse_list_url(url: str) -> Dict[str, Any]:
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     }
     try:
-        r = httpx.get(u, headers=headers, timeout=20.0, follow_redirects=True)
-        r.raise_for_status()
-        body = r.text
+        # SSRF 防护（v2.5.12）：仅豆瓣/IMDb/Trakt 白名单域名、公网解析、
+        # 重定向逐跳复检、响应上限 5MB。
+        raw, _ctype, u = fetch_capped(
+            u, headers=headers,
+            allowed_hosts=("douban.com", "imdb.com", "trakt.tv"),
+            max_bytes=5 * 1024 * 1024, timeout=20.0)
+        body = raw.decode("utf-8", "replace")
     except Exception as exc:
         return {"ok": False, "error": f"抓取链接失败：{type(exc).__name__}: {exc}", "items": [], "title": ""}
 

@@ -563,7 +563,9 @@ def _compute_watch_queue_uncached(session, work_ids: Optional[Iterable[uuid.UUID
         sources = list(sources_by_work.get(w.work_id) or [])
         if w.work_id in subs:
             sources = ["subscription"] + [s for s in sources if s != "subscription"]
-        if w.is_favorite and "favorite" not in sources:
+        if is_want_favorite(w):
+            _add_source(sources, "want")  # want 只进待观看（v2.5.23）
+        elif w.is_favorite and "favorite" not in sources:
             # 收藏排在订阅之后、其余来源之前
             idx = 1 if sources and sources[0] == "subscription" else 0
             sources.insert(idx, "favorite")
@@ -665,6 +667,24 @@ def _patch_snapshot_favorite(work: Work) -> None:
         })
     except Exception:
         pass
+
+
+def favorite_intent_of(work) -> str:
+    """收藏意图统一口径（v2.5.23）：meta_json.favorite_intent，want|loved|''。
+    普通用户个性化副本由 personalize_works 把个人 intent 写进副本 meta。"""
+    meta = getattr(work, "meta_json", None)
+    if isinstance(meta, dict):
+        return str(meta.get("favorite_intent") or "").strip().lower()
+    return ""
+
+
+def is_loved_favorite(work) -> bool:
+    """真收藏（进影视收藏/计数）：want 只进待观看，不进影视收藏（哥哥定）。"""
+    return bool(getattr(work, "is_favorite", False)) and favorite_intent_of(work) != "want"
+
+
+def is_want_favorite(work) -> bool:
+    return bool(getattr(work, "is_favorite", False)) and favorite_intent_of(work) == "want"
 
 
 def apply_work_favorite(session, work: Work, fav: bool, note: str = "", auto: bool = False) -> str:

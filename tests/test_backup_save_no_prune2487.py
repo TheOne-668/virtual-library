@@ -9,7 +9,12 @@ CONFIG = (ROOT / "backend/app/core/config.py").read_text(encoding="utf-8")
 
 
 def test_version_2487():
-    assert "VERSION = \"2.5.1\"" in CONFIG
+    # v2.5.13 中10：不再钉死具体版本号，改格式校验 + 与 config 单一来源对碰
+    import re
+    m = re.search(r'^VERSION = "(\d+)\.(\d+)\.(\d+)"$', CONFIG, re.M)
+    assert m, "config.py VERSION 格式异常"
+    from app.core.config import VERSION
+    assert VERSION == ".".join(m.groups())
 
 
 def test_save_settings_does_not_prune_but_export_does():

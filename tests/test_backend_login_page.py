@@ -58,7 +58,7 @@ def test_middleware_password_required_vs_auto_enter():
             "has_password": has_password,
         }
         scope = {"type": "http", "method": "GET", "path": "/api/v1/auth/me",
-                 "headers": [], "client": ("192.168.31.50", 12345),
+                 "headers": [], "client": ("192.168.1.50", 12345),
                  "query_string": b"", "scheme": "http", "server": ("test", 80)}
 
         async def receive():
@@ -92,7 +92,7 @@ def test_security_trusted_network_alone_not_enough():
 
     def req(available):
         return Request({"type": "http", "method": "GET", "path": "/",
-                        "headers": [], "client": ("192.168.31.50", 12345),
+                        "headers": [], "client": ("192.168.1.50", 12345),
                         "query_string": b"", "scheme": "http",
                         "server": ("test", 80),
                         "vl_auth_ok": False,

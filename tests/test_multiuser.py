@@ -21,9 +21,10 @@ def test_admin_seed_and_password_session():
     admin = users.ensure_admin(s)
     s.commit()
     assert admin.role == "super_admin" and admin.username
-    # 管理员无密码时空密码可登录（存量口径），错密码不行
+    # 管理员无密码时空密码仅可信网段可登录（v2.5.21 SEC-02），错密码不行
     if not admin.password_hash:
-        assert users.authenticate(s, admin.username, "") is not None
+        assert users.authenticate(s, admin.username, "") is None
+        assert users.authenticate(s, admin.username, "", allow_empty_password=True) is not None
         assert users.authenticate(s, admin.username, "wrong") is None
     u = VlUser(username="alice", display_name="Alice",
                password_hash=users.hash_password("secret1"), role="user", enabled=True)
@@ -121,7 +122,7 @@ def test_super_rename_password_keeps_identity():
         s.rollback()
     users.sync_super_identity(s, password=""); s.commit()
     assert not sup.password_hash
-    assert users.authenticate(s, "Boss668", "") is not None
+    assert users.authenticate(s, "Boss668", "", allow_empty_password=True) is not None
 
 def test_smart_playlist_only_favorite_is_per_user():
     """智能片单 only_favorite 判个人化后的 is_favorite：普通用户只命中自己

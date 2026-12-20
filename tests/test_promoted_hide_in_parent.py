@@ -28,7 +28,8 @@ def test_parent_displayed_rules():
     assert _promoted_parent_displayed(SUB_ROOT_ID, base) is True
     assert _promoted_parent_displayed(SUB_ROOT_ID, {**base, "hidden": ["订阅中心"]}) is False
     assert _promoted_parent_displayed(_cat_id("午夜剧场"), {**base, "midnight_mode": "living_room"}) is False
-    assert _promoted_parent_displayed(SUB_ROOT_ID, {**base, "midnight_mode": "midnight_only"}) is False
+    # v2.4.1 口径：订阅中心在纯午夜仍显示（PROMOTED_MIDNIGHT_PARENTS），母合集内隐藏升主项
+    assert _promoted_parent_displayed(SUB_ROOT_ID, {**base, "midnight_mode": "midnight_only"}) is True
     # 播出日历已升主 -> 视为显示，星期升主项在日历内隐藏
     assert _promoted_parent_displayed(CAL_ROOT_ID, base) is True
     assert _promoted_parent_displayed(CAL_ROOT_ID, {**base, "hidden": ["播出日历"]}) is False

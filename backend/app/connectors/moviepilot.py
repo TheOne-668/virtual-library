@@ -71,3 +71,18 @@ class MoviePilotConnector:
                 "data": data.get("data"),
             }
         return {"success": True, "message": "", "data": data}
+
+    def delete_subscription(self, subscribe_id) -> Dict[str, Any]:
+        """DELETE /api/v1/subscribe/{id} 取消单条订阅。"""
+        if not self.api_token:
+            raise RuntimeError("MP_API_TOKEN 未配置")
+        resp = self._client.delete(
+            f"{self.base_url}/api/v1/subscribe/{int(subscribe_id)}",
+            headers={"X-API-KEY": self.api_token},
+        )
+        resp.raise_for_status()
+        data = resp.json() if resp.content else {}
+        if isinstance(data, dict):
+            return {"success": bool(data.get("success", True)),
+                    "message": str(data.get("message") or ""), "data": data.get("data")}
+        return {"success": True, "message": "", "data": data}

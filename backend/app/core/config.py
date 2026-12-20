@@ -4,8 +4,8 @@ from pathlib import Path
 
 # 版本号进位口径（2026-12-15 老板定）：末位不再无限增长，2.3.107 起进位 2.4.0；
 # 后续小版本 2.4.1、2.4.2 递增，末位满 99 进位中位（2.4.99 -> 2.5.0），中位满 9 进位大位。
-VERSION = "2.5.1"
-SCHEMA_VERSION = 2
+VERSION = "2.5.23"
+SCHEMA_VERSION = 3
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "sqlite:///./virtual_library.db")
 API_TOKEN = os.environ.get("VL_API_TOKEN", os.environ.get("VIDORA_API_TOKEN", ""))
@@ -16,8 +16,8 @@ EMBY_USERNAME = os.environ.get("VL_EMBY_USERNAME", "TheOne")
 EMBY_PASSWORD = os.environ.get("VL_EMBY_PASSWORD", "")
 VIRTUAL_MEDIA_SOURCE = os.environ.get("VL_VIRTUAL_MEDIA_SOURCE", "true").lower() in ("1", "true", "yes", "on")
 # 挂载指南地址数据源（配置总览「Vidora 挂载」组可改，指南只读联动；老板 2026-12-15 定）
-MOUNT_LAN_HOST = os.environ.get("VL_MOUNT_LAN_HOST", "").strip()
-MOUNT_TAILSCALE_HOST = os.environ.get("VL_MOUNT_TAILSCALE_HOST", "").strip()
+MOUNT_LAN_HOST = os.environ.get("VL_MOUNT_LAN_HOST", "192.168.1.10:18097").strip()
+MOUNT_TAILSCALE_HOST = os.environ.get("VL_MOUNT_TAILSCALE_HOST", "100.64.0.10:18097").strip()
 
 # 前期默认 Emby 只读采集源：TheOne（New）
 SOURCE_NAME = "TheOne（New）"

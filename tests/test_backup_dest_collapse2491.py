@@ -17,4 +17,9 @@ def test_save_success_collapses_destination_cards():
 
 def test_save_backup_settings_invalidates_dashboard_cache():
     assert 'invalidate_response_keys("dashboard:")' in ROUTES
-    assert 'VERSION = "2.5.1"' in CONFIG
+    # v2.5.13 中10：不再钉死具体版本号，改格式校验 + 与 config 单一来源对碰
+    import re
+    m = re.search(r'^VERSION = "(\d+)\.(\d+)\.(\d+)"$', CONFIG, re.M)
+    assert m, "config.py VERSION 格式异常"
+    from app.core.config import VERSION
+    assert VERSION == ".".join(m.groups())

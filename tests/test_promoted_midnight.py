@@ -1,5 +1,5 @@
 """v2.4.1 午夜升主显示：追看/我的/午夜母级升主项在午夜显示，
-母一级隐藏不连带；订阅中心等非午夜母级升主仍隔离；新升主紧跟母级排序。"""
+母一级隐藏不连带；v2.5.9 订阅中心按来源标记分档，午夜升主显示午夜子集；新升主紧跟母级排序。"""
 import pathlib
 import sys
 
@@ -15,7 +15,7 @@ def test_midnight_parents():
     assert _promoted_in_midnight("我的") is True       # 百看不厌
     assert _promoted_in_midnight("追看") is True       # 待观看/观看中/观看历史
     assert _promoted_in_midnight("午夜剧场") is True
-    assert _promoted_in_midnight("订阅中心") is False  # 今日更新午夜隔离
+    assert _promoted_in_midnight("订阅中心") is True   # v2.5.9 午夜标记订阅子集
     assert _promoted_in_midnight("自定义片单") is False
     assert _promoted_in_midnight("电影") is False
     assert _promoted_in_midnight("") is False

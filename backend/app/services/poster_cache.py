@@ -17,6 +17,7 @@ from PIL import Image, ImageDraw, ImageFilter
 from ..connectors.emby import EmbyConnector
 from ..core import config
 from ..models.schema import PosterCache, Work, utcnow
+from .http_guard import fetch_capped
 
 _TMDB_POSTER_MISS_UNTIL: Dict[str, float] = {}
 
@@ -171,9 +172,14 @@ def _get_or_fetch_poster_locked(session, work: Work, img_type: str = "Primary") 
             img_url = f"https://image.tmdb.org/t/p/{size}{raw_path}"
         if img_url:
             try:
-                r = httpx.get(img_url, timeout=15.0, follow_redirects=True)
-                if r.status_code == 200 and r.content and len(r.content) > 500:
-                    fetched = (r.content, r.headers.get("content-type", "image/jpeg"))
+                # SSRF 防护（v2.5.12）：完整 URL 海报仅 https 公网、上限 12MB、须图片类型
+                if img_url.startswith("http://"):
+                    img_url = "https://" + img_url[len("http://"):]
+                content, ctype, _final = fetch_capped(
+                    img_url, max_bytes=12 * 1024 * 1024, timeout=15.0)
+                if content and len(content) > 500 and (
+                        ctype.lower().startswith("image/") or not ctype):
+                    fetched = (content, ctype or "image/jpeg")
                     source_label = "tmdb"
             except Exception:
                 fetched = None

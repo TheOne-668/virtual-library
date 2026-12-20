@@ -57,16 +57,25 @@ def _fernet():
     key_path = d / "provider-password.key"
     if not key_path.exists():
         key = Fernet.generate_key()
-        fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            os.write(fd, key)
-        finally:
-            os.close(fd)
+            fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            fd = None  # app/worker 同时首建竞态：对方已建好，读已存在 key 重试
+        if fd is not None:
+            try:
+                os.write(fd, key)
+            finally:
+                os.close(fd)
     else:
         try:
             os.chmod(key_path, 0o600)
         except OSError:
             pass
+    for _ in range(50):  # 竞态对方刚建文件未写完时短暂等待，避免读到空 key
+        raw = key_path.read_bytes().strip()
+        if raw:
+            return Fernet(raw)
+        time.sleep(0.02)
     return Fernet(key_path.read_bytes().strip())
 
 
@@ -277,6 +286,7 @@ def clear_saved_password(source_id: str) -> bool:
         src = s.get(Source, sid)
         if not src:
             return False
+        s.expire(src)
         cfg = dict(src.config_json or {})
         cfg.pop("password_enc", None)
         cfg.pop("password_saved_at", None)

@@ -483,8 +483,10 @@ def eval_smart_playlist_works(
 
         # only_favorite 判个人化后的 w.is_favorite（快照已按当前用户 overlay；
         # 超级管理员为存量字段）。不再读共享 Favorite 表，避免普通用户命中超管收藏。
-        if r["only_favorite"] and not w.is_favorite:
-            continue
+        if r["only_favorite"]:
+            from .watch_queue import is_loved_favorite as _is_loved
+            if not _is_loved(w):
+                continue
 
         if r["only_rewatch"]:
             is_rw = bool(w.rewatch_worthy) or (int(w.personal_rating or 0) >= 10)

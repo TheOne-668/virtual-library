@@ -39,15 +39,24 @@ _TRAKT_ASYNC_STATE: Dict[str, Any] = {
 }
 
 
+_TRAKT_SECRET_FIELDS = ("client_secret", "access_token", "refresh_token")
+
+
 def get_trakt_settings_raw(session) -> Dict[str, Any]:
     row = session.get(AppState, "trakt_settings")
     if row and isinstance(row.value, dict):
-        return dict(row.value)
+        from .secret_vault import decrypt_fields
+
+        return decrypt_fields(dict(row.value), _TRAKT_SECRET_FIELDS)
     return {}
 
 
 def save_trakt_settings_raw(session, data: Dict[str, Any]) -> None:
-    session.merge(AppState(key="trakt_settings", value=data))
+    from .secret_vault import encrypt_fields
+
+    from .app_state import merge_state
+    merge_state(session, "trakt_settings",
+                encrypt_fields(data, _TRAKT_SECRET_FIELDS))
     session.commit()
 
 
@@ -473,7 +482,7 @@ def import_trakt_snapshot(
                         w.personal_rating = score
                     if score >= 8:
                         _mark_fav(w, f"Trakt 高分 ({score}/10)")
-                    if score == 10 and w.primary_category != "午夜剧场":
+                    if score == 10:
                         w.rewatch_worthy = True
 
         # 6. Custom Lists（同步为自定义片单 -> Emby BoxSet）

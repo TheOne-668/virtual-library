@@ -1,0 +1,41 @@
+# Virtual Library 供应链 lock（v2.5.23）：全量传递依赖精确版本，
+# 取自绿联生产容器 pip freeze（Python 3.11，已实际运行验证）。
+# 直接依赖见 requirements.txt；升级时先改 requirements.txt、在测试
+# 环境解析后更新本文件，再构建。Dockerfile 按本文件安装。
+alembic==1.14.0
+annotated-types==0.8.0
+anyio==4.16.0
+certifi==2026.11.20
+cffi==2.1.1
+click==8.5.1
+cryptography==44.0.0
+fastapi==0.115.6
+greenlet==3.5.6
+h11==0.16.0
+httpcore==1.0.9
+httptools==0.9.0
+httpx==0.28.1
+idna==3.22
+iniconfig==2.3.1
+Mako==1.4.3
+MarkupSafe==3.0.4
+packaging==26.4
+pillow==13.0.0
+pluggy==1.7.0
+psycopg==3.2.3
+psycopg-binary==3.2.3
+pycparser==3.12
+pydantic==2.10.3
+pydantic_core==2.27.1
+pytest==8.3.4
+python-dotenv==1.2.4
+python-multipart==0.0.19
+PyYAML==6.0.4
+segno==1.6.6
+SQLAlchemy==2.0.36
+starlette==0.41.3
+typing_extensions==4.16.0
+uvicorn==0.32.1
+uvloop==0.24.0
+watchfiles==1.3.0
+websockets==17.4

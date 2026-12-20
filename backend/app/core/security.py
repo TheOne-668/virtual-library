@@ -5,25 +5,38 @@
 """
 import hmac
 import ipaddress
+import os
 import re
 
 from fastapi import Header, HTTPException, Request
 
 from . import config
 
-TRUSTED_NETS = [
-    ipaddress.ip_network(n)
-    for n in (
-        "127.0.0.0/8",
-        "10.0.0.0/8",
-        "172.16.0.0/12",
-        "192.168.0.0/16",
-        "100.64.0.0/10",
-        "::1/128",
-        "fc00::/7",
-        "fe80::/10",
-    )
-]
+# SEC-03（v2.5.21）：可信网段收紧。默认只认本机回环、家庭局域网
+# 192.168/16 与 Tailscale 100.64/10；不再默认信任 10/8、172.16/12
+# （含 Docker 桥网关，源 IP 被掩盖）、fc00::/7、fe80::/10。
+# 特殊拓扑可用 VL_TRUSTED_NETS 逗号分隔 CIDR 显式覆盖（非法条目忽略，
+# 全部非法时回落默认，fail-closed 不放宽）。
+_DEFAULT_TRUSTED = ("127.0.0.0/8", "192.168.0.0/16", "100.64.0.0/10", "::1/128")
+
+
+def _load_trusted_nets():
+    raw = os.environ.get("VL_TRUSTED_NETS", "").strip()
+    nets = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(part, strict=False))
+        except ValueError:
+            continue
+    if nets:
+        return nets
+    return [ipaddress.ip_network(n) for n in _DEFAULT_TRUSTED]
+
+
+TRUSTED_NETS = _load_trusted_nets()
 
 _EMBY_TOKEN_RE = re.compile(r'Token="([^"]+)"', re.I)
 

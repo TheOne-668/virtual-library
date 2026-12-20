@@ -270,6 +270,7 @@ def routed_request(
     content: Any = None,
     follow_redirects: bool = True,
     transport_factory: Optional[Callable[[str], Optional[httpx.BaseTransport]]] = None,
+    max_body_bytes: Optional[int] = None,
 ) -> Tuple[httpx.Response, str]:
     """按线路规则发请求，返回 (响应, route_used)。
 
@@ -296,9 +297,25 @@ def routed_request(
         try:
             with _make_client(route, url, timeout, headers, follow_redirects,
                               transport=transport) as cli:
-                resp = cli.request(method, url, params=params, json=json,
-                                   data=data, content=content)
-                resp.read()
+                if max_body_bytes is not None:
+                    # SYNC-16（v2.5.21）：预检类请求流式读并封顶，
+                    # 服务端忽略 Range 回 200 整片时也不全量入内存。
+                    with cli.stream(method, url, params=params, json=json,
+                                    data=data, content=content) as _sr:
+                        _chunks, _got = [], 0
+                        for _chunk in _sr.iter_bytes():
+                            _chunks.append(_chunk)
+                            _got += len(_chunk)
+                            if _got >= max_body_bytes:
+                                break
+                        resp = httpx.Response(
+                            _sr.status_code, headers=_sr.headers,
+                            content=b"".join(_chunks)[:max_body_bytes],
+                            request=_sr.request)
+                else:
+                    resp = cli.request(method, url, params=params, json=json,
+                                       data=data, content=content)
+                    resp.read()
         except httpx.TransportError as exc:
             attempts.append((route, False))
             last_exc = exc

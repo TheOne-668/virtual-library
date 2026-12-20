@@ -1,0 +1,16 @@
+Bundled fonts in this directory:
+- NotoSansSC.ttf
+- NotoSerifSC-Bold-subset.ttf (subset of Noto Serif SC Bold)
+
+Noto Sans SC / Noto Serif SC are part of the Noto CJK font family,
+Copyright 2014-2021 Adobe (http://www.adobe.com/), with Reserved
+Font Name 'Source'. Noto is a trademark of Google Inc.
+
+Licensed under the SIL Open Font License, Version 1.1.
+Full license text: https://openfontlicense.org/open-font-license-official-text/
+Also available at: https://github.com/notofonts/noto-cjk/blob/main/LICENSE
+
+Summary (not a substitute for the full text): the fonts may be used,
+studied, modified and redistributed freely, including commercially,
+provided they are not sold by themselves, modified versions do not use
+the Reserved Font Name, and this license notice accompanies copies.

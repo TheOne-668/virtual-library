@@ -232,6 +232,10 @@ class Tombstone(Base):
     episode_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("episodes.episode_id"), nullable=True)
     resource_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("resource_versions.resource_id"), nullable=True)
     reason: Mapped[str] = mapped_column(Text, default="")
+    # v2.5.22 ARCH-06/RULE-01：批量墓碑快照字段（路由早已传、模型缺失致批量删除必报错）
+    media_type: Mapped[str] = mapped_column(String(16), default="")
+    title_snapshot: Mapped[str] = mapped_column(String(512), default="")
+    year_snapshot: Mapped[int | None] = mapped_column(Integer, nullable=True)
     actor: Mapped[str] = mapped_column(String(64), default="owner")
     active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -241,6 +245,7 @@ class Tombstone(Base):
 
 class SyncRun(Base):
     __tablename__ = "sync_runs"
+    __table_args__ = (Index("ix_sync_runs_started_at", "started_at"),)
     run_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
     source_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("sources.source_id"), nullable=True)
     trigger: Mapped[str] = mapped_column(String(32), default="manual")

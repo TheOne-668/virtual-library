@@ -12,13 +12,21 @@ from ..models.schema import AppState, Base, Source, Work
 from ..services.base_filter import base_filter_active, hidden_work_ids_subquery
 from ..services.users import state_key as _personal_key  # 多用户：个人设置按用户命名空间，管理员沿用旧 key
 
-# v2.4.46 连接池显式配置：app+worker 两进程上限合计 40，低于 PG 默认 100；
-# sqlite（测试）不支持 QueuePool 参数，豁免。
+# v2.5.15 连接池防耗尽：2026-12-19 23:51 磁盘 IO 饱和（checkpoint 写 57s）
+# + 播放器并发刷新，慢查询占满 10+10 连接 30s 超时全站连不上。
+# 扩池 20+20（app+worker 合计 80 < PG 100）、pool_timeout 15s 快速失败、
+# statement/idle-in-transaction 60s 兜底杀长事务防占死；sqlite 豁免。
+_is_sqlite = config.DATABASE_URL.startswith("sqlite")
 _engine_pool_kwargs = (
-    {} if config.DATABASE_URL.startswith("sqlite")
-    else {"pool_size": 10, "max_overflow": 10, "pool_recycle": 1800}
+    {} if _is_sqlite
+    else {"pool_size": 20, "max_overflow": 20, "pool_timeout": 15, "pool_recycle": 1800}
 )
-engine = create_engine(config.DATABASE_URL, future=True, pool_pre_ping=True, **_engine_pool_kwargs)
+_connect_args = (
+    {} if _is_sqlite
+    else {"options": "-c statement_timeout=60000 -c idle_in_transaction_session_timeout=60000"}
+)
+engine = create_engine(config.DATABASE_URL, future=True, pool_pre_ping=True,
+                       connect_args=_connect_args, **_engine_pool_kwargs)
 Session = sessionmaker(bind=engine, expire_on_commit=False)
 
 
@@ -150,6 +158,8 @@ def get_backup_settings(session, public: bool = True) -> dict:
         "last_backup_file": v.get("last_backup_file", ""),
         "destinations": public_backup_destinations(dests) if public else dests,
         "last_results": v.get("last_results") or [],
+        "probe_state": v.get("probe_state") or {"running": False, "results": []},
+        "last_probe_results": v.get("last_probe_results") or [],
     }
 
 
@@ -195,13 +205,14 @@ def mapping_display_name(cfg, key: str, original: str) -> str:
 
 
 VALID_SUBLIST_CONTAINERS = (
-    "track", "mine", "midnight", "subs", "calendar", "foreign_movies", "chinese_movies", "favorites",
+    "my", "track", "mine", "midnight", "subs", "calendar", "foreign_movies", "chinese_movies", "favorites",
     "top_movie", "top_tv", "top_anime", "top_variety", "top_doc", "top_concert", "top_kids",
 )
 
 # 自定义片单可另设归属的合集容器（老板 2026-12-14：我的片单只放自定义，
 # 自定义片单可单独给一个归属、同时在其他片单合集里显示）
 COLLECTION_ASSIGNMENT_LABELS = {
+    "my": "我的片单",
     "midnight": "午夜剧场",
     "subs": "订阅中心",
     "calendar": "播出日历",
@@ -298,7 +309,11 @@ def _normalize_sublist_settings(raw) -> dict:
                 if k == "midnight":
                     order = _migrate_midnight_region_order(order)
                 hidden = list(dict.fromkeys(str(x).strip() for x in (v.get("hidden") or []) if str(x).strip()))
-                out[k] = {"order": order, "hidden": hidden}
+                promoted_visible = list(dict.fromkeys(
+                    str(x).strip() for x in (v.get("promoted_visible") or []) if str(x).strip()))
+                out[k] = {"order": order, "hidden": hidden,
+                          "promoted_visible": promoted_visible,
+                          "order_manual": bool(v.get("order_manual"))}
     return out
 
 
@@ -405,7 +420,7 @@ def _get_emby_views_settings_raw(session) -> dict:
     row = session.get(AppState, _personal_key("emby_views_settings"))
     if row and isinstance(row.value, dict):
         v = row.value
-        mm = _valid_mapping_mode(v.get("midnight_mode"), "normal")
+        mm = _valid_mapping_mode(v.get("midnight_mode"), "living_room")  # RULE-04 fail-closed
         raw_modes = v.get("mode_mappings")
         if isinstance(raw_modes, dict) and raw_modes:
             modes = {
@@ -424,7 +439,7 @@ def _get_emby_views_settings_raw(session) -> dict:
             modes = {m: copy.deepcopy(seed) for m in MAPPING_MODES}
         return {**modes[mm], "midnight_mode": mm, "mode_mappings": modes}
     modes = {m: _default_mapping_fields() for m in MAPPING_MODES}
-    return {**modes["normal"], "midnight_mode": "normal", "mode_mappings": modes}
+    return {**modes["living_room"], "midnight_mode": "living_room", "mode_mappings": modes}
 
 
 def get_emby_views_settings(session, mode=None) -> dict:
@@ -479,9 +494,14 @@ def save_emby_views_settings_dict(session, cfg: dict, mode=None) -> dict:
         merged_ss = dict(cur.get("sublist_settings") or {})
         for k, v in cfg["sublist_settings"].items():
             if k in VALID_SUBLIST_CONTAINERS and isinstance(v, dict):
+                _prev = merged_ss.get(k) or {}
                 merged_ss[k] = {
                     "order": list(dict.fromkeys(str(x).strip() for x in (v.get("order") or []) if str(x).strip())),
                     "hidden": list(dict.fromkeys(str(x).strip() for x in (v.get("hidden") or []) if str(x).strip())),
+                    "promoted_visible": list(dict.fromkeys(
+                        str(x).strip() for x in (v.get("promoted_visible", _prev.get("promoted_visible")) or [])
+                        if str(x).strip())),
+                    "order_manual": bool(v.get("order_manual", _prev.get("order_manual"))),
                 }
         cur["sublist_settings"] = merged_ss
     if isinstance(cfg.get("display_names"), dict):
@@ -758,7 +778,8 @@ def save_provider_settings(session, cfg: dict) -> dict:
         cur["last_watch_probe_at"] = cfg["last_watch_probe_at"]
     if isinstance(cfg.get("last_watch_summary"), dict):
         cur["last_watch_summary"] = cfg["last_watch_summary"]
-    session.merge(AppState(key="provider_settings", value=cur))
+    from ..services.app_state import merge_state
+    merge_state(session, "provider_settings", cur)
     session.commit()
     return cur
 
@@ -800,7 +821,8 @@ def save_sync_policy_settings(session, cfg: dict) -> dict:
         cur["last_today_watch_probe_at"] = cfg["last_today_watch_probe_at"]
     if isinstance(cfg.get("last_today_watch_summary"), dict):
         cur["last_today_watch_summary"] = cfg["last_today_watch_summary"]
-    session.merge(AppState(key="sync_policy_settings", value=cur))
+    from ..services.app_state import merge_state
+    merge_state(session, "sync_policy_settings", cur)
     session.commit()
     return cur
 
@@ -836,8 +858,13 @@ def _ensure_columns() -> None:
         "CREATE INDEX IF NOT EXISTS ix_works_is_pinned ON works (is_pinned)",
         "CREATE INDEX IF NOT EXISTS ix_works_merged_into ON works (merged_into_work_id)",
         "CREATE INDEX IF NOT EXISTS ix_episodes_played_at ON episodes (is_played, last_played_at)",
+        "CREATE INDEX IF NOT EXISTS ix_sync_runs_started_at ON sync_runs (started_at DESC)",
         "ALTER TABLE collections ADD COLUMN IF NOT EXISTS owner_user_id UUID NULL",
         "ALTER TABLE watch_events ADD COLUMN IF NOT EXISTS user_id UUID NULL",
+        # v2.5.22 P1：墓碑快照字段（ARCH-06）
+        "ALTER TABLE tombstones ADD COLUMN IF NOT EXISTS media_type VARCHAR(16) DEFAULT ''",
+        "ALTER TABLE tombstones ADD COLUMN IF NOT EXISTS title_snapshot VARCHAR(512) DEFAULT ''",
+        "ALTER TABLE tombstones ADD COLUMN IF NOT EXISTS year_snapshot INTEGER NULL",
     )
     if engine.dialect.name == "sqlite":
         return
@@ -846,11 +873,34 @@ def _ensure_columns() -> None:
             conn.execute(text(sql))
 
 
+def _ensure_identity_unique_index() -> None:
+    """ARCH-04/SYNC-04：works(tmdb_id,media_type) 部分唯一索引。
+    有重复时不建、不删数据，只留日志，重复明细走 /identity/duplicates 报告。"""
+    if engine.dialect.name == "sqlite":
+        return
+    try:
+        with engine.begin() as conn:
+            dup = conn.execute(text(
+                "SELECT count(*) FROM (SELECT 1 FROM works WHERE tmdb_id <> '' "
+                "AND merged_into_work_id IS NULL GROUP BY tmdb_id, media_type "
+                "HAVING count(*) > 1) t")).scalar()
+            if dup:
+                print(f"[identity] {dup} 组 TMDB 重复，跳过唯一索引（只报告不删）")
+                return
+            conn.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_works_tmdb_type "
+                "ON works (tmdb_id, media_type) "
+                "WHERE tmdb_id <> '' AND merged_into_work_id IS NULL"))
+    except Exception as exc:  # 建索引失败不阻断启动
+        print(f"[identity] 唯一索引建立失败（不阻断）：{type(exc).__name__}")
+
+
 def init_db() -> None:
     config.POSTER_DIR.mkdir(parents=True, exist_ok=True)
     config.BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     Base.metadata.create_all(engine)
     _ensure_columns()
+    _ensure_identity_unique_index()
     with Session() as s:
         s.merge(AppState(key="schema_version", value={"version": config.SCHEMA_VERSION}))
         if not s.get(AppState, "emby_server_id"):

@@ -1,0 +1,213 @@
+"""真全量备份（ARCH-01/02，P1 v2.5.22）。
+
+定位（哥哥 2026-12-20 定：真全量为主、保留便携快照）：
+- 便携快照 vl-assets-*.jsonl：人类可读、只增不减增量恢复、无密钥（保留不变）；
+- 真全量 vl-full-*.jsonl.enc：全部数据表逐行导出（含多用户 user_work_state、
+  watch_events、vl_users、app_state 全量、供源/资源/集等便携快照没有的表），
+  整文件 Fernet 加密（密钥在 VL_SECRET_DIR，与备份分离）；仅排除 vl_sessions
+  （登录会话恢复无意义且是凭据材料）。
+- 首行 manifest：版本/schema/各表行数/正文 sha256；恢复前先全量校验
+  （解密、逐行 JSON、表名白名单、行数与校验和对账），校验不过零写入；
+  校验通过后单事务 upsert（按主键），任一行失败整笔回滚（原子）。
+- verify_full_backup() 为恢复演练：只校验不对库写入，报告各表行数。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+from sqlalchemy import select
+
+from ..core import config
+from ..db.session import Session
+from ..models.schema import Base
+
+EXCLUDE_TABLES = {"vl_sessions"}
+FULL_PREFIX = "vl-full-"
+FULL_SUFFIX = ".jsonl.enc"
+
+
+def _serialize(value):
+    if isinstance(value, uuid.UUID):
+        return {"__uuid__": str(value)}
+    if isinstance(value, datetime):
+        return {"__dt__": value.isoformat()}
+    return value
+
+
+def _deserialize(value):
+    if isinstance(value, dict) and set(value) == {"__uuid__"}:
+        return uuid.UUID(value["__uuid__"])
+    if isinstance(value, dict) and set(value) == {"__dt__"}:
+        return datetime.fromisoformat(value["__dt__"])
+    return value
+
+
+def _tables():
+    return [t for t in Base.metadata.sorted_tables if t.name not in EXCLUDE_TABLES]
+
+
+def export_full_backup(encrypt: bool = True) -> str:
+    """导出真全量备份，返回文件路径。原子落盘（tmp+replace）。"""
+    config.BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    name = f"{FULL_PREFIX}{ts}.jsonl" + (".enc" if encrypt else "")
+    fp = config.BACKUP_DIR / name
+    tmp = config.BACKUP_DIR / f".{name}.tmp"
+    body_lines: list[str] = []
+    counts: dict[str, int] = {}
+    with Session() as s:
+        for table in _tables():
+            rows = s.execute(select(table)).mappings().all()
+            counts[table.name] = len(rows)
+            for row in rows:
+                body_lines.append(json.dumps(
+                    {"kind": "row", "table": table.name,
+                     "data": {k: _serialize(v) for k, v in dict(row).items()}},
+                    ensure_ascii=False, default=str))
+    body = "\n".join(body_lines)
+    manifest = {
+        "kind": "full_manifest", "format": 1, "app_version": config.VERSION,
+        "schema_version": config.SCHEMA_VERSION,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "tables": counts, "total_rows": sum(counts.values()),
+        "body_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
+        "excluded_tables": sorted(EXCLUDE_TABLES),
+    }
+    payload = json.dumps(manifest, ensure_ascii=False) + "\n" + body + ("\n" if body else "")
+    try:
+        if encrypt:
+            from .provider_credentials import _fernet
+
+            tmp.write_bytes(_fernet().encrypt(payload.encode("utf-8")))
+        else:
+            tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, fp)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return str(fp)
+
+
+def _read_payload(filename: str) -> str:
+    if (not filename or "/" in filename or "\\" in filename or ".." in filename):
+        raise ValueError("备份文件不存在")
+    fp = (config.BACKUP_DIR / filename).resolve()
+    if fp.parent != config.BACKUP_DIR.resolve() or not fp.is_file():
+        raise ValueError("备份文件不存在")
+    raw = fp.read_bytes()
+    if filename.endswith(".enc"):
+        from .provider_credentials import _fernet
+
+        try:
+            raw = _fernet().decrypt(raw)
+        except Exception as exc:
+            raise ValueError("全量备份解密失败（密钥文件可能丢失或被更换）") from exc
+    return raw.decode("utf-8")
+
+
+def _parse_and_validate(filename: str):
+    """全量校验：manifest/校验和/逐行/表名/行数，任一不过抛 ValueError（零写入）。"""
+    text = _read_payload(filename)
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        raise ValueError("备份为空")
+    try:
+        manifest = json.loads(lines[0])
+    except Exception as exc:
+        raise ValueError("备份 manifest 损坏") from exc
+    if manifest.get("kind") != "full_manifest":
+        raise ValueError("不是真全量备份（无 full_manifest）")
+    body = "\n".join(lines[1:])
+    if hashlib.sha256(body.encode("utf-8")).hexdigest() != manifest.get("body_sha256"):
+        raise ValueError("备份校验和不符，文件可能损坏或被篡改")
+    valid = {t.name: t for t in _tables()}
+    rows_by_table: dict[str, list[dict]] = {}
+    for ln in lines[1:]:
+        obj = json.loads(ln)
+        table = obj.get("table")
+        if obj.get("kind") != "row" or table not in valid:
+            raise ValueError(f"备份含未知表/行类型：{table}")
+        data = obj.get("data") or {}
+        unknown = set(data) - {c.name for c in valid[table].columns}
+        if unknown:
+            raise ValueError(f"表 {table} 含未知字段 {sorted(unknown)}")
+        rows_by_table.setdefault(table, []).append(
+            {k: _deserialize(v) for k, v in data.items()})
+    for table, expected in (manifest.get("tables") or {}).items():
+        if len(rows_by_table.get(table, [])) != int(expected):
+            raise ValueError(f"表 {table} 行数与 manifest 不符")
+    return manifest, rows_by_table
+
+
+def verify_full_backup(filename: str) -> dict:
+    """恢复演练：只校验不写入。"""
+    try:
+        manifest, rows = _parse_and_validate(filename)
+    except Exception as exc:
+        return {"ok": False, "file": filename, "error": str(exc)}
+    return {"ok": True, "file": filename, "drill": True,
+            "app_version": manifest.get("app_version"),
+            "schema_version": manifest.get("schema_version"),
+            "created_at": manifest.get("created_at"),
+            "tables": {k: int(v) for k, v in sorted((manifest.get("tables") or {}).items())},
+            "total_rows": manifest.get("total_rows")}
+
+
+def restore_full_backup(filename: str) -> dict:
+    """原子恢复：先全量校验，再单事务按主键 upsert；失败整笔回滚，不删现有数据。"""
+    try:
+        manifest, rows_by_table = _parse_and_validate(filename)
+    except Exception as exc:
+        return {"ok": False, "file": filename, "error": str(exc)}
+    tables = {t.name: t for t in _tables()}
+    applied: dict[str, int] = {}
+    with Session() as s:
+        try:
+            for table in _tables():  # sorted_tables 已按外键依赖排序
+                rows = rows_by_table.get(table.name) or []
+                if not rows:
+                    continue
+                pk = [c.name for c in table.primary_key.columns]
+                for data in rows:
+                    existing = None
+                    if pk:
+                        where = [table.c[k] == data.get(k) for k in pk]
+                        existing = s.execute(
+                            select(table).where(*where)).mappings().first()
+                    if existing is None:
+                        s.execute(table.insert().values(**data))
+                    else:
+                        s.execute(table.update()
+                                  .where(*[table.c[k] == data.get(k) for k in pk])
+                                  .values(**{k: v for k, v in data.items()
+                                             if k not in pk}))
+                applied[table.name] = len(rows)
+            s.commit()
+        except Exception as exc:
+            s.rollback()
+            return {"ok": False, "file": filename,
+                    "error": f"恢复失败已整笔回滚：{type(exc).__name__}: {exc}"[:300]}
+    return {"ok": True, "file": filename, "atomic": True,
+            "tables": applied, "total_rows": sum(applied.values()),
+            "app_version": manifest.get("app_version")}
+
+
+def prune_full_backups(max_keep: int = 3) -> int:
+    keep = max(1, int(max_keep or 3))
+    if not config.BACKUP_DIR.exists():
+        return 0
+    files = sorted(config.BACKUP_DIR.glob(f"{FULL_PREFIX}*{FULL_SUFFIX}"),
+                   key=lambda p: p.stat().st_mtime, reverse=True)
+    removed = 0
+    for old in files[keep:]:
+        try:
+            old.unlink()
+            removed += 1
+        except Exception:
+            pass
+    return removed

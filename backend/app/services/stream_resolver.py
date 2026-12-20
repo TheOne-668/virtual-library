@@ -205,7 +205,8 @@ def _probe_stream_url_status(
         _mode, _rkey = route_mode_for_url(eff_url)
         r, _used = _route.routed_request(
             "HEAD", eff_url, route_mode=_mode, route_key=_rkey,
-            timeout=2.8, headers=headers, follow_redirects=False)
+            timeout=2.8, headers=headers, follow_redirects=False,
+            max_body_bytes=1024)
         code = int(r.status_code)
         if code in (200, 206, 301, 302, 303, 307, 308):
             ok = True
@@ -213,7 +214,7 @@ def _probe_stream_url_status(
             r2, _used = _route.routed_request(
                 "GET", eff_url, route_mode=_mode, route_key=_rkey,
                 timeout=2.8, headers={**headers, "Range": "bytes=0-0"},
-                follow_redirects=False)
+                follow_redirects=False, max_body_bytes=65536)
             code = int(r2.status_code)
             ok = code in (200, 206, 301, 302, 303, 307, 308)
     except Exception:
@@ -448,6 +449,11 @@ def _prune_caches() -> None:
     # HLS 分片代理键会批量产生：硬上限防内存膨胀，超限淘汰队首（命中续期移到队尾，即 LRU 最久未用）
     while len(_STREAM_URL_REGISTRY) > 8000:
         _STREAM_URL_REGISTRY.pop(next(iter(_STREAM_URL_REGISTRY)), None)
+    # 按需去重表只增不删会单调增长：清掉超过去重窗口 2 倍的过期项
+    if len(_ON_DEMAND_LAST) > 512:
+        _cut = now - ON_DEMAND_DEDUP_SECONDS * 2
+        for k in [k for k, ts in _ON_DEMAND_LAST.items() if ts < _cut]:
+            _ON_DEMAND_LAST.pop(k, None)
 
 
 def clear_resolve_cache(work_id_hex: str = "") -> None:
@@ -1295,7 +1301,7 @@ def _bitrate_bucket(bitrate: int) -> int:
 def dedupe_streams(streams):
     """聚合去重（v2.4.74）：只删完全重复（同服同条目同MediaSource同线路）。
 
-    同服网盘与本地两份不同来源保留，展示名标注网盘/本地区分（哥哥定）。
+    同服网盘与本地两份不同来源保留，展示名不再标注本地/网盘（哥哥 2026-12-19 定）。
     """
     seen=set(); out=[]
     for st in streams or []:
@@ -1376,7 +1382,7 @@ def _annotate_stream_display(all_streams: List[Dict[str, Any]], pref_key: str) -
         if note in ("主线路", role_tag, str(st.get("source_name") or "")):
             note = ""
         line_tag = " · ".join(x for x in (role_tag, st["source_name"], note) if x)
-        parts = [line_tag, st.get("storage_kind") or "", st.get("quality_label") or "", st["size_label"], st["bitrate_label"]]
+        parts = [line_tag, st.get("quality_label") or "", st["size_label"], st["bitrate_label"]]  # v2.5.14 哥哥定：聚合线路不再标注本地/网盘
         st["display_name"] = " · ".join(x for x in parts if x)
         if st.get("file_name"):
             st["display_name"] += f" | {st['file_name']}"
@@ -1704,6 +1710,11 @@ def resolve_streams_for_work(
                     except Exception:
                         src_obj = None
                     if src_obj and "熔断" not in err and "限流" not in err:
+                        # SYNC-13：回写前刷新行，防旧 config_json 覆盖新 token
+                        try:
+                            session.expire(src_obj)
+                        except Exception:
+                            pass
                         cfg = dict(src_obj.config_json or {})
                         if lat_ms > 0:
                             cfg["last_latency_ms"] = lat_ms
@@ -1735,7 +1746,11 @@ def resolve_streams_for_work(
             ("授权失效" in str(x.get("error") or "")) or ("熔断" in str(x.get("error") or ""))
             for x in provider_status
         )
-        if episode is None and not _auth_blocked:
+        # SYNC-11（v2.5.21）：任一供源失败/未参与查询时结果不完整，
+        # 不写 7 天缺源缓存、也不写残缺的可用缓存，避免全池误判。
+        _partial = bool(_auth_blocked) or len(jobs) < len(providers) or any(
+            str(x.get("error") or "").strip() for x in provider_status)
+        if episode is None and not _partial:
             try:
                 w_db = session.get(Work, work.work_id)
                 if w_db:
@@ -2211,6 +2226,10 @@ def test_all_providers_latency(session, only_source_id=None) -> Dict[str, Any]:
     ok_servers = 0
     for r in rows:
         sid = str(r.source_id)
+        try:  # SYNC-13：测速耗时期间 token 可能已刷新，回写前重读
+            session.expire(r)
+        except Exception:
+            pass
         cfg = dict(r.config_json or {})
         lines = normalize_source_lines(cfg, r.base_url or "")
         best_lat = None

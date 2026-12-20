@@ -25,6 +25,7 @@ from .db.session import (
     init_db,
 )
 from .models.schema import AppState, Collection, CollectionItem, Source, Tombstone, Work
+from .services.app_state import merge_state as _merge_state
 from .services.mp_sync import sync_mp_subscriptions
 from .services.runtime_config import apply_runtime_config
 from .services.stream_resolver import run_targeted_watch_probe, run_today_airing_probe
@@ -61,7 +62,8 @@ def prune_old_backups(max_keep: int = 3) -> int:
 
 def _prune_dir(d, max_keep: int) -> int:
     from pathlib import Path as _P
-    files = sorted(_P(d).glob("vl-assets-*.jsonl"), key=lambda x: x.stat().st_mtime, reverse=True)
+    files = sorted(list(_P(d).glob("vl-assets-*.jsonl")) + list(_P(d).glob("vl-full-*.jsonl.enc")),
+                   key=lambda x: x.stat().st_mtime, reverse=True)  # P1 prune full
     removed = 0
     for old in files[max(1, int(max_keep or 3)):]:
         try:
@@ -96,9 +98,8 @@ def probe_backup_destination(d) -> dict:
         if d.get("type") == "webdav":
             import httpx
             from .services.provider_credentials import decrypt_password
-            base = str(d.get("target") or "").rstrip("/")
-            if not base.startswith(("http://", "https://")):
-                raise ValueError("WebDAV 地址须以 http:// 或 https:// 开头")
+            from .services.outbound import validate_user_service_url
+            base = validate_user_service_url(str(d.get("target") or ""))
             auth = None
             if d.get("username"):
                 pw = decrypt_password(d["password_enc"]) if d.get("password_enc") else ""
@@ -163,9 +164,8 @@ def distribute_backup(fp, destinations, max_keep: int = 3) -> list:
             elif d.get("type") == "webdav":
                 import httpx
                 from .services.provider_credentials import decrypt_password
-                base = str(d.get("target") or "").rstrip("/")
-                if not base.startswith(("http://", "https://")):
-                    raise ValueError("WebDAV 地址须以 http:// 或 https:// 开头")
+                from .services.outbound import validate_user_service_url
+                base = validate_user_service_url(str(d.get("target") or ""))
                 auth = None
                 if d.get("username"):
                     pw = decrypt_password(d["password_enc"]) if d.get("password_enc") else ""
@@ -196,14 +196,18 @@ def list_backup_files() -> list:
     if not config.BACKUP_DIR.exists():
         return []
     out = []
-    for p in sorted(config.BACKUP_DIR.glob("*.jsonl"), key=lambda x: x.stat().st_mtime, reverse=True):
+    _files = list(config.BACKUP_DIR.glob("*.jsonl")) + list(
+        config.BACKUP_DIR.glob("vl-full-*.jsonl.enc"))
+    for p in sorted(_files, key=lambda x: x.stat().st_mtime, reverse=True):
         st = p.stat()
         out.append(
             {
                 "name": p.name,
                 "size_bytes": int(st.st_size),
                 "modified_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
-                "is_legacy": not p.name.startswith("vl-assets-"),
+                "is_legacy": not p.name.startswith(("vl-assets-", "vl-full-")),
+                "kind": "full" if p.name.startswith("vl-full-") else "portable",
+                "encrypted": p.name.endswith(".enc"),
             }
         )
     return out
@@ -253,8 +257,15 @@ def restore_portable_backup(filename: str) -> dict:
     asset_status 原值、自定义片单及成员、删除墓碑、三模式编排。
     合并语义：只补缺失/取并集，旧备份标注不覆盖现有更新的标注。
     """
-    safe_name = config.BACKUP_DIR / filename
-    if not filename or "/" in filename or "\\" in filename or ".." in filename or not safe_name.exists():
+    # 与下载端点同口径校验（v2.5.12 审计中7）：仅 .jsonl、解析后须在备份目录内
+    if (not filename or "/" in filename or "\\" in filename or ".." in filename
+            or not filename.lower().endswith(".jsonl")):
+        return {"ok": False, "error": "备份文件不存在"}
+    try:
+        safe_name = (config.BACKUP_DIR / filename).resolve()
+        if safe_name.parent != config.BACKUP_DIR.resolve() or not safe_name.is_file():
+            return {"ok": False, "error": "备份文件不存在"}
+    except Exception:
         return {"ok": False, "error": "备份文件不存在"}
     items = []
     work_objs = []
@@ -522,11 +533,24 @@ def export_portable_backup() -> str:
                         json.dumps({"kind": "app_state", "key": st_key, "value": st_val}, ensure_ascii=False) + "\n"
                     )
             os.replace(tmp_fp, fp)  # 原子落盘：半截文件不进备份列表、不占保留名额
+            # P1 ARCH-01：真全量加密备份与便携快照同轮产出（失败不拖垮便携快照）
+            full_fp = None
+            try:
+                from .services.full_backup import export_full_backup, prune_full_backups
+
+                full_fp = export_full_backup(encrypt=True)
+                prune_full_backups(get_backup_settings(s, public=False).get("max_keep", 3))
+            except Exception as _fe:
+                print(f"[backup] 真全量备份失败（便携快照已成）：{type(_fe).__name__}")
             cfg = get_backup_settings(s, public=False)
             cfg["last_backup_at"] = datetime.now(timezone.utc).isoformat()
             cfg["last_backup_file"] = fp.name
             prune_old_backups(cfg.get("max_keep", 3))
             results = distribute_backup(fp, cfg.get("destinations"), cfg.get("max_keep", 3))
+            if full_fp:
+                results = results + distribute_backup(
+                    full_fp, cfg.get("destinations"), cfg.get("max_keep", 3))
+                cfg["last_full_backup_file"] = full_fp.rsplit("/", 1)[-1]
             cfg["last_results"] = results
             by_id = {r.get("id"): r for r in results}
             for d in cfg.get("destinations") or []:
@@ -534,7 +558,7 @@ def export_portable_backup() -> str:
                 if r:
                     d["last_status"] = ("成功：" if r["ok"] else "失败：") + r["detail"]
                     d["last_at"] = cfg["last_backup_at"]
-            s.merge(AppState(key="backup_settings", value=cfg))
+            _merge_state(s, "backup_settings", cfg)
             s.commit()
     except BaseException:
         # 导出失败不残留 .tmp 隐藏垃圾文件（v2.4.50）；成功时 tmp 已被 replace 走，unlink 无操作
@@ -710,6 +734,11 @@ def main() -> None:
       except Exception:
         # v2.4.47：单轮异常不退出 worker，下一轮继续（心跳/备份/盯源不全停）
         time.sleep(5)
+    try:  # 退出前 flush 请求统计缓冲
+        from .services.provider_stats import flush_stats
+        flush_stats()
+    except Exception:
+        pass
 
 if __name__ == "__main__":
     main()

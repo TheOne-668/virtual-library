@@ -415,21 +415,57 @@ def _apply_emby_userdata(session, work: Work, ud: Dict[str, Any]) -> None:
 
 
 @without_base_filter
-def sync_emby_source(source_name: str = config.SOURCE_NAME, trigger: str = "manual") -> Dict[str, Any]:
+def sync_emby_source(source_name: str = config.SOURCE_NAME, trigger: str = "manual",
+                     source_id: Optional[str] = None) -> Dict[str, Any]:
     """完整同步指定 Emby 源（只增不减、Series 级 TMDB 身份、合并历史收藏/已看、互斥防死锁）。"""
     if not _SYNC_LOCK.acquire(blocking=False):
         return {"status": "skipped", "reason": "sync already running"}
     try:
-        return _sync_emby_source_inner(source_name=source_name, trigger=trigger)
+        return _sync_emby_source_inner(source_name=source_name, trigger=trigger,
+                                       source_id=source_id)
     except Exception as exc:  # v2.4.47：锁前/落库异常也转 error 结果，不穿透 worker/前端
         return {"status": "error", "error": f"{type(exc).__name__}: {exc}", "source": source_name}
     finally:
         _SYNC_LOCK.release()
 
 
-def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str = "manual") -> Dict[str, Any]:
+def _connector_for_source(source_name: str, source_id: Optional[str] = None):
+    """SYNC-02（v2.5.21）：按目标源建连接，外部 full 源绝不回落基本盘。
+
+    基本盘（SOURCE_NAME）用配置地址/Key；外部源用其 base_url 与
+    config_json.access_token，缺凭据直接报错 fail-closed。"""
+    if source_name == config.SOURCE_NAME and not source_id:
+        return EmbyConnector()
+    with Session() as s:
+        src = None
+        if source_id:
+            try:
+                src = s.get(Source, uuid.UUID(str(source_id)))
+            except Exception:
+                src = None
+        if src is None:
+            src = s.scalar(select(Source).where(Source.name == source_name))
+        if src is None:
+            if source_name == config.SOURCE_NAME:
+                return EmbyConnector()
+            raise ValueError(f"同步源不存在：{source_name}")
+        if src.name == config.SOURCE_NAME:
+            return EmbyConnector()
+        cfg = dict(src.config_json or {})
+        host = (src.base_url or "").strip()
+        tok = str(cfg.get("access_token") or cfg.get("api_key") or "").strip()
+        if not host or not tok:
+            raise ValueError(f"外部源「{src.name}」缺少地址或登录凭据，已拒绝同步（不回落基本盘）")
+        from .stream_resolver import line_mode_for_base, line_route_key
+        return EmbyConnector(host=host, apikey=tok,
+                             route_mode=line_mode_for_base(src, host),
+                             route_key=line_route_key(str(src.source_id), host))
+
+
+def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str = "manual",
+                            source_id: Optional[str] = None) -> Dict[str, Any]:
     started = time.time()
-    conn = EmbyConnector()
+    conn = _connector_for_source(source_name, source_id)
     lock_conn = None
     try:
         with Session() as s:
@@ -441,7 +477,14 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
                     lock_conn.close()
                     conn.close()
                     return {"status": "skipped", "reason": "sync running in another process"}
-            source = s.scalar(select(Source).where(Source.name == source_name))
+            source = None
+            if source_id:
+                try:
+                    source = s.get(Source, uuid.UUID(str(source_id)))
+                except Exception:
+                    source = None
+            if source is None:
+                source = s.scalar(select(Source).where(Source.name == source_name))
             if not source:
                 source = Source(kind="emby", name=source_name, base_url=config.EMBY_NEW_HOST, enabled=True)
                 s.add(source)
@@ -490,6 +533,7 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
     error = ""
     all_complete = True
     seen_resource_ids: set = set()
+    complete_library_ids: set = set()  # SYNC-03：仅完整扫描的启用库可推进 stale
     touched_tv_works: set = set()
 
     try:
@@ -728,6 +772,7 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
 
                 if lib_ok:
                     slib.last_complete_scan_at = now
+                    complete_library_ids.add(slib.id)
                 else:
                     all_complete = False
                 s.add(
@@ -757,10 +802,14 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
             s.commit()
 
             # 仅当全部媒体库完整扫描时，才对未见资源推进 stale 状态机（永不删除！）
-            if all_complete and seen_resource_ids:
+            if all_complete and complete_library_ids:  # SYNC-03 空库完整扫描也推进
                 existing_rvs = s.scalars(select(ResourceVersion).where(ResourceVersion.source_id == source_id)).all()
                 for rv in existing_rvs:
                     if rv.resource_id in seen_resource_ids:
+                        continue
+                    # SYNC-03（v2.5.21）：禁用库/未出现库/未完整库的资源
+                    # 不推进 stale，避免误标缺源。
+                    if rv.source_library_id not in complete_library_ids:
                         continue
                     new_avail, new_streak = stale_transition(
                         rv.availability, rv.missing_streak, rv.last_seen_at, now, seen=False, complete_scan=True
@@ -1101,7 +1150,7 @@ def sync_emby_favorites_source(source_id: str) -> Dict[str, Any]:
                     intake_label=f"{sname} 收藏",
                     asset_status="intent",
                     dead_work_ids=dead_works,
-                    meta_extra=_extract_work_meta(it),
+                    meta_json=_extract_rich_meta(it),  # SYNC-01 v2.5.21
                 )
                 if w is None:
                     skipped += 1
@@ -1237,7 +1286,8 @@ def start_async_sync(source_name: str = config.SOURCE_NAME, source_id: Optional[
             if kind == "emby_favorites" and source_id:
                 res = sync_emby_favorites_source(source_id)
             else:
-                res = sync_emby_source(source_name=source_name, trigger="manual")
+                res = sync_emby_source(source_name=source_name, trigger="manual",
+                                       source_id=source_id)
             _ASYNC_SYNC_STATE["last_result"] = res
         except Exception as exc:
             _ASYNC_SYNC_STATE["last_result"] = {"ok": False, "error": str(exc)}

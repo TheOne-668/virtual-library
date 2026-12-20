@@ -20,6 +20,7 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import asc, desc, func, or_, select, text
@@ -122,6 +123,7 @@ from ...services.stream_resolver import (
     search_provider_items,
     test_all_providers_latency,
 )
+from ...services.app_state import merge_state as _merge_state
 from ...services.base_filter import disable_base_filter
 from ...services.base_sources import (
     delete_initial as _delete_initial_source,
@@ -132,13 +134,14 @@ from ...services.base_sources import (
     set_base_source as _set_base_source,
     set_initial_visible as _set_initial_visible,
 )
-from ...services.mp_sync import get_mp_subscriptions, push_work_to_mp_subscribe, start_async_mp_sync, subscription_calendar, sync_mp_subscriptions
+from ...services.mp_sync import get_mp_subscriptions, cancel_work_mp_subscribe, push_work_to_mp_subscribe, start_async_mp_sync, subscription_calendar, subscription_scope, sync_mp_subscriptions
 from ...services.runtime_config import public_runtime_config, save_runtime_config
 from ...services.watch_queue import (
     apply_watch_queue_action,
     apply_work_favorite,
     bucket_ids,
     clear_want_favorite_on_finished,
+    is_loved_favorite,
     compute_watch_queue,
     filter_watch_queue_by_mode,
     invalidate_watch_queue_cache,
@@ -311,6 +314,7 @@ class ProviderSettingsReq(BaseModel):
 
 class MpSubscribePushReq(BaseModel):
     season: Optional[int] = Field(default=None, ge=1, le=99)
+    adult_mode: Optional[str] = None
 
 
 class ProviderScopeReq(BaseModel):
@@ -399,6 +403,7 @@ class CoverStyleSettingsReq(BaseModel):
 class RuntimeConfigReq(BaseModel):
     values: Dict[str, Any] = Field(default_factory=dict)
     clear: List[str] = Field(default_factory=list)
+    expected_rev: Optional[int] = None  # 配置 CAS（v2.5.23）：页面带上读到的 rev
 
 
 class BatchWorksActionReq(BaseModel):
@@ -456,13 +461,17 @@ class PromoteBoxsetReq(BaseModel):
 
 
 @router.get("/health")
-def health():
+def health(request: Request):
     db_ok = True
     try:
         with engine.connect() as c:
             c.execute(text("SELECT 1"))
     except Exception:
         db_ok = False
+    # 未登录只回最小健康信息，不露用户名/挂载地址/作品数（v2.5.12 审计中5）
+    if not (request.scope.get("vl_auth_ok") or request.scope.get("vl_trusted_super_available")):
+        return {"status": "ok" if db_ok else "degraded",
+                "project": "Virtual Library", "version": config.VERSION, "db": db_ok}
     with Session() as s:
         sid = get_server_id(s)
         vms = get_virtual_media_source_enabled(s)
@@ -521,13 +530,16 @@ class UserUpdateReq(BaseModel):
 
 @router.post("/auth/login")
 def auth_login(body: LoginReq, request: Request):
-    key = f"{request.client.host if request.client else ''}:{body.username.strip().lower()}"
-    if _users.login_rate_limited(key):
+    _ip = request.client.host if request.client else ''
+    key = f"{_ip}:{body.username.strip().lower()}"
+    if _users.login_rate_limited(key) or _users.login_rate_limited(f"ip:{_ip}"):
         raise HTTPException(status_code=429, detail="登录失败次数过多，请 10 分钟后再试")
     with Session() as s:
-        u = _users.authenticate(s, body.username, body.password)
+        u = _users.authenticate(s, body.username, body.password,
+                                allow_empty_password=is_trusted_request(request))
         if u is None:
             _users.note_login_failure(key)
+            _users.note_login_failure(f"ip:{_ip}")
             raise HTTPException(status_code=401, detail="用户名或密码不对")
         _users.clear_login_failures(key)
         token = _users.create_session(s, u, kind="web",
@@ -1011,7 +1023,7 @@ def _dashboard_uncached(amode: str, request: Request):
             movies += 1
         elif w.media_type == "tv":
             series += 1
-        if w.is_favorite:
+        if is_loved_favorite(w):  # 计数统一：want 不计影视收藏
             favorites += 1
         if is_work_missing_source(w):
             missing_sources_cnt += 1
@@ -1123,8 +1135,16 @@ def _dashboard_uncached(amode: str, request: Request):
         fav_persons_cnt = len(get_favorite_persons(s, amode))  # 人物收藏三档隔离计数
         sp_list = get_smart_playlists(s)
         if _users.is_privileged():
-            sub_wids = s.scalars(select(SubscriptionIntent.work_id).where(SubscriptionIntent.status != "ended")).all()
-            subs_cnt = sum(1 for wid in sub_wids if wid in mode_wids)
+            # v2.5.9：侧边栏订阅数与订阅中心同口径，按来源标记分档
+            # （旧口径按作品大类，午夜加入的非午夜作品常规多算/午夜少算）
+            _sub_rows = s.execute(
+                select(SubscriptionIntent.detail, Work.primary_category)
+                .outerjoin(Work, Work.work_id == SubscriptionIntent.work_id)
+                .where(SubscriptionIntent.status != "ended")).all()
+            subs_cnt = sum(
+                1 for _d, _cat in _sub_rows
+                if amode == "all"
+                or (subscription_scope(_d or {}, _cat or "") == "midnight") == (amode == "only"))
         else:
             subs_cnt = 0
         home_board = _home_board_payload(amode, all_mode_works, top_categories, wq_infos, s)
@@ -1221,7 +1241,7 @@ def list_works(
     only_anim: bool = Query(default=False),
     exclude_anim: bool = Query(default=False),
     min_rating: Optional[float] = Query(default=None),
-    adult_mode: str = Query(default=""),
+    adult_mode: str = Query(default="exclude"),
     smart_playlist_id: str = Query(default=""),
     personal_tag: str = Query(default=""),
     pinned_only: bool = Query(default=False),
@@ -1273,7 +1293,7 @@ def _list_works_uncached(
     only_anim: bool = Query(default=False),
     exclude_anim: bool = Query(default=False),
     min_rating: Optional[float] = Query(default=None),
-    adult_mode: str = Query(default=""),  # exclude | only | all
+    adult_mode: str = Query(default="exclude"),  # exclude | only | all
     smart_playlist_id: str = Query(default=""),
     personal_tag: str = Query(default=""),
     pinned_only: bool = Query(default=False),
@@ -1291,6 +1311,11 @@ def _list_works_uncached(
     page_size: int = Query(default=36, ge=1, le=120),
 ):
     import random as _random
+    # RULE-02（v2.5.21）：adult_mode 缺省/非法一律 exclude，fail-closed；
+    # 此前默认空串等于全库，常规视角可泄漏午夜。
+    adult_mode = (adult_mode or "exclude").strip().lower()
+    if adult_mode not in ("exclude", "only", "all"):
+        adult_mode = "exclude"
     alive_all, _by_id, _dead = get_alive_works_snapshot()
 
     def _dt_ts(dt: Optional[datetime]) -> float:
@@ -1346,12 +1371,15 @@ def _list_works_uncached(
             # 影视收藏：已收藏作品，三态隔离口径同百看不厌（常规隔离午夜 / 午夜只看午夜 / 全库全含）
             all_rows = [
                 w for w in all_rows
-                if w.is_favorite
+                if is_loved_favorite(w)
                 and (adult_mode == "all"
                      or ((w.primary_category == "午夜剧场") if adult_mode == "only" else (w.primary_category != "午夜剧场")))
             ]
-        elif adult_mode == "only":
+        elif adult_mode == "only" and not person_name.strip():
             # v2.3.75：午夜待观看/未入库在午夜大类全部显示（计数同口径）
+            # v2.5.7：人物「查看全部作品」不按午夜大类过滤，未入库意向作品
+            # 可能未归午夜剧场（如爱情类），全部作品含未入库一并显示；
+            # 人物本身的三档隔离由收藏列表控制，不受影响。
             all_rows = [w for w in all_rows if w.primary_category == "午夜剧场"]
         elif category in TOP_GROUP_TO_CATEGORIES:
             cats_set = set(TOP_GROUP_TO_CATEGORIES[category])
@@ -1469,6 +1497,14 @@ def _list_works_uncached(
                     matched_p.append(w)
             all_rows = matched_p
 
+        # RULE-02/03/05（v2.5.21）：终局三档过滤，覆盖 category/片单/
+        # 人物/智能规则等一切旁路，混合片单在常规只见常规成员、
+        # 纯午夜只见午夜成员。
+        if adult_mode == "exclude":
+            all_rows = [w for w in all_rows if w.primary_category != "午夜剧场"]
+        elif adult_mode == "only":
+            all_rows = [w for w in all_rows if w.primary_category == "午夜剧场"]
+
         # 状态计数与大类别计数交叉统计：各自按当前视图全部其他条件统计、
         # 不含自身筛选，供前端两个下拉只显示有数据的项并带数量
         _watching_ids = set(bucket_ids(wq_infos, "watching"))
@@ -1482,7 +1518,7 @@ def _list_works_uncached(
         )
         def _status_match(w, st_key):
             if st_key == "fav":
-                return bool(w.is_favorite)
+                return is_loved_favorite(w)  # want 不算收藏筛选/计数
             if st_key == "played":
                 return bool(w.is_played)
             if st_key == "unplayed":
@@ -1649,7 +1685,8 @@ def get_work(work_id: str):
                 })
         w = _users.personalize_works(s, [w])[0]
         eps = _users.personalize_episodes(s, eps)
-        watch_info = compute_watch_queue(s, [wid]).get(wid)
+        # v2.5.9：详情追看状态全模式一致，不用默认 exclude 把午夜作品算成未追踪
+        watch_info = compute_watch_queue(s, [wid], adult_mode="all").get(wid)
         sub_intent = s.scalar(select(SubscriptionIntent).where(SubscriptionIntent.work_id == wid)) if _users.is_privileged() else None
         subscription = None
         if sub_intent:
@@ -1742,6 +1779,7 @@ _curated_erotic_wids_route(s),
         "poster_url": f"/emby/Items/{w.work_id.hex}/Images/Primary?raw=1",
         "watch": watch_info,
         "subscription": subscription,
+        "mp_configured": bool(config.MP_BASE_URL and config.MP_API_TOKEN),
         "episodes": episodes_out,
         "resources": [
             {
@@ -1778,7 +1816,7 @@ def update_personal_review(work_id: str, body: PersonalReviewReq):
         t = w if _users.is_admin() else _users.get_work_state(s, wid)
         if body.personal_rating is not None:
             t.personal_rating = None if body.personal_rating == 0 else int(body.personal_rating)
-            if t.personal_rating == 10 and w.primary_category != "午夜剧场":
+            if t.personal_rating == 10:
                 t.rewatch_worthy = True
             maybe_rating_auto_favorite(s, w)
         if body.rewatch_worthy is not None:
@@ -1855,9 +1893,11 @@ def _alive_works_list(session) -> List[Work]:
 
 
 @router.get("/smart-playlists", dependencies=[Depends(require_api_auth)])
-def list_smart_playlists(adult_mode: str = Query(default="all")):
+def list_smart_playlists(adult_mode: str = Query(default="exclude")):
     """列出已启用的智能规则片单，附实时命中数与样例封面。"""
-    amode = (adult_mode or "all").strip().lower()
+    amode = (adult_mode or "exclude").strip().lower()
+    if amode not in ("exclude", "only", "all"):
+        amode = "exclude"
     return get_cached_json_response(f"smart-list:{amode}", lambda: _list_smart_playlists_uncached(amode))
 
 
@@ -1879,15 +1919,21 @@ def _list_smart_playlists_uncached(amode: str):
             s, works, [rule for _sp, rule, _mid in candidates])
         out = []
         for (sp, rule, is_mid), matched in zip(candidates, matched_list):
+            if amode == "exclude":
+                matched = [w for w in matched if w.primary_category != "午夜剧场"]
+            elif amode == "only":
+                matched = [w for w in matched if w.primary_category == "午夜剧场"]
             out.append({
                 "id": str(sp.get("id") or ""),
                 "name": str(sp.get("name") or ""),
                 "desc": str(sp.get("desc") or "") or summarize_smart_rule(rule),
                 "rule": rule,
                 "map_to_emby": sp.get("map_to_emby", True) is not False,
-                "assignment": assignments.get(f"uspl_{sp.get('id') or ''}", ""),
+                "assignment": assignments.get(f"uspl_{sp.get('id') or ''}")
+                    or ("midnight" if is_mid else "my"),
                 "assignment_label": COLLECTION_ASSIGNMENT_LABELS.get(
-                    assignments.get(f"uspl_{sp.get('id') or ''}", ""), ""),
+                    assignments.get(f"uspl_{sp.get('id') or ''}")
+                    or ("midnight" if is_mid else "my"), ""),
                 "template_key": str(sp.get("template_key") or ""),
                 "count": len(matched),
                 "is_midnight": is_mid,
@@ -1903,6 +1949,8 @@ def _list_smart_playlists_uncached(amode: str):
 def list_smart_playlist_templates(adult_mode: str = Query(default="exclude")):
     """智能片单推荐模板：按当前库实时计算命中数、样片与是否已启用。"""
     amode = (adult_mode or "exclude").strip().lower()
+    if amode not in ("exclude", "only", "all"):
+        amode = "exclude"
     return get_cached_json_response(f"smart-templates:{amode}", lambda: _list_smart_templates_uncached(amode))
 
 
@@ -2143,6 +2191,8 @@ def ratings_summary(adult_mode: str = Query(default="exclude")):
     with Session() as s:
         works = _filter_works_adult_mode(_alive_works_list(s), adult_mode)
     rated = [w for w in works if int(w.personal_rating or 0) > 0]
+    favorite_count = sum(1 for w in works if is_loved_favorite(w))
+    rewatch_count = sum(1 for w in works if w.rewatch_worthy or int(w.personal_rating or 0) == 10)
     unrated_played = [w for w in works if w.is_played and int(w.personal_rating or 0) <= 0]
     dist = {i: 0 for i in range(1, 11)}
     anchors: Dict[str, List[str]] = {str(i): [] for i in range(1, 11)}
@@ -2173,6 +2223,8 @@ def ratings_summary(adult_mode: str = Query(default="exclude")):
     return {
         "adult_mode": adult_mode,
         "rated_count": len(rated),
+        "favorite_count": favorite_count,
+        "rewatch_count": rewatch_count,
         "unrated_played_count": len(unrated_played),
         "hall_count": dist[10],
         "avg_personal": round(sum(p_scores) / len(p_scores), 2) if p_scores else 0.0,
@@ -2201,6 +2253,11 @@ def ratings_works(
         works = _filter_works_adult_mode(_alive_works_list(s), adult_mode)
     if mode == "unrated":
         rows = [w for w in works if w.is_played and int(w.personal_rating or 0) <= 0]
+    elif tier == "favorite":
+        # v2.5.9 评分中心「收藏」列表：三档按大类隔离，与影视收藏/计数同口径
+        rows = [w for w in works if is_loved_favorite(w)]
+    elif tier == "rewatch":
+        rows = [w for w in works if w.rewatch_worthy or int(w.personal_rating or 0) == 10]
     else:
         rows = [w for w in works if int(w.personal_rating or 0) > 0]
         if score > 0:
@@ -2257,6 +2314,7 @@ def ratings_works(
             "personal_rating": pr if pr > 0 else None,
             "diff": diff,
             "rewatch_worthy": bool(w.rewatch_worthy),
+            "is_favorite": bool(w.is_favorite),
             "rewatch_count": int(w.rewatch_count or 0),
             "personal_note": w.personal_note or "",
             "last_played_at": w.last_played_at.isoformat() if w.last_played_at else None,
@@ -2284,7 +2342,7 @@ def quick_rate_work(work_id: str, body: QuickRateReq):
             else:
                 t.personal_rating = int(body.personal_rating)
                 pushed_score = t.personal_rating if _users.is_admin() else None
-                if t.personal_rating == 10 and w.primary_category != "午夜剧场":
+                if t.personal_rating == 10:
                     t.rewatch_worthy = True
                 maybe_rating_auto_favorite(s, w)
         if body.rewatch_worthy is not None:
@@ -2755,20 +2813,21 @@ def list_watch_history(
 
 
 @router.get("/tombstones", dependencies=[Depends(require_admin)])
-def list_tombstones():
+def list_tombstones(limit: int = Query(default=500, ge=1, le=2000)):
     with Session() as s:
         rows = s.execute(
             select(Tombstone, Work)
             .outerjoin(Work, Tombstone.work_id == Work.work_id)
             .where(Tombstone.active.is_(True))
             .order_by(desc(Tombstone.created_at))
+            .limit(limit)  # 长列表上限（v2.5.23），防墓碑堆积拖垮页面
         ).all()
         return [
             {
                 "tombstone_id": str(tb.tombstone_id),
                 "scope": tb.scope,
                 "work_id": str(tb.work_id) if tb.work_id else None,
-                "title": w.canonical_title if w else "",
+                "title": (w.canonical_title if w else "") or getattr(tb, "title_snapshot", "") or "",
                 "year": w.year if w else None,
                 "reason": tb.reason,
                 "created_at": tb.created_at.isoformat(),
@@ -2835,18 +2894,22 @@ def _list_collections_uncached(adult_mode: str = ""):
         original_names = _collection_original_names(s)
         out = []
         for c, cnt in rows:
-            cov_wids = s.scalars(
-                select(CollectionItem.work_id)
+            # RULE-05（v2.5.21）：混合片单成员按三档过滤计数/样例/标题
+            _mem_stmt = (
+                select(CollectionItem.work_id, Work.canonical_title)
+                .join(Work, Work.work_id == CollectionItem.work_id)
                 .where(CollectionItem.collection_id == c.collection_id)
                 .order_by(asc(CollectionItem.sort_order), asc(CollectionItem.created_at))
-                .limit(4)
-            ).all()
-            member_titles = s.scalars(
-                select(Work.canonical_title)
-                .join(CollectionItem, CollectionItem.work_id == Work.work_id)
-                .where(CollectionItem.collection_id == c.collection_id)
-                .order_by(asc(CollectionItem.sort_order), asc(CollectionItem.created_at))
-            ).all()
+            )
+            if adult_mode == "only":
+                _mem_stmt = _mem_stmt.where(Work.primary_category == "午夜剧场")
+            elif adult_mode != "all":
+                _mem_stmt = _mem_stmt.where(Work.primary_category != "午夜剧场")
+            _mem = s.execute(_mem_stmt).all()
+            cov_wids = [r[0] for r in _mem[:4]]
+            member_titles = [r[1] for r in _mem]
+            if adult_mode != "all":
+                cnt = len(_mem)
             sig_w = cover_signature(c.name, int(cnt), [wid.hex[:8] for wid in cov_wids], smart_key=f"col_{c.collection_id.hex}", level="primary")
             sig_p = cover_signature(c.name, int(cnt), [wid.hex[:8] for wid in cov_wids], smart_key=f"col_{c.collection_id.hex}", level="secondary")
             emby_cid = f"col_{c.collection_id.hex}"
@@ -2862,8 +2925,11 @@ def _list_collections_uncached(adult_mode: str = ""):
                     "covers": [f"/emby/Items/{wid.hex}/Images/Primary" for wid in cov_wids],
                     "member_titles": list(member_titles),
                     "created_at": c.created_at.isoformat(),
-                    "assignment": assignments.get(emby_cid, ""),
-                    "assignment_label": COLLECTION_ASSIGNMENT_LABELS.get(assignments.get(emby_cid, ""), ""),
+                    # v2.5.19：午夜片单无显式归属时默认午夜剧场，下拉不再误显仅我的片单
+                    "assignment": assignments.get(emby_cid) or ("midnight" if _is_midnight_col(c) else "my"),
+                    "assignment_label": COLLECTION_ASSIGNMENT_LABELS.get(
+                        assignments.get(emby_cid) or ("midnight" if _is_midnight_col(c) else "my"), ""),
+                    "is_midnight": _is_midnight_col(c),
                     "original_name": original_names.get(c.collection_id.hex, ""),
                     "is_renamed": bool(original_names.get(c.collection_id.hex))
                     and original_names.get(c.collection_id.hex) != c.name,
@@ -2888,15 +2954,18 @@ def get_collection_cover(collection_id: str, variant: str = Query(default="wide"
         raise HTTPException(status_code=400, detail="bad uuid")
     v = "poster" if variant == "poster" else "wide"
     lv = level if level in ("primary", "secondary") else ("secondary" if v == "poster" else "primary")
+    # 可见性检查提前：不可见片单的自定义封面也不能凭 UUID 拿到
+    with Session() as s:
+        col = s.get(Collection, cid)
+        if not col or not _collection_visible(col):
+            raise HTTPException(status_code=404, detail="collection not found")
+        col_name, col_desc = col.name, col.description
     _custom = _load_custom_cover(_users.cover_scope("normal"), f"col_{cid.hex}", "Primary", level=lv)
     if _custom:
         _data, _ctype, _tag = _custom
         return Response(content=_data, media_type=_ctype,
                         headers={"Cache-Control": "public, max-age=86400", "ETag": _tag})
     with Session() as s:
-        col = s.get(Collection, cid)
-        if not col or not _collection_visible(col):
-            raise HTTPException(status_code=404, detail="collection not found")
         cnt = s.scalar(select(func.count(CollectionItem.id)).where(CollectionItem.collection_id == cid)) or 0
         sample_wids = s.scalars(
             select(CollectionItem.work_id)
@@ -2907,10 +2976,10 @@ def get_collection_cover(collection_id: str, variant: str = Query(default="wide"
         sample_works = [w_obj for wid in sample_wids if (w_obj := s.get(Work, wid)) is not None]
         content, content_type = get_or_render_collection_cover(
             s,
-            title=col.name,
+            title=col_name,
             count=int(cnt),
             sample_works=sample_works,
-            subtitle=col.description or "",
+            subtitle=col_desc or "",
             smart_key=f"col_{cid.hex}",
             variant=v,
             level=lv,
@@ -2931,7 +3000,10 @@ def get_boxsets_order(adult_mode: str = Query(default="")):
     from ...emby_server.router import USER_SMART_PREFIX, _root_boxsets_all_my
 
     _alive, _by_id, dead = get_alive_works_snapshot()
-    with Session() as s:
+    from ...db.session import mapping_mode_for_adult, reset_emby_mode_override, set_emby_mode_override
+    _token = set_emby_mode_override(mapping_mode_for_adult(adult_mode))
+    try:
+     with Session() as s:
         sid = get_server_id(s)
         hidden_set = set(get_collections_hidden(s, mode=adult_mode))
         items = []
@@ -2952,6 +3024,8 @@ def get_boxsets_order(adult_mode: str = Query(default="")):
                 "deletable": deletable,
             })
         return {"items": items, "hidden": sorted(hidden_set)}
+    finally:
+        reset_emby_mode_override(_token)
 
 
 @router.post("/collections/reorder", dependencies=[Depends(require_api_auth)])
@@ -3005,17 +3079,20 @@ def get_person_avatar(path: str = Query(default="")):
     if fp.is_file() and fp.stat().st_size > 200:
         return Response(content=fp.read_bytes(), media_type="image/jpeg", headers={"Cache-Control": "public, max-age=2592000"})
     try:
-        r = httpx.get(f"https://image.tmdb.org/t/p/w185{p}", timeout=15.0, follow_redirects=True)
-        if r.status_code == 200 and r.content and len(r.content) > 200:
-            fp.write_bytes(r.content)
-            return Response(content=r.content, media_type=r.headers.get("content-type", "image/jpeg"), headers={"Cache-Control": "public, max-age=2592000"})
+        from ...services.outbound import TMDB_HOSTS, fetch_fixed_service
+        content, ctype, _final = fetch_fixed_service(
+            f"https://image.tmdb.org/t/p/w185{p}", allowed_hosts=TMDB_HOSTS,
+            max_bytes=5 * 1024 * 1024, timeout=15.0)
+        if content and len(content) > 200:
+            fp.write_bytes(content)
+            return Response(content=content, media_type=ctype or "image/jpeg", headers={"Cache-Control": "public, max-age=2592000"})
     except Exception:
         pass
     raise HTTPException(status_code=404, detail="avatar not found")
 
 
 @router.get("/persons/search", dependencies=[Depends(require_api_auth)])
-def search_persons(q: str = Query(default=""), adult_mode: str = Query(default="all")):
+def search_persons(q: str = Query(default=""), adult_mode: str = Query(default="exclude")):
     """搜索演员/导演候选列表（融合 TMDB 真人头像与代表作 + 本地库内参演作品数），确认后再收藏。"""
     kw = str(q or "").strip()
     if not kw:
@@ -3023,7 +3100,8 @@ def search_persons(q: str = Query(default=""), adult_mode: str = Query(default="
     dept_map = {"Acting": "演员", "Directing": "导演", "Writing": "编剧", "Production": "制片人"}
     with Session() as s:
         api_key = get_tmdb_api_key(s)
-        live_works = _alive_works_list(s)
+        # 人物样本/计数按当前档过滤（v2.5.23）：常规不露午夜样本，反之亦然
+        live_works = _filter_works_adult_mode(_alive_works_list(s), adult_mode)
         fav_names = {str(x.get("name") or "").strip().lower() for x in get_favorite_persons(s, adult_mode)}
 
     def _local_hits(name_list: List[str]):
@@ -3116,14 +3194,12 @@ def search_persons(q: str = Query(default=""), adult_mode: str = Query(default="
 def list_favorite_persons(adult_mode: str = Query(default="all")):
     """列出已收藏人物（演员/导演），并实时聚合库内参演作品数与真人/代表作头像。
 
-    三档隔离：常规只见常规人物、午夜只见午夜人物、全库见全部；作品数同口径。
+    三档隔离：常规只见常规人物、午夜只见午夜人物、全库见全部。
+    v2.5.7：作品数按人物全部作品计（含未入库意向、不按大类过滤），
+    与「查看全部作品」列表同口径。
     """
     amode = str(adult_mode or "all").strip().lower()
     live_works, _by_id, _dead = get_alive_works_snapshot()
-    if amode == "exclude":
-        live_works = [w for w in live_works if w.primary_category != "午夜剧场"]
-    elif amode == "only":
-        live_works = [w for w in live_works if w.primary_category == "午夜剧场"]
     with Session() as s:
         favs = get_favorite_persons(s, amode)
     out = []
@@ -3238,6 +3314,7 @@ def delete_favorite_person(name: str, scope: str = Query(default="")):
 class CollectionAssignmentReq(BaseModel):
     boxset_id: str
     container_key: str = ""
+    adult_mode: Optional[str] = None  # all | exclude | only，管理页当前视角
 
 
 @router.post("/collections/assignment", dependencies=[Depends(require_api_auth)])
@@ -3252,7 +3329,7 @@ def set_collection_assignment(body: CollectionAssignmentReq):
     ckey = str(body.container_key or "").strip()
     if ckey and ckey not in COLLECTION_ASSIGNMENT_LABELS:
         raise HTTPException(status_code=400, detail=f"unknown container_key: {ckey}")
-    from ...emby_server.router import EROTIC_COLLECTION_PREFIX, MOVED_COLLECTION_NAMES
+    from ...emby_server.router import MOVED_COLLECTION_NAMES
     with Session() as s:
         if box_id.startswith("col_"):
             cid = None
@@ -3261,14 +3338,30 @@ def set_collection_assignment(body: CollectionAssignmentReq):
             except ValueError:
                 cid = None
             col = s.get(Collection, cid) if cid else None
-            if not col or not _collection_visible(col) or col.name in MOVED_COLLECTION_NAMES or col.name.startswith(EROTIC_COLLECTION_PREFIX):
+            # v2.5.19：情色高分可改归属，不再按系统片单拒绝
+            if not col or not _collection_visible(col) or col.name in MOVED_COLLECTION_NAMES:
                 raise HTTPException(status_code=404, detail="custom collection not found")
         elif box_id.startswith("uspl_"):
             sp_id = box_id[5:]
-            if not any(str(x.get("id") or "") == sp_id for x in get_smart_playlists(s)):
+            _sp = next((x for x in get_smart_playlists(s)
+                        if str(x.get("id") or "") == sp_id), None)
+            if not _sp:
                 raise HTTPException(status_code=404, detail="smart playlist not found")
+            _rule = _sp.get("rule") or {}
+            col = None
+            _is_midnight = (str(_rule.get("top_group") or "") == "午夜剧场"
+                            or bool(_rule.get("midnight_tier")))
         else:
             raise HTTPException(status_code=400, detail="boxset_id must be a custom collection")
+        if box_id.startswith("col_"):
+            _is_midnight = (_is_midnight_collection_name(col.name)
+                            or get_collection_assignments(s).get(box_id) == "midnight")
+        # v2.5.20：管理页可选归属与播放器显示分开。午夜管理视角不提供
+        # 当前模式不存在的华语/外语入口；全库视角可挂靠，播放器常规隔离不泄漏。
+        if (_is_midnight and str(body.adult_mode or "").strip().lower() == "only"
+                and ckey in ("chinese_movies", "foreign_movies")):
+            raise HTTPException(status_code=400,
+                                detail="午夜模式下不能归属华语电影或外语电影")
         items = save_collection_assignment(s, box_id, ckey)
     try:
         from ...emby_server.router import clear_root_boxsets_cache
@@ -3548,7 +3641,7 @@ def _list_mp_subscriptions_uncached(amode: str):
     try:
         _alive, by_id, _dead = get_alive_works_snapshot()
         with Session() as s:
-            infos = compute_watch_queue(s, adult_mode=amode)
+            infos = compute_watch_queue(s, adult_mode="all")
         filtered_items = []
         for row in data.get("items") or []:
             wid_obj = None
@@ -3557,7 +3650,8 @@ def _list_mp_subscriptions_uncached(amode: str):
             except Exception:
                 wid_obj = None
             w_obj = by_id.get(wid_obj) if wid_obj else None
-            is_mid = (w_obj.primary_category == "午夜剧场") if w_obj else False
+            # v2.5.9：来源标记优先于大类（常规标记的午夜大类作品只进常规/全库）
+            is_mid = subscription_scope(row, getattr(w_obj, "primary_category", "") or "") == "midnight"
             if amode == "only" and not is_mid:
                 continue
             if amode == "exclude" and is_mid:
@@ -3976,6 +4070,7 @@ def reorder_providers(body: ProviderReorderReq):
             src = s.get(Source, sid)
             if not src:
                 continue
+            s.expire(src)  # SYNC-13 回写前重读，防覆盖新 token
             cfg = dict(src.config_json or {})
             cfg["provider_priority"] = idx * 10
             src.config_json = cfg
@@ -3996,6 +4091,7 @@ def toggle_provider_enabled(source_id: str, body: ProviderToggleReq):
         src = s.get(Source, sid)
         if not src:
             raise HTTPException(status_code=404, detail="source not found")
+        s.expire(src)  # SYNC-13 回写前重读，防覆盖新 token
         cfg = dict(src.config_json or {})
         cfg["provider_enabled"] = bool(body.enabled)
         src.config_json = cfg
@@ -4040,6 +4136,7 @@ def update_provider_public_url(source_id: str, body: ProviderPublicUrlReq):
         src = s.get(Source, sid)
         if not src:
             raise HTTPException(status_code=404, detail="source not found")
+        s.expire(src)  # SYNC-13 回写前重读，防覆盖新 token
         cfg = dict(src.config_json or {})
         cfg["public_url"] = body.public_url.strip().rstrip("/")
         src.config_json = cfg
@@ -4065,6 +4162,7 @@ def update_provider_display_name(source_id: str, body: ProviderDisplayNameReq):
         src = s.get(Source, sid)
         if not src:
             raise HTTPException(status_code=404, detail="source not found")
+        s.expire(src)  # SYNC-13 回写前重读，防覆盖新 token
         cfg = dict(src.config_json or {})
         name = str(body.display_name or "").strip()[:80]
         if name:
@@ -4094,6 +4192,7 @@ def update_provider_lines(source_id: str, body: ProviderLinesReq):
         src = s.get(Source, sid)
         if not src:
             raise HTTPException(status_code=404, detail="source not found")
+        s.expire(src)  # SYNC-13 回写前重读，防覆盖新 token
         cfg = dict(src.config_json or {})
         # 保存不丢最近实际路径/测速结果（v2.4.69）：前端未带回时按 URL 合并旧值
         _old_by_url = {ln["url"]: ln for ln in normalize_source_lines(cfg, src.base_url or "")}
@@ -4138,6 +4237,7 @@ def promote_fastest_provider_line(source_id: str):
         src = s.get(Source, sid)
         if not src:
             raise HTTPException(status_code=404, detail="source not found")
+        s.expire(src)  # SYNC-13 回写前重读，防覆盖新 token
         cfg = dict(src.config_json or {})
         lines = normalize_source_lines(cfg, src.base_url or "")
         enabled = [x for x in lines if x.get("enabled") and x.get("latency_ms") is not None]
@@ -4167,6 +4267,7 @@ def update_provider_scope(source_id: str, body: ProviderScopeReq):
         src = s.get(Source, sid)
         if not src:
             raise HTTPException(status_code=404, detail="source not found")
+        s.expire(src)  # SYNC-13 回写前重读，防覆盖新 token
         cfg = dict(src.config_json or {})
         cfg["category_scope"] = norm
         src.config_json = cfg
@@ -4580,7 +4681,7 @@ def push_work_mp_subscribe(work_id: str, body: Optional[MpSubscribePushReq] = No
         if not w:
             raise HTTPException(status_code=404, detail="work not found")
         try:
-            return push_work_to_mp_subscribe(s, w, season=(body.season if body else None), actor="manual")
+            return push_work_to_mp_subscribe(s, w, season=(body.season if body else None), actor="manual", adult_mode=(body.adult_mode if body else None))
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"推送 MoviePilot 订阅失败：{e}")
 
@@ -4590,6 +4691,23 @@ def search_single_provider(source_id: str, q: str = Query(default=""), media_typ
     """在指定 Emby 供源服按片名搜索条目，用于手动绑定备用线路。"""
     with Session() as s:
         return {"items": search_provider_items(s, source_id, q, media_type=media_type)}
+
+
+@router.delete("/works/{work_id}/mp-subscribe", dependencies=[Depends(require_admin)])
+def cancel_work_mp_subscribe_route(work_id: str):
+    """取消指定作品在 MoviePilot 的订阅（前端二次确认后调用）。"""
+    try:
+        wid = uuid.UUID(work_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="bad work_id")
+    with Session() as s:
+        w = s.get(Work, wid)
+        if not w:
+            raise HTTPException(status_code=404, detail="work not found")
+        try:
+            return cancel_work_mp_subscribe(s, w, actor="manual")
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"取消 MoviePilot 订阅失败：{e}")
 
 
 @router.get("/works/{work_id}/streams", dependencies=[Depends(require_api_auth)])
@@ -4829,7 +4947,9 @@ def batch_works_action(body: BatchWorksActionReq):
         elif body.action == "tombstone":
             for wid in wids:
                 w = s.get(Work, wid)
-                if w:
+                if w and not s.scalar(select(Tombstone).where(
+                        Tombstone.work_id == wid, Tombstone.scope == "work",
+                        Tombstone.active.is_(True))):
                     s.add(
                         Tombstone(
                             scope="work",
@@ -4871,54 +4991,111 @@ def download_backup(filename: str):
 
 @router.post("/backups/{filename}/restore", dependencies=[Depends(require_admin)])
 def restore_backup(filename: str):
-    res = restore_portable_backup(filename)
+    if filename.startswith("vl-full-"):
+        from ...services.full_backup import restore_full_backup
+
+        res = restore_full_backup(filename)  # ARCH-02：校验后单事务原子恢复
+    else:
+        res = restore_portable_backup(filename)
     invalidate_all_read_caches(history=True)  # 恢复含观看事件，历史一并失效
     return res
 
 
+@router.post("/backups/{filename}/verify", dependencies=[Depends(require_admin)])
+def verify_backup(filename: str):
+    """恢复演练（ARCH-02）：只校验不写入，报告各表行数。"""
+    if filename.startswith("vl-full-"):
+        from ...services.full_backup import verify_full_backup
+
+        return verify_full_backup(filename)
+    return {"ok": False, "error": "便携快照无 manifest 校验，请用真全量备份演练"}
+
+
+@router.get("/identity/duplicates", dependencies=[Depends(require_admin)])
+def identity_duplicates():
+    """ARCH-04/SYNC-04：身份重复只报告，不删不自动合并。"""
+    from ...services.identity_scan import scan_identity_duplicates
+
+    with Session() as s:
+        return scan_identity_duplicates(s)
+
+
 @router.post("/backups/import", dependencies=[Depends(require_admin)])
 async def import_backup(file: UploadFile = File(...), restore: bool = True):
-    """导入备份恢复（v2.4.83）：上传 vl-assets-*.jsonl 快照，校验后存入备份目录并增量恢复。"""
+    """导入备份恢复（v2.4.83）：上传 vl-assets-*.jsonl 快照，校验后存入备份目录并增量恢复。
+
+    v2.5.11 审计高2：分块落盘（边读边限 200MB，不全量进内存），
+    校验/恢复同步重活进线程池，恢复期间不阻塞事件循环。
+    """
     import json as _json
+    import secrets as _secrets
     name = (file.filename or "").split("/")[-1].split("\\")[-1]
     if not name.lower().endswith(".jsonl"):
         raise HTTPException(status_code=400, detail="只支持 .jsonl 便携快照文件")
-    data = await file.read()
-    if len(data) > 200 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="文件超过 200MB 上限")
-    if not data.strip():
-        raise HTTPException(status_code=400, detail="文件为空")
-    kinds = 0
-    for line in data.decode("utf-8", errors="strict").splitlines()[:50]:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            obj = _json.loads(line)
-        except Exception:
-            raise HTTPException(status_code=400, detail="不是有效的 JSONL 快照")
-        if isinstance(obj, dict) and obj.get("kind") in ("work", "collection", "tombstone", "app_state"):
-            kinds += 1
-    if not kinds:
-        raise HTTPException(status_code=400, detail="未识别为 Virtual Library 便携快照")
     config.BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", name)
     ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    dest_name = f"vl-import-{ts}-{safe}"
-    (config.BACKUP_DIR / dest_name).write_bytes(data)
-    out = {"ok": True, "file": dest_name, "size_bytes": len(data)}
-    if restore:
-        res = restore_portable_backup(dest_name)
-        invalidate_all_read_caches(history=True)
-        out["restore"] = res
-        out["ok"] = bool(res.get("ok"))
-    return out
+    dest_name = f"vl-import-{ts}-{_secrets.token_hex(3)}-{safe}"
+    dest = config.BACKUP_DIR / dest_name
+    size = 0
+    try:
+        with dest.open("wb") as fh:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > 200 * 1024 * 1024:
+                    raise HTTPException(status_code=400, detail="文件超过 200MB 上限")
+                fh.write(chunk)
+    except BaseException:
+        dest.unlink(missing_ok=True)
+        raise
+    if size == 0:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="文件为空")
+
+    def _validate_and_restore():
+        kinds = 0
+        try:
+            with dest.open("r", encoding="utf-8") as fh:
+                for _i, line in enumerate(fh):
+                    if _i >= 50:
+                        break
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = _json.loads(line)
+                    except Exception:
+                        raise HTTPException(status_code=400, detail="不是有效的 JSONL 快照")
+                    if isinstance(obj, dict) and obj.get("kind") in ("work", "collection", "tombstone", "app_state"):
+                        kinds += 1
+        except UnicodeDecodeError:
+            raise HTTPException(status_code=400, detail="不是有效的 JSONL 快照（编码须 UTF-8）")
+        if not kinds:
+            raise HTTPException(status_code=400, detail="未识别为 Virtual Library 便携快照")
+        out = {"ok": True, "file": dest_name, "size_bytes": size}
+        if restore:
+            res = restore_portable_backup(dest_name)
+            invalidate_all_read_caches(history=True)
+            out["restore"] = res
+            out["ok"] = bool(res.get("ok"))
+        return out
+
+    try:
+        return await run_in_threadpool(_validate_and_restore)
+    except HTTPException:
+        dest.unlink(missing_ok=True)
+        raise
 
 
 @router.post("/settings/tmdb", dependencies=[Depends(require_admin)])
 def save_tmdb_settings(body: TmdbSettingsReq):
     with Session() as s:
-        s.merge(AppState(key="tmdb_settings", value={"api_key": body.api_key.strip()}))
+        from ...services.secret_vault import encrypt_value as _enc_key
+
+        _merge_state(s, "tmdb_settings", {"api_key": _enc_key(body.api_key.strip())})
         s.commit()
     return {"ok": True, "tmdb_configured": bool(body.api_key.strip())}
 
@@ -5028,9 +5205,17 @@ def read_runtime_config():
 @router.post("/settings/runtime-config", dependencies=[Depends(require_admin)])
 def update_runtime_config(body: RuntimeConfigReq):
     try:
-        return save_runtime_config(body.values, body.clear)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        return save_runtime_config(body.values, body.clear,
+                                   expected_rev=body.expected_rev)
+    except Exception as exc:
+        from ...services.app_state import StateConflict
+        if isinstance(exc, StateConflict):
+            raise HTTPException(status_code=409, detail=str(exc))
+        if isinstance(exc, PermissionError):
+            raise HTTPException(status_code=403, detail=str(exc))
+        if isinstance(exc, ValueError):
+            raise HTTPException(status_code=400, detail=str(exc))
+        raise
 
 
 @router.post("/works/enrich-tmdb", dependencies=[Depends(require_admin)])
@@ -5233,6 +5418,76 @@ def read_backup_settings():
         return get_backup_settings(s)
 
 
+_BACKUP_PROBE_TIMEOUT_SECONDS = 60  # 后台监测总超时：并发探测，超时目的地记失败不挂页面
+
+
+def _run_backup_probes_async(generation: str, dests_snapshot: list) -> None:
+    """后台并发监测备份目的地连通性，结果写回 last_status/probe_state 供前端轮询。
+
+    generation 防旧一轮覆盖新保存：保存时生成新 generation，写回前比对，
+    不一致说明期间又保存过，本轮结果作废。"""
+    import threading as _th
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as _FutTimeout
+    from datetime import datetime as _dt, timezone as _tz
+
+    def _work():
+        from ...worker import probe_backup_destination
+        results = []
+        enabled = [d for d in dests_snapshot if d.get("enabled", True)]
+        for d in dests_snapshot:
+            if not d.get("enabled", True):
+                results.append({"id": d.get("id"), "name": d.get("name") or d.get("type"),
+                                "ok": None, "detail": "已停用，未监测"})
+        if enabled:
+            with ThreadPoolExecutor(max_workers=min(5, len(enabled))) as ex:
+                futs = {ex.submit(probe_backup_destination, dict(d)): d for d in enabled}
+                import time as _time
+                _deadline = _time.monotonic() + _BACKUP_PROBE_TIMEOUT_SECONDS
+                try:
+                    for fut, d in futs.items():
+                        try:
+                            results.append(fut.result(timeout=max(0.1, _deadline - _time.monotonic())))
+                        except _FutTimeout:
+                            results.append({"id": d.get("id"), "name": d.get("name") or d.get("type"),
+                                            "ok": False,
+                                            "detail": f"监测超时（{_BACKUP_PROBE_TIMEOUT_SECONDS} 秒无响应）"})
+                        except Exception as e:  # probe 本身已兜底，这里防线程层异常
+                            results.append({"id": d.get("id"), "name": d.get("name") or d.get("type"),
+                                            "ok": False, "detail": str(e)[:300]})
+                finally:
+                    ex.shutdown(wait=False, cancel_futures=True)
+        order = {d.get("id"): i for i, d in enumerate(dests_snapshot)}
+        results.sort(key=lambda r: order.get(r.get("id"), 999))
+        now = _dt.now(_tz.utc).isoformat()
+        try:
+            with Session() as s:
+                cur = get_backup_settings(s, public=False)
+                if (cur.get("probe_state") or {}).get("generation") != generation:
+                    return  # 已被更新一轮保存取代
+                by_id = {r.get("id"): r for r in results}
+                for d in cur.get("destinations") or []:
+                    r = by_id.get(d.get("id"))
+                    if not r:
+                        continue
+                    if r.get("ok") is None:
+                        d["last_status"] = "已停用，未监测"
+                    elif r.get("ok"):
+                        d["last_status"] = "连通正常：" + r["detail"]
+                    else:
+                        d["last_status"] = "连通失败：" + r["detail"]
+                    d["last_at"] = now
+                cur["last_probe_results"] = results
+                cur["probe_state"] = {"running": False, "generation": generation,
+                                      "finished_at": now, "results": results}
+                _merge_state(s, "backup_settings", cur)
+                s.commit()
+            invalidate_response_keys("dashboard:")
+        except Exception:
+            pass
+
+    _th.Thread(target=_work, daemon=True, name="vl-backup-probe").start()
+
+
 @router.post("/settings/backup", dependencies=[Depends(require_admin)])
 def save_backup_settings(body: BackupSettingsReq):
     from ...db.session import normalize_backup_destinations
@@ -5255,23 +5510,19 @@ def save_backup_settings(body: BackupSettingsReq):
                               "last_status": (old_by_id.get(did) or {}).get("last_status", ""),
                               "last_at": (old_by_id.get(did) or {}).get("last_at")})
             cur["destinations"] = normalize_backup_destinations(dests)
-            # v2.4.93：保存目的地后自动监测连通性，结果写回 last_status 供前端折叠卡显示通/不通原因
-            from ...worker import probe_backup_destination
+            # 保存先落库立即返回，连通性监测放后台并发跑（总超时 60 秒），
+            # 结果写回 last_status/probe_state，前端轮询 GET /settings/backup。
+            # 旧逻辑在请求内串行探测，多个 WebDAV 不可达时页面可挂数分钟。
             from datetime import datetime as _dt, timezone as _tz
             _now = _dt.now(_tz.utc).isoformat()
-            _probes = []
+            _generation = uuid.uuid4().hex
             for _d in cur["destinations"]:
-                _r = probe_backup_destination(_d)
-                _probes.append(_r)
-                if _r.get("ok") is None:
-                    _d["last_status"] = "已停用，未监测"
-                elif _r.get("ok"):
-                    _d["last_status"] = "连通正常：" + _r["detail"]
-                else:
-                    _d["last_status"] = "连通失败：" + _r["detail"]
+                _d["last_status"] = "监测中…" if _d.get("enabled", True) else "已停用，未监测"
                 _d["last_at"] = _now
-            cur["last_probe_results"] = _probes
-        s.merge(AppState(key="backup_settings", value=cur))
+            cur["probe_state"] = {"running": True, "generation": _generation,
+                                  "started_at": _now, "results": []}
+            cur["last_probe_results"] = []
+        _merge_state(s, "backup_settings", cur)
         s.commit()
         # v2.4.87：保存设置绝不立即清理快照（曾因 max_keep=1 保存即删到只剩 1 份）；
         # 清理只在生成新快照后执行（export_portable_backup 内 prune，手动/定时同路）。
@@ -5280,7 +5531,13 @@ def save_backup_settings(body: BackupSettingsReq):
         invalidate_response_keys("dashboard:")
         _out = get_backup_settings(s)
         if body.destinations is not None:
-            _out["probe_results"] = cur.get("last_probe_results") or []
+            _out["probe_results"] = []
+            _out["probe_pending"] = True
+            _snapshot = [dict(d) for d in cur["destinations"]]
+            _gen = cur["probe_state"]["generation"]
+            # 落库后再起后台线程，避免线程读到未提交的旧设置
+            s.commit()
+            _run_backup_probes_async(_gen, _snapshot)
         return _out
 
 
@@ -5353,12 +5610,12 @@ def _read_emby_views_uncached(adult_mode: str = ""):
         track_sub_cnt = len(_root_boxsets(s, _sid, dead, TRACK_ROOT_ID) or [])
         mine_sub_cnt = len(_root_boxsets(s, _sid, dead, MINE_ROOT_ID) or [])
         _watching_ids = set(bucket_ids(_wq, "watching"))
-        _history_ids = set(_history_work_ids(s, dead))
+        _history_ids = set(_history_work_ids(s, dead, adult_mode=amode))
         track_work_cnt = len(_queued_ids | _watching_ids | _history_ids)
-        _fav_ids = {w.work_id for w in _dyn_works(s, dead, "favorites")}
+        _fav_ids = {w.work_id for w in _dyn_works(s, dead, "favorites", adult_mode=amode)}
         _rewatch_ids = {w.work_id for w in _dyn_works(s, dead, "rewatch", adult_mode=amode)}
         from ...emby_server.router import _rated_work_ids
-        _rated_ids = set(_rated_work_ids(s, dead))
+        _rated_ids = set(_rated_work_ids(s, dead, adult_mode=amode))
         mine_work_cnt = len(_fav_ids | _rewatch_ids | _rated_ids)
         promoted_map = _promoted_boxset_map(s, _sid, dead, list(vcfg.get("promoted_boxsets") or []))
 
@@ -5369,7 +5626,8 @@ def _read_emby_views_uncached(adult_mode: str = ""):
         _cal = subscription_calendar()
     except Exception:
         _cal = {"today": [], "calendar_total": 0}
-    sub_total = len(_sub_groups().get("all") or [])
+    with Session() as _s_sub:
+        sub_total = len(_sub_groups(_s_sub, adult_mode=amode).get("all") or [])
 
     track_dm = dmodes.get("追看", "boxsets")
     mine_dm = dmodes.get("我的", "boxsets")
@@ -5514,7 +5772,7 @@ def _read_emby_views_uncached(adult_mode: str = ""):
         # 追看/我的升主项（百看不厌等午夜子集）与午夜升主项同口径显示，
         # 母一级隐藏不连带（v2.4.1）；订阅中心等非午夜母级升主仍隔离
         from ...emby_server.router import _promoted_in_midnight
-        defaults = [x for x in defaults if x["name"] in ("追看", "我的", "午夜剧场")
+        defaults = [x for x in defaults if x["name"] in ("追看", "我的", "订阅中心", "午夜剧场")
                     or _promoted_in_midnight(x.get("promoted_parent"))]
 
     # 按左侧一级菜单分组与默认顺序：追看 → 我的 → 订阅中心 → 自定义片单 → 智能媒体库 → 已升主映射
@@ -5618,7 +5876,10 @@ def get_all_mapping_sublists(adult_mode: str = Query(default="")):
 
 def _get_all_mapping_sublists_uncached(adult_mode: str = ""):
     """统一返回当前视角下生效的片单合集容器（常规排除午夜，午夜只留午夜，全库全部包含）。"""
-    from ...emby_server.router import USER_SMART_PREFIX, _root_boxsets_all_for_container
+    from ...emby_server.router import (
+        USER_SMART_PREFIX, _parent_id_for_container_key,
+        _promoted_parent_displayed, _root_boxsets_all_for_container,
+    )
 
     _alive, _by_id, dead = get_alive_works_snapshot()
     with Session() as s:
@@ -5675,6 +5936,9 @@ def _get_all_mapping_sublists_uncached(adult_mode: str = ""):
             for ckey, cname, is_active, cdesc, cvisible in defs:
                 raw_list = _root_boxsets_all_for_container(s, sid, dead, ckey) or []
                 hset = my_hidden if ckey == "my" else set(((ss_all.get(ckey) or {}).get("hidden")) or [])
+                promoted_visible = set(((ss_all.get(ckey) or {}).get("promoted_visible")) or [])
+                parent_displayed = _promoted_parent_displayed(
+                    _parent_id_for_container_key(ckey), vcfg)
                 items = []
                 for it in raw_list:
                     iid = str(it["Id"])
@@ -5689,7 +5953,9 @@ def _get_all_mapping_sublists_uncached(adult_mode: str = ""):
                         "name": it["Name"],
                         "kind": kind,
                         "count": int(it.get("ChildCount") or 0),
-                        "visible": iid not in hset,
+                        "visible": iid not in hset and not (
+                            iid in promoted_set and parent_displayed
+                            and iid not in promoted_visible),
                         "deletable": deletable,
                         "can_promote": True,
                         "promoted": iid in promoted_set,
@@ -5720,11 +5986,17 @@ def save_mapping_sublist(container_key: str, body: SublistSaveReq):
     clean_hidden = list(dict.fromkeys(str(x).strip() for x in body.hidden if str(x).strip()))
     invalidate_response_keys("mapping-sublists:", "emby-views:")  # 分级失效：只动相关键，不打穿 dashboard/历史
     with Session() as s:
+        vcfg = get_emby_views_settings(s, mode=mapping_mode_for_adult(body.adult_mode))
+        promoted_set = set(vcfg.get("promoted_boxsets") or [])
+        # 编排页手动把升主项设为显示即覆盖默认去重；设隐藏则恢复默认。
+        promoted_visible = [x for x in clean_order
+                            if x in promoted_set and x not in clean_hidden]
         if ckey == "my":
             save_collections_order(s, clean_order, clean_hidden, mode=body.adult_mode)
-        else:
-            save_emby_views_settings_dict(s, {"sublist_settings": {ckey: {"order": clean_order, "hidden": clean_hidden}},
-                                              "adult_mode": body.adult_mode})
+        save_emby_views_settings_dict(s, {"sublist_settings": {ckey: {
+            "order": clean_order, "hidden": clean_hidden,
+            "promoted_visible": promoted_visible, "order_manual": True}},
+            "adult_mode": body.adult_mode})
     clear_root_boxsets_cache()
     return {"ok": True, "container_key": ckey, "order": clean_order, "hidden": clean_hidden}
 
@@ -5746,7 +6018,11 @@ def toggle_promote_boxset(body: PromoteBoxsetReq):
                 cur.append(bid)
         else:
             cur = [x for x in cur if x != bid]
-        _patch = {"promoted_boxsets": cur, "adult_mode": body.adult_mode}
+        _ss = {k: dict(v or {}) for k, v in (vcfg.get("sublist_settings") or {}).items()}
+        for _v in _ss.values():
+            _v["promoted_visible"] = [x for x in (_v.get("promoted_visible") or []) if x != bid]
+        _patch = {"promoted_boxsets": cur, "sublist_settings": _ss,
+                  "adult_mode": body.adult_mode}
         if body.promoted:
             # 升主即补进主映射顺序（稳定 ID），保存/刷新不丢位置（v2.4.1）
             _order = list(vcfg.get("order") or [])

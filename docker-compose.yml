@@ -1,16 +1,15 @@
 name: virtual-library
-
 services:
   vl-db:
-    image: postgres:18-alpine
+    image: postgres:18
     container_name: vl-db
     restart: unless-stopped
     environment:
       POSTGRES_DB: virtual_library
       POSTGRES_USER: vlib
-      POSTGRES_PASSWORD: ${VL_DB_PASSWORD:?请先运行 ./install.sh 自动生成 .env，或手动填写 VL_DB_PASSWORD}
+      POSTGRES_PASSWORD: ${VL_DB_PASSWORD:?set in .env}
     volumes:
-      - ./data/db:/var/lib/postgresql
+      - /volume2/docker/virtual-library/data/db:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U vlib -d virtual_library"]
       interval: 5s
@@ -18,8 +17,12 @@ services:
       retries: 20
 
   vl-app:
-    image: ${VL_IMAGE:-ghcr.io/theone-668/virtual-library:latest}
-    build: ./backend
+    build:
+      context: ./backend
+      args:
+        HTTP_PROXY: http://192.168.1.10:7899
+        HTTPS_PROXY: http://192.168.1.10:7899
+    image: virtual-library:latest
     container_name: vl-app
     restart: unless-stopped
     depends_on:
@@ -27,34 +30,41 @@ services:
         condition: service_healthy
     environment:
       DATABASE_URL: postgresql+psycopg://vlib:${VL_DB_PASSWORD}@vl-db:5432/virtual_library
-      VL_API_TOKEN: ${VL_API_TOKEN:-}
+      VL_API_TOKEN: ${VL_API_TOKEN:?set in .env}
       VL_EMBY_USERNAME: ${VL_EMBY_USERNAME:-owner}
       VL_EMBY_PASSWORD: ${VL_EMBY_PASSWORD:-}
       VL_EMBY_SERVER_NAME: ${VL_EMBY_SERVER_NAME:-Virtual Library}
-      VL_VIRTUAL_MEDIA_SOURCE: "true"
+      VL_VIRTUAL_MEDIA_SOURCE: ${VL_VIRTUAL_MEDIA_SOURCE:-true}
       EMBY_NEW_HOST: ${EMBY_NEW_HOST:-http://host.docker.internal:8096}
       EMBY_NEW_APIKEY: ${EMBY_NEW_APIKEY:-}
       TMDB_API_KEY: ${TMDB_API_KEY:-}
       VL_TRAKT_CLIENT_ID: ${VL_TRAKT_CLIENT_ID:-}
-      MP_BASE_URL: ${MP_BASE_URL:-http://host.docker.internal:3001}
+      VL_TRAKT_CLIENT_SECRET: ${VL_TRAKT_CLIENT_SECRET:-}
+      HTTP_PROXY: http://192.168.1.10:7899
+      HTTPS_PROXY: http://192.168.1.10:7899
+      NO_PROXY: localhost,127.0.0.1,postgresql,redis,host.docker.internal,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,100.64.0.0/10
+      http_proxy: http://192.168.1.10:7899
+      https_proxy: http://192.168.1.10:7899
+      no_proxy: localhost,127.0.0.1,postgresql,redis,host.docker.internal,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,100.64.0.0/10
+      MP_BASE_URL: http://host.docker.internal:3001
       MP_API_TOKEN: ${MP_API_TOKEN:-}
-      HTTP_PROXY: ${HTTP_PROXY:-}
-      HTTPS_PROXY: ${HTTPS_PROXY:-}
-      NO_PROXY: localhost,127.0.0.1,vl-db,host.docker.internal,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,100.64.0.0/10
       VL_POSTER_DIR: /data/posters
+      VL_LICENSE_ENFORCEMENT: "off"
+      VL_LICENSE_PUBLIC_KEY: "5c74ed4b271569b2f73068f801650f7feb1c2ad7a10167ddfdb391a11795dda7"
       VL_BACKUP_DIR: /data/backups
-      TZ: ${TZ:-Asia/Shanghai}
+      VL_SECRET_DIR: /data/secrets
+      VL_LEGACY_BACKUP: /data/backups/vlib-plugindata-20261213-172001.jsonl
     volumes:
-      - ./data/posters:/data/posters
-      - ./data/backups:/data/backups
+      - /volume2/docker/virtual-library/cache/posters:/data/posters
+      - /volume2/docker/virtual-library/backups:/data/backups
+      - /volume2/docker/virtual-library/secrets:/data/secrets
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
-      - "${VL_PORT:-18097}:8000"
+      - "18097:8000"
 
   vl-worker:
-    image: ${VL_IMAGE:-ghcr.io/theone-668/virtual-library:latest}
-    build: ./backend
+    image: virtual-library:latest
     container_name: vl-worker
     restart: unless-stopped
     depends_on:
@@ -64,25 +74,29 @@ services:
         condition: service_started
     environment:
       DATABASE_URL: postgresql+psycopg://vlib:${VL_DB_PASSWORD}@vl-db:5432/virtual_library
-      VL_API_TOKEN: ${VL_API_TOKEN:-}
       EMBY_NEW_HOST: ${EMBY_NEW_HOST:-http://host.docker.internal:8096}
       EMBY_NEW_APIKEY: ${EMBY_NEW_APIKEY:-}
       TMDB_API_KEY: ${TMDB_API_KEY:-}
       VL_TRAKT_CLIENT_ID: ${VL_TRAKT_CLIENT_ID:-}
-      MP_BASE_URL: ${MP_BASE_URL:-http://host.docker.internal:3001}
+      VL_TRAKT_CLIENT_SECRET: ${VL_TRAKT_CLIENT_SECRET:-}
+      HTTP_PROXY: http://192.168.1.10:7899
+      HTTPS_PROXY: http://192.168.1.10:7899
+      NO_PROXY: localhost,127.0.0.1,postgresql,redis,host.docker.internal,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,100.64.0.0/10
+      http_proxy: http://192.168.1.10:7899
+      https_proxy: http://192.168.1.10:7899
+      no_proxy: localhost,127.0.0.1,postgresql,redis,host.docker.internal,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,100.64.0.0/10
+      MP_BASE_URL: http://host.docker.internal:3001
       MP_API_TOKEN: ${MP_API_TOKEN:-}
-      HTTP_PROXY: ${HTTP_PROXY:-}
-      HTTPS_PROXY: ${HTTPS_PROXY:-}
-      NO_PROXY: localhost,127.0.0.1,vl-db,host.docker.internal,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,100.64.0.0/10
       VL_POSTER_DIR: /data/posters
+      VL_LICENSE_ENFORCEMENT: "off"
+      VL_LICENSE_PUBLIC_KEY: "5c74ed4b271569b2f73068f801650f7feb1c2ad7a10167ddfdb391a11795dda7"
       VL_BACKUP_DIR: /data/backups
+      VL_SECRET_DIR: /data/secrets
       VL_SYNC_INTERVAL_HOURS: ${VL_SYNC_INTERVAL_HOURS:-6}
-      TZ: ${TZ:-Asia/Shanghai}
     volumes:
-      - ./data/posters:/data/posters
-      - ./data/backups:/data/backups
+      - /volume2/docker/virtual-library/cache/posters:/data/posters
+      - /volume2/docker/virtual-library/backups:/data/backups
+      - /volume2/docker/virtual-library/secrets:/data/secrets
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    healthcheck:
-      disable: true
-    command: ["python", "-c", "from app.worker import main; main()"]
+    command: ["python", "-m", "app.worker"]

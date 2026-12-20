@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import base64
 import binascii
 import concurrent.futures
@@ -28,6 +29,7 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from sqlalchemy import asc, desc, func, or_, select
 
@@ -77,7 +79,7 @@ from ..services.classifier import (
     work_region_code,
 )
 from ..services.insights import evaluate_rule
-from ..services.mp_sync import get_mp_subscriptions, subscription_calendar
+from ..services.mp_sync import get_mp_subscriptions, subscription_calendar, subscription_scope
 from ..services.watch_queue import (
     apply_work_favorite,
     bucket_ids,
@@ -375,7 +377,7 @@ def _rewatch_adult_mode(session=None, adult_mode: Optional[str] = None) -> str:
     if session is not None:
         return _adult_mode_for_midnight_mode(
             get_emby_views_settings(session).get("midnight_mode"))
-    return "all"
+    return "exclude"
 
 
 def _rewatch_cond(session=None, adult_mode: Optional[str] = None):
@@ -403,15 +405,18 @@ def _rewatch_cond(session=None, adult_mode: Optional[str] = None):
 
 # ---- 三地址固定模式隔离（v2.3.68）----
 def _effective_midnight_mode(session=None) -> str:
-    """本次请求生效模式：三地址覆盖优先，旧地址跟随映射设置。"""
+    """本次请求生效模式：三地址覆盖优先，旧地址跟随映射设置。
+
+    RULE-04（v2.5.21）：无会话/设置非法时 fail-closed 回常规
+    （living_room），不再默认全库泄漏午夜。"""
     mode = get_emby_mode_override()
     if mode:
         return mode
     if session is not None:
-        mm = str(get_emby_views_settings(session).get("midnight_mode") or "normal")
+        mm = str(get_emby_views_settings(session).get("midnight_mode") or "")
         if mm in ("normal", "living_room", "midnight_only"):
             return mm
-    return "normal"
+    return "living_room"
 
 
 def _effective_adult_mode(session=None) -> str:
@@ -438,6 +443,26 @@ def _mode_allows_category(category, session=None) -> bool:
 def _mode_allows_work(work, session=None) -> bool:
     return work is not None and _mode_allows_category(
         getattr(work, "primary_category", ""), session)
+
+
+def _is_midnight_collection_name(name: str) -> bool:
+    nm = str(name or "")
+    return nm.startswith(EROTIC_COLLECTION_PREFIX) or ("午夜" in nm) or ("情欲" in nm)
+
+
+def _is_midnight_collection(collection, assignments) -> bool:
+    box_id = f"{COL_PREFIX}{collection.collection_id.hex}"
+    return assignments.get(box_id) == "midnight" or _is_midnight_collection_name(collection.name)
+
+
+def _collection_mode_allows(is_midnight: bool, session=None) -> bool:
+    """片单级三档隔离：午夜片单只进全库/午夜，常规片单只进常规/全库。"""
+    mm = _effective_midnight_mode(session)
+    if mm == "living_room":
+        return not is_midnight
+    if mm == "midnight_only":
+        return is_midnight
+    return True
 
 
 def _mode_filter_stmt(stmt, session=None):
@@ -568,10 +593,13 @@ def _filter_ids_by_mode(session, ids):
     return [wid for wid in parsed if _mode_allows_category(cats.get(wid), session)]
 
 
-def _assert_mode_allows_item(session, item_id: str) -> None:
-    """三地址下跨档作品详情/播放/写操作一律 404，与不存在同口径。"""
-    if not _strict_mode():
-        return
+def _assert_mode_allows_item(session, item_id: str, force: bool = False) -> None:
+    """三地址下跨档作品详情/播放/写操作一律 404，与不存在同口径。
+
+    force=True 时旧地址也按映射生效模式校验（未登录取图防跨档窥探午夜封面）。
+    RULE-08（v2.5.21）：旧地址同样按生效模式校验直达详情/播放，
+    不再因无前缀放行跨档作品。
+    """
     wid = None
     if str(item_id).startswith(EP_PREFIX):
         eid = _parse_uuid_hex(str(item_id)[len(EP_PREFIX):])
@@ -1788,7 +1816,7 @@ def _boxset_dto(col: Collection, count: int, server_id: str, cover_tag: str = ""
 
 
 def _collection_parent_id(name: str) -> str:
-    if name.startswith(EROTIC_COLLECTION_PREFIX):
+    if _is_midnight_collection_name(name):
         return _cat_id("午夜剧场")
     if name == "订阅中心":
         return SUB_ROOT_ID
@@ -1857,13 +1885,16 @@ def users_public():
         sid = get_server_id(s)
         _users.ensure_admin(s)
         s.commit()
-        rows = s.scalars(select(VlUser).where(VlUser.enabled.is_(True))
+        # 公开用户列表只露超级管理员，不枚举全部用户名（v2.5.12 审计中5）；
+        # 其他用户在登录框手动输用户名照常登录。
+        rows = s.scalars(select(VlUser).where(VlUser.enabled.is_(True),
+                                              VlUser.role == "super_admin")
                          .order_by(VlUser.created_at)).all()
         return [_user_dto(sid, _users.user_public(u)) for u in rows]
 
 
-@router.get("/Users")
-@router.get("/emby/Users")
+@router.get("/Users", dependencies=[Depends(require_emby_auth)])
+@router.get("/emby/Users", dependencies=[Depends(require_emby_auth)])
 def users_list():
     # MoviePilot 等 Emby 客户端用 /Users 查查询用户（api_key 鉴权），缺失会判服务器无数据
     with Session() as s:
@@ -1871,8 +1902,8 @@ def users_list():
     return [_user_dto(sid)]
 
 
-@router.get("/Users/Query")
-@router.get("/emby/Users/Query")
+@router.get("/Users/Query", dependencies=[Depends(require_emby_auth)])
+@router.get("/emby/Users/Query", dependencies=[Depends(require_emby_auth)])
 def users_query():
     with Session() as s:
         sid = get_server_id(s)
@@ -1889,22 +1920,33 @@ async def authenticate_by_name(request: Request):
         body = {}
     username = str(body.get("Username") or body.get("username") or "").strip()
     pw = str(body.get("Pw") or body.get("Password") or body.get("pw") or "")
-    key = f"{request.client.host if request.client else ''}:{username.lower()}"
-    if _users.login_rate_limited(key):
-        raise HTTPException(status_code=429, detail="Too many attempts")
-    with Session() as s:
-        _users.ensure_admin(s)
-        u = _users.authenticate(s, username, pw)
-        if u is None:
+    client_name = (re.search(r'Client="([^"]+)"', request.headers.get("x-emby-authorization", ""))
+                   or re.search(r'Client="([^"]+)"', request.headers.get("authorization", ""))
+                   or [None, "Vidora"])[1]
+    device = request.headers.get("user-agent", "")
+    def _auth_sync():
+        _ip = request.client.host if request.client else ''
+        key = f"{_ip}:{username.lower()}"
+        if _users.login_rate_limited(key) or _users.login_rate_limited(f"ip:{_ip}"):
+            raise HTTPException(status_code=429, detail="Too many attempts")
+        with Session() as s:
+            _users.ensure_admin(s)
+            from ..core.security import is_trusted_request as _is_trusted
+            u = _users.authenticate(s, username, pw,
+                                    allow_empty_password=_is_trusted(request))
+            if u is None:
+                s.commit()
+                _users.note_login_failure(key)
+                _users.note_login_failure(f"ip:{_ip}")
+                raise HTTPException(status_code=401, detail="Invalid username or password")
+            _users.clear_login_failures(key)
+            token = _users.create_session(s, u, kind="emby",
+                                          device=device)
+            pub = _users.user_public(u)
+            sid = get_server_id(s)
             s.commit()
-            _users.note_login_failure(key)
-            raise HTTPException(status_code=401, detail="Invalid username or password")
-        _users.clear_login_failures(key)
-        token = _users.create_session(s, u, kind="emby",
-                                      device=request.headers.get("user-agent", ""))
-        pub = _users.user_public(u)
-        sid = get_server_id(s)
-        s.commit()
+        return sid, pub, token
+    sid, pub, token = await run_in_threadpool(_auth_sync)
     user = _user_dto(sid, pub)
     return {
         "User": user,
@@ -1913,9 +1955,7 @@ async def authenticate_by_name(request: Request):
             "Id": uuid.uuid4().hex,
             "UserId": user["Id"],
             "UserName": user["Name"],
-            "Client": (re.search(r'Client="([^"]+)"', request.headers.get("x-emby-authorization", ""))
-                       or re.search(r'Client="([^"]+)"', request.headers.get("authorization", ""))
-                       or [None, "Vidora"])[1],
+            "Client": client_name,
             "ServerId": sid,
         },
         "AccessToken": token,
@@ -1969,7 +2009,7 @@ def user_views(user_id: str):
         mine_cnt = mine_sub_cnt if mine_mode == "boxsets" else len(_parent_work_ids(s, dead, MINE_ROOT_ID) or [])
         custom_cnt = my_cnt if custom_mode == "boxsets" else len(_parent_work_ids(s, dead, COL_ROOT_ID) or [])
         sub_mode = dmodes.get("订阅中心", "boxsets")
-        sub_cnt = len(_sub_groups().get("all") or []) if sub_mode == "flat" else len(_root_boxsets(s, sid, dead, SUB_ROOT_ID) or [])
+        sub_cnt = len(_sub_groups(s).get("all") or []) if sub_mode == "flat" else len(_root_boxsets(s, sid, dead, SUB_ROOT_ID) or [])
         mid_mode = dmodes.get("午夜剧场", "boxsets")
         mid_cnt = fine_counts.get("午夜剧场", 0) if mid_mode == "flat" else len(_root_boxsets(s, sid, dead, _cat_id("午夜剧场")) or [])
         cn_mov_mode = dmodes.get("华语电影", "flat")
@@ -2066,7 +2106,7 @@ def user_views(user_id: str):
             if not _is_hidden(it) and (
                 _is_midnight_item(it)
                 or _promoted_in_midnight(it.get("_promoted_parent"))
-                or (it["Name"] in ("追看", "我的") and int(it.get("ChildCount") or 0) > 0)
+                or (it["Name"] in ("追看", "我的", "订阅中心") and int(it.get("ChildCount") or 0) > 0)
             )
         ]
     else:
@@ -2149,7 +2189,31 @@ def _calendar_data() -> Dict[str, Any]:
         return {"today": [], "days": [[] for _ in range(7)], "weekday_labels": ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]}
 
 
-def _calendar_work_ids(parent_id: str) -> List[uuid.UUID]:
+def _filter_sub_ids_by_mode(session, ids, adult_mode: Optional[str] = None):
+    """订阅类 ID 按来源标记分档过滤（v2.5.9），无订阅记录按大类回退。"""
+    _mode = _rewatch_adult_mode(session, adult_mode)
+    parsed = []
+    seen = set()
+    for raw in ids or []:
+        wid = raw if isinstance(raw, uuid.UUID) else _parse_uuid_hex(str(raw or ""))
+        if wid and wid not in seen:
+            seen.add(wid)
+            parsed.append(wid)
+    if _mode == "all" or not parsed or session is None:
+        return parsed
+    from ..models.schema import SubscriptionIntent
+    _intents = {wid: detail for wid, detail in session.execute(
+        select(SubscriptionIntent.work_id, SubscriptionIntent.detail)
+        .where(SubscriptionIntent.work_id.in_(parsed),
+               SubscriptionIntent.status != "ended")).all()}
+    _cats = dict(session.execute(
+        select(Work.work_id, Work.primary_category).where(Work.work_id.in_(parsed))).all())
+    return [wid for wid in parsed
+            if (subscription_scope(_intents.get(wid) or {}, _cats.get(wid) or "") == "midnight")
+            == (_mode == "only")]
+
+
+def _calendar_work_ids(parent_id: str, session=None) -> List[uuid.UUID]:
     """今日更新 / 播出日历某天子片单的作品 ID（保持日历顺序）。"""
     cal = _calendar_data()
     if parent_id == SUB_TODAY_ID:
@@ -2167,7 +2231,7 @@ def _calendar_work_ids(parent_id: str) -> List[uuid.UUID]:
         wid = _parse_uuid_hex(str(r.get("work_id") or ""))
         if wid:
             out.append(wid)
-    return out
+    return _filter_sub_ids_by_mode(session, out) if session is not None else out
 
 
 def _calendar_boxsets(server_id: str, session=None) -> List[Dict[str, Any]]:
@@ -2179,8 +2243,8 @@ def _calendar_boxsets(server_id: str, session=None) -> List[Dict[str, Any]]:
     base_dt = utcnow()
     for idx in range(7):
         rows = days[idx] if idx < len(days) else []
-        if session is not None and _strict_mode():
-            allowed = {wid.hex for wid in _filter_ids_by_mode(
+        if session is not None:
+            allowed = {wid.hex for wid in _filter_sub_ids_by_mode(
                 session, [r.get("work_id") for r in rows])}
             rows = [r for r in rows
                     if str(r.get("work_id") or "").replace("-", "") in allowed]
@@ -2260,8 +2324,9 @@ def _playable_ids(session) -> set:
 def _dyn_works(session, dead: set, key: str,
                adult_mode: Optional[str] = None) -> List[Work]:
     """动态项成员：百看不厌 / 影视收藏 / 人物收藏（不进我的片单，直达解析用）；智能场景定义保留不恢复。
-    百看不厌跟随三态模式（全库含午夜 / 常规隔离 / 纯午夜只看午夜子集，
-    老板 2026-12-15 定）；影视收藏/人物收藏仍午夜隔离不变。
+    百看不厌/影视收藏跟随三态模式（全库含午夜 / 常规隔离 / 纯午夜只看
+    午夜子集，v2.5.9 与 Web 同口径）；人物收藏在播放器隐藏，人物作品
+    按三地址严格隔离（Web 人物全部作品三档一致，不受此限）。
     与 Web 计数全对齐（含未入库 intent，老板 2026-12-14 定 B 方案）；
     v2.3.75 未入库全部显示，智能场景仅「可播高分」「最近入库」按定义排除未入库。"""
     alive = _alive_works(session, dead)
@@ -2285,11 +2350,20 @@ def _dyn_works(session, dead: set, key: str,
             works = [w for w in alive if w.primary_category != "午夜剧场"]
         else:
             works = alive
+    elif key == "favorites":
+        _fmode = _rewatch_adult_mode(session, adult_mode)
+        if _fmode == "all":
+            works = alive
+        elif _fmode == "only":
+            works = [w for w in alive if w.primary_category == "午夜剧场"]
+        else:
+            works = [w for w in alive if w.primary_category != "午夜剧场"]
     else:
         works = [w for w in alive if w.primary_category != "午夜剧场"]
     if key == "favorites":
-        # 影视收藏：全部已收藏作品，与 Web 侧边栏影视收藏同口径（含想看/未入库）
-        matched = [w for w in works if w.is_favorite]
+        # 影视收藏：真收藏（want 只进待观看，v2.5.23），与 Web 同口径
+        from ..services.watch_queue import is_loved_favorite as _is_loved
+        matched = [w for w in works if _is_loved(w)]
         matched.sort(key=lambda w: w.last_seen_at or utcnow(), reverse=True)
         return matched
     if key.startswith("person_"):
@@ -2340,10 +2414,10 @@ def _custom_collections(session):
         if _u is None or _u.get("role") == "super_admin":
             return c.owner_user_id is None or (_u and str(c.owner_user_id) == str(_u.get("user_id")))
         return str(c.owner_user_id) == str(_u.get("user_id"))
+    # v2.5.19：情色高分不再写死排除，归属可手动改（默认午夜，手动 my 移回我的片单）
     return [(c, int(cnt)) for c, cnt in rows
             if _visible(c)
-            and c.name not in MOVED_COLLECTION_NAMES
-            and not c.name.startswith(EROTIC_COLLECTION_PREFIX)]
+            and c.name not in MOVED_COLLECTION_NAMES]
 
 
 def _eval_user_smart_playlist(session, dead: set, rule: Dict[str, Any]) -> List[Work]:
@@ -2355,10 +2429,9 @@ def _custom_boxsets(session, server_id: str, dead: set, parent_id: str,
                     container_key: str = "") -> List[Dict[str, Any]]:
     """自定义片单 BoxSet：用户智能规则片单 + 手动自定义片单。
 
-    container_key 为空 = 「我的片单」全量自定义；非空 = 只取归属该合集的
-    自定义片单（老板 2026-12-14：自定义片单可单独给一个归属、同时在
-    其他片单合集里显示；归属是额外显示，仍保留在我的片单）。
-    午夜智能规则片单隔离：只在归属午夜剧场时出现，不进我的片单。
+    container_key 为空 = 「我的片单」；非空 = 只取归属该合集的自定义片单。
+    午夜内容片单默认只进午夜剧场、不重复进我的片单；手动归属 my
+    可移回我的片单。其他归属仍为额外显示并保留在我的片单。
     """
     assignments = get_collection_assignments(session)
     out: List[Dict[str, Any]] = []
@@ -2372,13 +2445,16 @@ def _custom_boxsets(session, server_id: str, dead: set, parent_id: str,
         box_id = f"{USER_SMART_PREFIX}{sp_id}"
         if container_key and assignments.get(box_id) != container_key:
             continue
+        if not container_key and assignments.get(box_id) not in (None, "", "my"):
+            continue  # v2.5.23 双入口默认不重复：归属即移入该合集
         rule = sp.get("rule") or {}
         is_midnight = str(rule.get("top_group") or "") == "午夜剧场" or bool(rule.get("midnight_tier"))
-        if is_midnight and container_key != "midnight":
+        if is_midnight and container_key != "midnight" and assignments.get(box_id) != "my":
+            continue
+        if is_midnight and container_key == "midnight" and assignments.get(box_id) == "my":
             continue
         matched = _eval_user_smart_playlist(session, dead, rule)
-        if _strict_mode():
-            matched = [w for w in matched if _mode_allows_work(w, session)]
+        matched = [w for w in matched if _mode_allows_work(w, session)]
         if matched:
             out.append(_generic_boxset(
                 box_id, sp_name, len(matched), parent_id, server_id,
@@ -2388,7 +2464,18 @@ def _custom_boxsets(session, server_id: str, dead: set, parent_id: str,
         box_id = f"{COL_PREFIX}{c.collection_id.hex}"
         if container_key and assignments.get(box_id) != container_key:
             continue
-        if _strict_mode():
+        if not container_key and assignments.get(box_id) not in (None, "", "my"):
+            continue  # v2.5.23 双入口默认不重复
+        # v2.5.16 片单级隔离；v2.5.17 午夜片单默认只进午夜剧场，
+        # 不在我的片单重复，手动归属 my 才移回（仍受三档隔离）。
+        is_midnight_col = _is_midnight_collection(c, assignments)
+        if not container_key and is_midnight_col and assignments.get(box_id) != "my":
+            continue
+        if container_key == "midnight" and assignments.get(box_id) == "my":
+            continue
+        if not _collection_mode_allows(is_midnight_col, session):
+            continue
+        if True:  # RULE-05：旧地址也按生效模式过滤混合片单成员/计数/样例
             member_wids = list(session.scalars(
                 select(CollectionItem.work_id)
                 .join(Work, Work.work_id == CollectionItem.work_id)
@@ -2444,7 +2531,7 @@ def _dyn_boxset(session, server_id: str, dead: set, item_id: str) -> Optional[Di
         _rw_scope = {"all": "含午夜剧场", "only": "午夜子集"}.get(_rw_mode, "自动隔离午夜")
         label, overview = "百看不厌", f"10 分神作或标重刷（{_rw_scope}）"
     elif key == "favorites":
-        label, overview = "影视收藏", "已收藏作品（午夜收藏在午夜剧场内）"
+        label, overview = "影视收藏", "已收藏作品（跟随常规/全库/午夜三档）"
     elif key.startswith("person_"):
         label, overview = "", "人物收藏作品（自动维护）"
         for person in _fav_persons(session):
@@ -2473,10 +2560,13 @@ def _favorite_boxsets(session, server_id: str, dead: set) -> List[Dict[str, Any]
     return []
 
 
-def _rated_work_ids(session, dead: set) -> List[uuid.UUID]:
-    """评分中心成员：有个人评分的作品按评分倒序（午夜隔离，与 Web 常规口径一致）。"""
+def _rated_work_ids(session, dead: set, adult_mode: Optional[str] = None) -> List[uuid.UUID]:
+    """评分中心成员：有个人评分的作品按评分倒序，三档与 Web 同口径（v2.5.9）。"""
+    _mode = _rewatch_adult_mode(session, adult_mode)
     rows = [w for w in _alive_works(session, dead)
-            if int(w.personal_rating or 0) > 0 and w.primary_category != "午夜剧场"]
+            if int(w.personal_rating or 0) > 0
+            and (_mode == "all"
+                 or (w.primary_category == "午夜剧场") == (_mode == "only"))]
     rows.sort(key=lambda w: (-(w.personal_rating or 0), -(w.rewatch_count or 0),
                              -(w.rating or 0), w.canonical_title or ""))
     return [w.work_id for w in rows]
@@ -2510,7 +2600,7 @@ def _mine_boxsets(session, server_id: str, dead: set) -> List[Dict[str, Any]]:
     rated = _rated_work_ids(session, dead)
     items = [
         _generic_boxset(FAV_ROOT_ID, "我的收藏", len(fav), MINE_ROOT_ID, server_id,
-                        overview="影视收藏直接平铺；人物收藏在播放器隐藏",
+                        overview="影视收藏直接平铺（跟随三档）；人物收藏在播放器隐藏",
                         sample_ids=[w.work_id.hex for w in fav[:4]]),
         _generic_boxset(REWATCH_ID, "百看不厌", len(rewatch), MINE_ROOT_ID, server_id,
                         overview="个人 10 分或标值得重刷",
@@ -2519,22 +2609,20 @@ def _mine_boxsets(session, server_id: str, dead: set) -> List[Dict[str, Any]]:
                         overview="有个人评分的作品按评分倒序",
                         sample_ids=[w.hex for w in rated[:4]]),
     ]
-    if mm == "midnight_only":
-        # 纯午夜隔离：只留百看不厌午夜子集，常规收藏/评分不进
-        items = [it for it in items if it["Id"] == REWATCH_ID]
+    # v2.5.9：纯午夜显示收藏/百看不厌/评分的午夜子集，不再整项隐藏
     return items
 
 
-def _history_work_ids(session, dead: set) -> List[uuid.UUID]:
-    """观看历史成员：有观看证据的作品按最近观看倒序平铺（午夜隔离，与 Web 常规口径一致）。
+def _history_work_ids(session, dead: set, adult_mode: Optional[str] = None) -> List[uuid.UUID]:
+    """观看历史成员：有观看证据的作品按最近观看倒序平铺，三档与 Web 同口径（v2.5.9 全库含午夜）。
 
     证据融合与 Web 观看历史同源：WatchEvent（Trakt/本地已看事件）+
     作品 last_played_at/is_played + 单集已看 last_played_at；同部只出现一次。
     """
-    _mm = _effective_midnight_mode(session)
+    _hmode = _rewatch_adult_mode(session, adult_mode)
     works = {w.work_id: w for w in _alive_works(session, dead)
-             if (w.primary_category == "午夜剧场" if _mm == "midnight_only"
-                 else w.primary_category != "午夜剧场")}
+             if _hmode == "all"
+             or (w.primary_category == "午夜剧场") == (_hmode == "only")}
     latest: Dict[uuid.UUID, float] = {}
 
     def _mark(wid, dt) -> None:
@@ -2576,15 +2664,24 @@ def _history_work_ids(session, dead: set) -> List[uuid.UUID]:
     return sorted(latest, key=lambda wid: (-latest[wid], works[wid].canonical_title or ""))
 
 
-_sub_groups_cache: Dict[str, Any] = {"at": 0.0, "groups": None}
+_sub_groups_cache: Dict[str, Any] = {}
 
 
-def _sub_groups() -> Dict[str, List[str]]:
-    """订阅中心 7 子片单成员（work_id hex 列表），与海报墙胶囊同口径，60 秒缓存。"""
+def _sub_groups(session=None, adult_mode: Optional[str] = None) -> Dict[str, List[str]]:
+    """订阅中心 7 子片单成员（work_id hex 列表），与海报墙胶囊同口径，60 秒缓存。
+
+    v2.5.9：按订阅来源标记分档（常规标记只进常规/全库，午夜标记只进
+    午夜/全库），不再按作品大类误伤；缓存按档分桶。
+    """
     import time as _time
+    _mode = _rewatch_adult_mode(session, adult_mode)
     now = _time.time()
-    if _sub_groups_cache["groups"] is not None and now - _sub_groups_cache["at"] < 60:
-        return _sub_groups_cache["groups"]
+    # v2.5.23 缓存跨用户：无权限用户不得命中管理员缓存的订阅分组
+    if not _users.is_privileged():
+        return {k: [] for k, _ in SUB_GROUP_DEFS}
+    _hit = _sub_groups_cache.get(_mode)
+    if _hit is not None and now - _hit["at"] < 60:
+        return _hit["groups"]
     from datetime import date as _date
     today = datetime.now(timezone(timedelta(hours=8))).date()
     groups: Dict[str, List[str]] = {k: [] for k, _ in SUB_GROUP_DEFS}
@@ -2592,7 +2689,10 @@ def _sub_groups() -> Dict[str, List[str]]:
         return groups
     try:
         items = [i for i in (get_mp_subscriptions().get("items") or [])
-                 if i.get("status") != "ended" and i.get("work_id")]
+                 if i.get("status") != "ended" and i.get("work_id")
+                 and (_mode == "all"
+                      or (subscription_scope(i, i.get("category") or "") == "midnight")
+                      == (_mode == "only"))]
     except Exception:
         items = []
     for b in items:
@@ -2625,12 +2725,12 @@ def _sub_groups() -> Dict[str, List[str]]:
             groups["paused"].append(wid)
         if finished:
             groups["finished"].append(wid)
-    _sub_groups_cache.update(at=now, groups=groups)
+    _sub_groups_cache[_mode] = {"at": now, "groups": groups}
     return groups
 
 
 def _sub_boxsets(server_id: str, session=None) -> List[Dict[str, Any]]:
-    groups = _sub_groups()
+    groups = _sub_groups(session)
     # v2.3.53 今日更新 / 播出日历收进订阅中心一级合集（不再单独占主映射）
     _cal = _calendar_data()
     _cal_ids = []
@@ -2639,13 +2739,10 @@ def _sub_boxsets(server_id: str, session=None) -> List[Dict[str, Any]]:
             _wid = str(_r.get("work_id") or "")
             if _wid and _wid not in _cal_ids:
                 _cal_ids.append(_wid)
-    if session is not None and _strict_mode():
-        _allowed = {wid.hex for wid in _filter_ids_by_mode(
-            session, _cal_ids + [wid for _ids in groups.values() for wid in _ids]
-            + [r.get("work_id") for r in (_cal.get("today") or [])])}
+    if session is not None:
+        _allowed = {wid.hex for wid in _filter_sub_ids_by_mode(
+            session, _cal_ids + [r.get("work_id") for r in (_cal.get("today") or [])])}
         _cal_ids = [x for x in _cal_ids if x.replace("-", "") in _allowed]
-        groups = {k: [x for x in v if x.replace("-", "") in _allowed]
-                  for k, v in groups.items()}
         _cal = dict(_cal)
         _cal["today"] = [r for r in (_cal.get("today") or [])
                          if str(r.get("work_id") or "").replace("-", "") in _allowed]
@@ -2748,7 +2845,8 @@ def _midnight_recent_works(session, dead: set) -> List[Work]:
 
 
 def _midnight_boxsets(session, server_id: str, dead: set) -> List[Dict[str, Any]]:
-    """午夜剧场子片单：最近添加 + 艺术情色/感官三级两档质感 + 7 地区 + 情色高分（隔离不进我的片单）。"""
+    """午夜剧场子片单：最近添加 + 7 地区 + 艺术情色/感官三级/情色高分等主题片单（隔离不进我的片单）。
+    v2.5.18 哥哥定：地区分类在前，主题片单在地区后、地区精选前。"""
     out = []
     recent = _midnight_recent_works(session, dead)
     if recent:
@@ -2757,6 +2855,15 @@ def _midnight_boxsets(session, server_id: str, dead: set) -> List[Dict[str, Any]
             _cat_id("午夜剧场"), server_id,
             overview="午夜剧场全部作品按添加时间倒序，新补录的先看这里",
             sample_ids=[w.work_id.hex for w in recent[:4]]))
+    for region in MIDNIGHT_SUBCATEGORIES:
+        rows = _midnight_region_works(session, dead, region)
+        if not rows:
+            continue
+        out.append(_generic_boxset(
+            f"{MID_REGION_PREFIX}{_MID_REGION_SLUGS[region]}", region, len(rows),
+            _cat_id("午夜剧场"), server_id,
+            overview=f"午夜剧场地区子片单：{region}（隔离）",
+            sample_ids=[w.work_id.hex for w in rows[:4]]))
     for tier_key, tier_label, tier_desc in (
         ("art", "艺术情色", "高分大师/高质感艺术情色佳作（过滤 1 票 10 分噪声）"),
         ("adult", "感官三级", "感官三级 / 伦理 / 深夜解压专区"),
@@ -2768,18 +2875,11 @@ def _midnight_boxsets(session, server_id: str, dead: set) -> List[Dict[str, Any]
                 _cat_id("午夜剧场"), server_id,
                 overview=tier_desc,
                 sample_ids=[w.work_id.hex for w in trows[:4]]))
-    for region in MIDNIGHT_SUBCATEGORIES:
-        rows = _midnight_region_works(session, dead, region)
-        if not rows:
-            continue
-        out.append(_generic_boxset(
-            f"{MID_REGION_PREFIX}{_MID_REGION_SLUGS[region]}", region, len(rows),
-            _cat_id("午夜剧场"), server_id,
-            overview=f"午夜剧场地区子片单：{region}（隔离）",
-            sample_ids=[w.work_id.hex for w in rows[:4]]))
     from ..services.collection_identity import resolve_collection
     col = resolve_collection(session, name_prefix=EROTIC_COLLECTION_PREFIX)
-    if col:
+    _erotic_assign = get_collection_assignments(session).get(
+        f"{COL_PREFIX}{col.collection_id.hex}", "") if col else ""
+    if col and _erotic_assign in ("", "midnight"):
         cnt = session.scalar(
             select(func.count(CollectionItem.id))
             .where(CollectionItem.collection_id == col.collection_id)
@@ -2799,12 +2899,26 @@ def _midnight_boxsets(session, server_id: str, dead: set) -> List[Dict[str, Any]
 
 _root_boxsets_cache: Dict[str, Any] = {}
 _root_boxsets_lock = threading.Lock()
+_root_boxsets_compute_lock = threading.Lock()
+_root_boxsets_refreshing: Dict[str, Any] = {}
+_root_boxsets_generation = 0
+# v2.5.13 中8：60 秒新鲜期 + 最长 600 秒 SWR。Views 一次要读 7+ 个父级
+# 子片单计数、升主解析再读 include_hidden 变体；旧实现每父级/每变体各
+# 全量算一遍且 60 秒到期后首个 Views 同步重算全部。现 canonical 只算
+# 全量一份、可见版同轮派生共存一键；过期先回旧值、后台单飞刷新，
+# 播放器进首页不再吃到期重算。键含用户前缀+父级+生效模式+ServerId，
+# 三模式/多用户不串；clear 递增代际，后台旧刷新结果不得写回。
+_ROOT_BOXSETS_TTL = 60.0
+_ROOT_BOXSETS_STALE = 600.0
 
 
 def clear_root_boxsets_cache() -> None:
-    """片单排序/合集变更后失效，避免保存后 60 秒内仍读到旧顺序。"""
+    """片单排序/合集变更后失效，避免保存后仍读到旧顺序（SWR 旧值一并清）。"""
+    global _root_boxsets_generation
     with _root_boxsets_lock:
+        _root_boxsets_generation += 1
         _root_boxsets_cache.clear()
+        _root_boxsets_refreshing.clear()
     _promoted_ids_cache.clear()
 
 
@@ -2822,6 +2936,56 @@ def _apply_sublist_prefs(
         if any(str(it["Id"]) in order_idx for it in out):
             out.sort(key=lambda it: (order_idx.get(str(it["Id"]), 999999), 0))
     return out
+
+
+_MIDNIGHT_SELECTION_RANK = {
+    "大陆": 0, "港台": 1, "香港": 1, "台湾": 2, "韩国": 3,
+    "日本": 4, "欧美": 5, "东南亚": 6, "其他": 7,
+}
+_MIDNIGHT_SELECTION_RE = re.compile(
+    r"^(大陆|港台|香港|台湾|韩国|日本|欧美|东南亚|其他)(?:午夜)?精选")
+
+
+def _midnight_default_sort(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """v2.5.18 默认序：最近添加 → 地区分类 → 主题片单 → 地区精选。
+    主题含艺术情色/感官三级/情色高分及其余午夜自定义片单；
+    地区精选按大陆/港台(香港/台湾)/韩国/日本/欧美/东南亚/其他。"""
+    def key(pair):
+        idx, it = pair
+        iid = str(it.get("Id") or "")
+        name = str(it.get("Name") or "")
+        if iid == f"{MID_TIER_PREFIX}recent":
+            return (0, 0, idx)
+        if iid.startswith(MID_REGION_PREFIX):
+            return (1, 0, idx)
+        m = _MIDNIGHT_SELECTION_RE.match(name)
+        if m:
+            return (3, _MIDNIGHT_SELECTION_RANK.get(m.group(1), 99), idx)
+        return (2, 0, idx)
+    return [it for _idx, it in sorted(enumerate(items), key=key)]
+
+
+def _is_legacy_midnight_default_order(order: List[str], items: List[Dict[str, Any]]) -> bool:
+    """识别 v2.5.17 前落库的旧默认完整序：艺术/感官 → 7 地区 → 地区精选 → 情色高分。
+    只有完整命中才迁移；其余已存顺序视为手动编排，不覆盖。"""
+    by_id = {str(it.get("Id") or ""): it for it in items}
+    seq = [str(x) for x in (order or []) if str(x) in by_id]
+    if seq and seq[0] == f"{MID_TIER_PREFIX}recent":
+        seq = seq[1:]
+    region_ids = [f"{MID_REGION_PREFIX}{_MID_REGION_SLUGS[r]}" for r in MIDNIGHT_SUBCATEGORIES]
+    if seq[:2] != [f"{MID_TIER_PREFIX}art", f"{MID_TIER_PREFIX}adult"]:
+        return False
+    # 常规编排旧快照：艺术/感官 → 情色高分 → 地区（精选被常规隔离不在列表）
+    if len(seq) == 10 and seq[3:] == region_ids:
+        return str(by_id[seq[2]].get("Name") or "").startswith(EROTIC_COLLECTION_PREFIX)
+    if seq[2:9] != region_ids:
+        return False
+    rest = seq[9:]
+    if len(rest) < 2:
+        return False
+    names = [str(by_id[x].get("Name") or "") for x in rest]
+    return (all(_MIDNIGHT_SELECTION_RE.match(n) for n in names[:-1])
+            and names[-1].startswith(EROTIC_COLLECTION_PREFIX))
 
 
 def _chinese_movie_sub_works(session, dead: set, sub_key: str) -> List[Work]:
@@ -2968,7 +3132,7 @@ def _promoted_parent_displayed(parent_id: str, vcfg) -> bool:
     mm = str((vcfg or {}).get("midnight_mode") or "normal")
     if mm == "living_room" and name == "午夜剧场":
         return False
-    if mm == "midnight_only" and name not in ("追看", "我的", "午夜剧场"):
+    if mm == "midnight_only" and name not in ("追看", "我的", "订阅中心", "午夜剧场"):
         return False
     if parent_id == CAL_ROOT_ID:
         promoted = {str(x) for x in ((vcfg or {}).get("promoted_boxsets") or [])}
@@ -2978,15 +3142,139 @@ def _promoted_parent_displayed(parent_id: str, vcfg) -> bool:
     return True
 
 
-def _hide_promoted_in_parent(items, promoted_ids, parent_displayed: bool):
-    """母一级仍显示时，从母合集子片单中隐藏已升主项，避免首页与合集内重复；
-    撤回升主（promoted_ids 移除）后自动恢复显示。"""
+def _hide_promoted_in_parent(items, promoted_ids, parent_displayed: bool,
+                             manual_visible_ids=None):
+    """升主项默认不在母合集子菜单重复；手动编排显示可覆盖默认。
+    撤回升主后自动恢复，母一级隐藏时子项仍保留入口。"""
     if not parent_displayed:
         return list(items)
     promoted = {str(x) for x in (promoted_ids or []) if str(x)}
+    manual_visible = {str(x) for x in (manual_visible_ids or []) if str(x)}
+    promoted -= manual_visible
     if not promoted:
         return list(items)
     return [it for it in items if str(it.get("Id")) not in promoted]
+
+
+def _compute_root_boxsets_all(
+    session,
+    server_id: str,
+    dead: set,
+    parent_id: str,
+) -> Optional[List[Dict[str, Any]]]:
+    """全量（含隐藏项）子片单 canonical 计算；可见版由 _derive_visible 派生。"""
+    if parent_id == COL_ROOT_ID:
+        return _my_boxsets(session, server_id, dead, include_hidden=True)
+    if parent_id == TRACK_ROOT_ID:
+        raw_items = _track_boxsets(session, server_id, dead)
+    elif parent_id == MINE_ROOT_ID:
+        raw_items = _mine_boxsets(session, server_id, dead)
+    elif parent_id == FAV_ROOT_ID:
+        raw_items = _favorite_boxsets(session, server_id, dead)
+    elif parent_id == CAL_ROOT_ID:
+        raw_items = _calendar_boxsets(server_id, session)
+    elif parent_id == SUB_ROOT_ID:
+        raw_items = _sub_boxsets(server_id, session)
+    elif parent_id == TV_ENT_ROOT_ID:
+        raw_items = _tv_ent_boxsets(session, server_id, dead)
+    elif parent_id == _cat_id("午夜剧场"):
+        raw_items = _midnight_boxsets(session, server_id, dead)
+    elif parent_id == _fine_view_id("外语电影"):
+        raw_items = _foreign_movie_boxsets(session, server_id, dead)
+    elif parent_id == _fine_view_id("华语电影"):
+        raw_items = _chinese_movie_boxsets(session, server_id, dead)
+    elif _top_group_from_id(parent_id):
+        raw_items = _top_group_boxsets(session, server_id, dead, _top_group_from_id(parent_id))
+    else:
+        return None
+    ckey = _container_key_for_parent(parent_id)
+    if ckey:
+        # 自定义片单设了归属后，同时在这个合集里显示（仍保留在我的片单）
+        seen_ids = {str(it["Id"]) for it in raw_items}
+        for it in _custom_boxsets(session, server_id, dead, parent_id, container_key=ckey):
+            if str(it["Id"]) not in seen_ids:
+                raw_items.append(it)
+        vcfg = get_emby_views_settings(session)
+        ss = (vcfg.get("sublist_settings") or {}).get(ckey) or {}
+        _order = list(ss.get("order") or [])
+        if ckey == "midnight":
+            raw_items = _midnight_default_sort(raw_items)
+            if not ss.get("order_manual") and _is_legacy_midnight_default_order(_order, raw_items):
+                _order = [str(it["Id"]) for it in raw_items]
+        items = _apply_sublist_prefs(
+            raw_items,
+            _order,
+            set(ss.get("hidden") or []),
+            include_hidden=True,
+        )
+        # v2.4.42：午夜「最近添加」未被手动编排过时固定放合集首位，
+        # 手动排过后尊重编排（可见版过滤全量后顺序不变）。
+        _recent_ids = {f"{MID_TIER_PREFIX}recent"} | {
+            _top_region_id(g, "recent") for g in TOP_REGION_DEFS}
+        _pin = [i for i in _recent_ids if i not in list(ss.get("order") or [])]
+        if _pin:
+            items = sorted(items, key=lambda it: 0 if str(it["Id"]) in _pin else 1)
+        return items
+    return raw_items
+
+
+def _derive_visible_boxsets(session, parent_id: str,
+                            items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """由全量派生可见版：子片单显隐 + 升主项在母合集内隐藏（v2.3.80）。
+    与旧 include_hidden=False 路径同口径，过滤不改顺序。"""
+    out = list(items)
+    if parent_id == COL_ROOT_ID:
+        hidden_set = set(get_collections_hidden(session))
+        if hidden_set:
+            out = [it for it in out if str(it["Id"]) not in hidden_set]
+    else:
+        ckey = _container_key_for_parent(parent_id)
+        if ckey:
+            vcfg = get_emby_views_settings(session)
+            ss = (vcfg.get("sublist_settings") or {}).get(ckey) or {}
+            hidden_set = set(ss.get("hidden") or [])
+            if hidden_set:
+                out = [it for it in out if str(it["Id"]) not in hidden_set]
+    vcfg = get_emby_views_settings(session)
+    ckey = _container_key_for_parent(parent_id)
+    ss = ((vcfg.get("sublist_settings") or {}).get(ckey) or {}) if ckey else {}
+    return _hide_promoted_in_parent(
+        out,
+        vcfg.get("promoted_boxsets") or [],
+        _promoted_parent_displayed(parent_id, vcfg),
+        ss.get("promoted_visible") or [],
+    )
+
+
+def _store_root_boxsets(cache_key: str, generation: int, session,
+                        parent_id: str, items: List[Dict[str, Any]]) -> bool:
+    visible = _derive_visible_boxsets(session, parent_id, items)
+    with _root_boxsets_lock:
+        if generation != _root_boxsets_generation:
+            return False
+        _root_boxsets_cache[cache_key] = (
+            time.time(),
+            [dict(it) for it in items],
+            [dict(it) for it in visible],
+        )
+    return True
+
+
+def _refresh_root_boxsets_bg(cache_key: str, parent_id: str, server_id: str,
+                             generation: int, token: Any) -> None:
+    """SWR 后台刷新：在调用方 context 内跑，用户/三模式覆盖不串。"""
+    try:
+        _alive, _by_id, dead = get_alive_works_snapshot()
+        with Session() as s:
+            items = _compute_root_boxsets_all(s, server_id, dead, parent_id)
+            if items is not None:
+                _store_root_boxsets(cache_key, generation, s, parent_id, items)
+    except Exception:
+        pass
+    finally:
+        with _root_boxsets_lock:
+            if _root_boxsets_refreshing.get(cache_key) is token:
+                del _root_boxsets_refreshing[cache_key]
 
 
 def _root_boxsets(
@@ -2996,80 +3284,45 @@ def _root_boxsets(
     parent_id: str,
     include_hidden: bool = False,
 ) -> Optional[List[Dict[str, Any]]]:
-    # 60 秒进程内缓存 + 单飞锁：Views/详情/封面/映射设置反复读子片单，
-    # 支持全部片单合集容器的自定义排序与逐项显隐。
-    import time as _time
-    cache_key = f"{_users.user_cache_prefix()}{parent_id}:{'all' if include_hidden else 'vis'}:{_effective_midnight_mode(session)}:{server_id}"
-    now = _time.time()
+    cache_key = f"{_users.user_cache_prefix()}{parent_id}:{_effective_midnight_mode(session)}:{server_id}"
+    now = time.time()
     hit = _root_boxsets_cache.get(cache_key)
-    if hit and now - hit[0] < 60:
-        return [dict(it) for it in hit[1]]
-    with _root_boxsets_lock:
-        now = _time.time()
+    if hit and now - hit[0] < _ROOT_BOXSETS_STALE:
+        if now - hit[0] >= _ROOT_BOXSETS_TTL:
+            token = object()
+            with _root_boxsets_lock:
+                generation = _root_boxsets_generation
+                spawn = cache_key not in _root_boxsets_refreshing
+                if spawn:
+                    _root_boxsets_refreshing[cache_key] = token
+            if spawn:
+                ctx = contextvars.copy_context()
+                threading.Thread(
+                    target=lambda: ctx.run(
+                        _refresh_root_boxsets_bg,
+                        cache_key, parent_id, server_id, generation, token),
+                    daemon=True, name="vl-root-boxsets-refresh").start()
+        return [dict(it) for it in hit[1 if include_hidden else 2]]
+    # 冷态/超 SWR 窗：同步算（单飞锁防并发冷算重复），算完全量+可见同存
+    with _root_boxsets_compute_lock:
+        now = time.time()
         hit = _root_boxsets_cache.get(cache_key)
-        if hit and now - hit[0] < 60:
-            return [dict(it) for it in hit[1]]
-        if parent_id == COL_ROOT_ID:
-            items = _my_boxsets(session, server_id, dead, include_hidden=include_hidden)
-        else:
-            if parent_id == TRACK_ROOT_ID:
-                raw_items = _track_boxsets(session, server_id, dead)
-            elif parent_id == MINE_ROOT_ID:
-                raw_items = _mine_boxsets(session, server_id, dead)
-            elif parent_id == FAV_ROOT_ID:
-                raw_items = _favorite_boxsets(session, server_id, dead)
-            elif parent_id == CAL_ROOT_ID:
-                raw_items = _calendar_boxsets(server_id, session)
-            elif parent_id == SUB_ROOT_ID:
-                raw_items = _sub_boxsets(server_id, session)
-            elif parent_id == TV_ENT_ROOT_ID:
-                raw_items = _tv_ent_boxsets(session, server_id, dead)
-            elif parent_id == _cat_id("午夜剧场"):
-                raw_items = _midnight_boxsets(session, server_id, dead)
-            elif parent_id == _fine_view_id("外语电影"):
-                raw_items = _foreign_movie_boxsets(session, server_id, dead)
-            elif parent_id == _fine_view_id("华语电影"):
-                raw_items = _chinese_movie_boxsets(session, server_id, dead)
-            elif _top_group_from_id(parent_id):
-                raw_items = _top_group_boxsets(session, server_id, dead, _top_group_from_id(parent_id))
-            else:
-                return None
-            ckey = _container_key_for_parent(parent_id)
-            if ckey:
-                # 自定义片单设了归属后，同时在这个合集里显示（仍保留在我的片单）
-                seen_ids = {str(it["Id"]) for it in raw_items}
-                for it in _custom_boxsets(session, server_id, dead, parent_id, container_key=ckey):
-                    if str(it["Id"]) not in seen_ids:
-                        raw_items.append(it)
-            if ckey:
-                vcfg = get_emby_views_settings(session)
-                ss = (vcfg.get("sublist_settings") or {}).get(ckey) or {}
-                items = _apply_sublist_prefs(
-                    raw_items,
-                    list(ss.get("order") or []),
-                    set(ss.get("hidden") or []),
-                    include_hidden=include_hidden,
+        if hit and now - hit[0] < _ROOT_BOXSETS_STALE:
+            return [dict(it) for it in hit[1 if include_hidden else 2]]
+        with _root_boxsets_lock:
+            generation = _root_boxsets_generation
+        items = _compute_root_boxsets_all(session, server_id, dead, parent_id)
+        if items is None:
+            return None
+        visible = _derive_visible_boxsets(session, parent_id, items)
+        with _root_boxsets_lock:
+            if generation == _root_boxsets_generation:
+                _root_boxsets_cache[cache_key] = (
+                    time.time(),
+                    [dict(it) for it in items],
+                    [dict(it) for it in visible],
                 )
-                # v2.4.42：午夜「最近添加」是新子片单、不在已存编排里会被排到最后；
-                # 未被手动编排过时固定放合集首位，手动排过后尊重编排。
-                _recent_ids = {f"{MID_TIER_PREFIX}recent"} | {
-                    _top_region_id(g, "recent") for g in TOP_REGION_DEFS}
-                _pin = [i for i in _recent_ids if i not in list(ss.get("order") or [])]
-                if _pin:
-                    items = sorted(items, key=lambda it: 0 if str(it["Id"]) in _pin else 1)
-            else:
-                items = raw_items
-        if not include_hidden:
-            # v2.3.80：升主项在仍显示的母合集内自动隐藏（播放器子片单/计数/Web 预览同口径）；
-            # include_hidden 的映射编排与升主解析不受影响，撤回后恢复。
-            _vcfg = get_emby_views_settings(session)
-            items = _hide_promoted_in_parent(
-                items,
-                _vcfg.get("promoted_boxsets") or [],
-                _promoted_parent_displayed(parent_id, _vcfg),
-            )
-        _root_boxsets_cache[cache_key] = (_time.time(), [dict(it) for it in items])
-        return items
+        return [dict(it) for it in (items if include_hidden else visible)]
 
 
 def _root_boxsets_all_my(session, server_id: str, dead: set) -> List[Dict[str, Any]]:
@@ -3091,7 +3344,7 @@ def _root_boxsets_all_for_container(session, server_id: str, dead: set, containe
 # （待观看/观看中/观看历史/百看不厌均为午夜子集口径），其升主项同理须显示，
 # 且母一级隐藏不连带升主项（升主正是为了独立显示）。订阅中心/大类等
 # 非午夜母级的升主项仍隔离。设置页（routes）与播放器 Views 共用此口径。
-PROMOTED_MIDNIGHT_PARENTS = ("追看", "我的", "午夜剧场")
+PROMOTED_MIDNIGHT_PARENTS = ("追看", "我的", "订阅中心", "午夜剧场")
 
 
 def _promoted_in_midnight(parent: str) -> bool:
@@ -3143,7 +3396,7 @@ def _promoted_boxset_map(session, server_id: str, dead: set, promoted_ids) -> Di
                 _assigned = _assign_labels.get(_assignments.get(iid) or "")
                 if _assigned:
                     parent = _assigned
-                elif str(it.get("Name") or "").startswith(("午夜 · ", EROTIC_COLLECTION_PREFIX)):
+                elif str(it.get("Name") or "").startswith("午夜 · ") or _is_midnight_collection_name(str(it.get("Name") or "")):
                     parent = "午夜剧场"
                 item["_promoted_parent"] = parent
                 out[iid] = item
@@ -3187,11 +3440,15 @@ def _parent_work_ids(session, dead: set, parent_id: str) -> Optional[List[uuid.U
     if parent_id == RATING_ID:
         return _rated_work_ids(session, dead)
     if parent_id == SUB_TODAY_ID:
-        return _calendar_work_ids(SUB_TODAY_ID)
+        return _calendar_work_ids(SUB_TODAY_ID, session)
     if parent_id == CAL_ROOT_ID:
         # 播出日历平铺按下一集播出日期先后排（哥哥 2026-12-16 定）；今日播出按今天算，无日期垫底
         cal = _calendar_data()
         rows = [r for lst in (cal.get("days") or []) for r in lst]
+        _cal_allowed = {wid.hex for wid in _filter_sub_ids_by_mode(
+            session, [r.get("work_id") for r in rows])}
+        rows = [r for r in rows
+                if str(r.get("work_id") or "").replace("-", "") in _cal_allowed]
         rows.sort(key=lambda r: (r.get("next_date") or ((cal.get("date") or "9999-99-99") if r.get("is_today") else "9999-99-99"),
                                  r.get("title") or ""))
         out = []
@@ -3226,7 +3483,7 @@ def _parent_work_ids(session, dead: set, parent_id: str) -> Optional[List[uuid.U
     if parent_id == SUB_ROOT_ID:
         # 订阅中心切为「平铺大类」模式时直接返回全部订阅作品
         out = []
-        for hex_id in _sub_groups().get("all") or []:
+        for hex_id in _sub_groups(session).get("all") or []:
             wid = _parse_uuid_hex(hex_id)
             if wid:
                 out.append(wid)
@@ -3253,17 +3510,19 @@ def _parent_work_ids(session, dead: set, parent_id: str) -> Optional[List[uuid.U
         cid = _parse_uuid_hex(parent_id[len(COL_PREFIX):])
         if not cid:
             return []
-        return list(session.scalars(
+        _ids = list(session.scalars(
             select(CollectionItem.work_id)
             .where(CollectionItem.collection_id == cid)
             .order_by(asc(CollectionItem.sort_order), asc(CollectionItem.created_at))
         ).all())
+        return _filter_ids_by_mode(session, _ids)
     if parent_id.startswith(USER_SMART_PREFIX):
         sp_id = parent_id[len(USER_SMART_PREFIX):]
         sp = next((x for x in get_smart_playlists(session) if str(x.get("id") or "") == sp_id), None)
         if not sp:
             return []
-        return [w.work_id for w in _eval_user_smart_playlist(session, dead, sp.get("rule") or {})]
+        return [w.work_id for w in _eval_user_smart_playlist(session, dead, sp.get("rule") or {})
+                if _mode_allows_work(w, session)]
     if parent_id.startswith(MID_TIER_PREFIX):
         tier = parent_id[len(MID_TIER_PREFIX):]
         if tier == "recent":
@@ -3281,7 +3540,7 @@ def _parent_work_ids(session, dead: set, parent_id: str) -> Optional[List[uuid.U
     if parent_id.startswith(SUB_GROUP_PREFIX):
         key = parent_id[len(SUB_GROUP_PREFIX):]
         out = []
-        for hex_id in _sub_groups().get(key) or []:
+        for hex_id in _sub_groups(session).get(key) or []:
             wid = _parse_uuid_hex(hex_id)
             if wid:
                 out.append(wid)
@@ -3502,8 +3761,16 @@ def _query_works(
     limit: int = 50,
 ):
     dead = _active_tombstone_work_ids(session)
-    stmt = _mode_filter_stmt(
-        select(Work).where(Work.merged_into_work_id.is_(None)), session)
+    # v2.5.9：成员已按来源标记/三档算好的父级不再叠加大类过滤，
+    # 否则常规标记的午夜大类订阅、午夜收藏/评分/历史等会被二次误伤。
+    _scoped_parent = parent_id in (
+        SUB_ROOT_ID, SUB_TODAY_ID, CAL_ROOT_ID, HISTORY_ID, FAV_ROOT_ID,
+        TRACK_ROOT_ID, MINE_ROOT_ID, RATING_ID, REWATCH_ID,
+        WATCHLIST_ID, WATCHING_ID,
+    ) or parent_id.startswith((SUB_GROUP_PREFIX, CAL_DAY_PREFIX)) \
+        or parent_id in (f"{DYN_PREFIX}favorites", f"{DYN_PREFIX}rewatch")
+    _base_stmt = select(Work).where(Work.merged_into_work_id.is_(None))
+    stmt = _base_stmt if _scoped_parent else _mode_filter_stmt(_base_stmt, session)
     if dead:
         stmt = stmt.where(Work.work_id.not_in(dead))
 
@@ -3534,7 +3801,7 @@ def _query_works(
         elif parent_id == REWATCH_ID:
             stmt = stmt.where(*_rewatch_cond(session))
         elif parent_id == SUB_TODAY_ID or parent_id.startswith(CAL_DAY_PREFIX):
-            cal_ids = _calendar_work_ids(parent_id)
+            cal_ids = _calendar_work_ids(parent_id, session)
             if not cal_ids:
                 return [], 0
             col_rank_map = {wid: i for i, wid in enumerate(cal_ids)}
@@ -3810,7 +4077,7 @@ def list_items(
     elif inc_low in ("boxset", "playlist") and not ParentId:
         _root_id = COL_ROOT_ID
     if _root_id and _strict_mode() == "midnight_only" and _root_id not in (
-            TRACK_ROOT_ID, MINE_ROOT_ID, _cat_id("午夜剧场")):
+            TRACK_ROOT_ID, MINE_ROOT_ID, SUB_ROOT_ID, _cat_id("午夜剧场")):
         return {"Items": [], "TotalRecordCount": 0, "StartIndex": 0}
     if _root_id and _strict_mode() == "living_room" and _root_id == _cat_id("午夜剧场"):
         return {"Items": [], "TotalRecordCount": 0, "StartIndex": 0}
@@ -4061,26 +4328,26 @@ def get_item_detail(item_id: str, user_id: str = EMBY_USER_ID):
             # 详情封面跟当前位置走：已升主按一级横版，退回二级按竖版
             return "primary" if str(iid) in _promoted_set else ""
         vms = get_virtual_media_source_enabled(s)
-        _sm = _strict_mode()
+        # 旧地址跟随当前模式，片单详情同样隔离，不能只认三地址覆盖。
+        _sm = _effective_midnight_mode(s)
         if _sm == "living_room" and (
                 item_id == _cat_id("午夜剧场")
                 or item_id.startswith((MID_REGION_PREFIX, MID_TIER_PREFIX))):
             raise HTTPException(status_code=404, detail="item not found")
         # 观看历史在午夜是午夜子集（追看内本就显示），升主后详情须可达，不拦截
         if _sm == "midnight_only" and item_id in (
-                SUB_TODAY_ID, CAL_ROOT_ID, COL_ROOT_ID, FAV_ROOT_ID,
-                SUB_ROOT_ID, TV_ENT_ROOT_ID, RATING_ID) or (
+                COL_ROOT_ID, TV_ENT_ROOT_ID) or (
                 _sm == "midnight_only" and item_id.startswith((
-                    CAL_DAY_PREFIX, SUB_GROUP_PREFIX, TV_ENT_PREFIX, FINE_VIEW_PREFIX,
+                    TV_ENT_PREFIX, FINE_VIEW_PREFIX,
                     CN_MOVIE_SUB_PREFIX, FOR_MOVIE_SUB_PREFIX, TOP_REGION_PREFIX))):
             raise HTTPException(status_code=404, detail="item not found")
-        if _sm and item_id.startswith((COL_PREFIX, USER_SMART_PREFIX)):
+        if _sm != "normal" and item_id.startswith((COL_PREFIX, USER_SMART_PREFIX)):
             _allowed_bs = {it["Id"] for it in _my_boxsets(
                 s, sid, _active_tombstone_work_ids(s), include_hidden=True)}
             if item_id not in _allowed_bs:
                 raise HTTPException(status_code=404, detail="item not found")
         if item_id == SUB_TODAY_ID:
-            return _view_dto("今日更新", len(_calendar_work_ids(SUB_TODAY_ID)), sid, custom_id=SUB_TODAY_ID, ctype="mixed", level=_lvl(SUB_TODAY_ID))
+            return _view_dto("今日更新", len(_calendar_work_ids(SUB_TODAY_ID, s)), sid, custom_id=SUB_TODAY_ID, ctype="mixed", level=_lvl(SUB_TODAY_ID))
         if item_id == CAL_ROOT_ID:
             return _view_dto("播出日历", len(_root_boxsets(s, sid, _active_tombstone_work_ids(s), CAL_ROOT_ID) or []),
                              sid, custom_id=CAL_ROOT_ID, ctype="boxsets", level=_lvl(CAL_ROOT_ID))
@@ -4129,7 +4396,7 @@ def get_item_detail(item_id: str, user_id: str = EMBY_USER_ID):
                 return _retag_dto_level(dyn_bs, "primary") if _lvl(item_id) else dyn_bs
             raise HTTPException(status_code=404, detail="sublist not found")
         top_grp = _top_group_from_id(item_id)
-        if top_grp and _strict_mode() == "midnight_only" and top_grp != "午夜剧场":
+        if top_grp and _sm == "midnight_only" and top_grp != "午夜剧场":
             raise HTTPException(status_code=404, detail="item not found")
         if top_grp:
             _dead = _active_tombstone_work_ids(s)
@@ -4360,14 +4627,25 @@ def list_item_images(item_id: str, level: str = Query(default="")):
 @router.get("/emby/Items/{item_id}/Images/{image_type}")
 @router.get("/Items/{item_id}/Images/{image_type}/{index}")
 @router.get("/emby/Items/{item_id}/Images/{image_type}/{index}")
-def get_item_image(item_id: str, image_type: str, index: int = 0, raw: int = Query(default=0),
+def get_item_image(request: Request, item_id: str, image_type: str, index: int = 0, raw: int = Query(default=0),
                    level: str = Query(default=""), tag: str = Query(default="")):
     # 层级跟当前位置走：显式 level（Web 预览/一键生成）> 播放器回传的
     # ImageTag 前缀（主映射 vl1- / 合集内 vl2-）> 当前升主状态 > 固有位置。
     # 不由 Primary/Backdrop 请求类型决定方向。
-    if _strict_mode():
+    # SEC-04（v2.5.21）：可信网段本身不等于已登录（超管设了密码时
+    # 局域网未登录也不得看个人封面）；未授权只允许非个人作品海报。
+    _authed = bool(request.scope.get("vl_auth_ok")
+                   or request.scope.get("vl_trusted_super_available"))
+    if not _authed:
+        _personal = item_id in (HISTORY_ID, FAV_ROOT_ID, RATING_ID, WATCHLIST_ID,
+                                WATCHING_ID, MINE_ROOT_ID, TRACK_ROOT_ID, COL_ROOT_ID,
+                                SUB_ROOT_ID, TV_ENT_ROOT_ID) or str(item_id).startswith(
+            (COL_PREFIX, USER_SMART_PREFIX, SMART_COL_PREFIX, DYN_PREFIX))
+        if _personal:
+            raise HTTPException(status_code=404, detail="image not found")
+    if _strict_mode() or not _authed:
         with Session() as _s_img:
-            _assert_mode_allows_item(_s_img, item_id)
+            _assert_mode_allows_item(_s_img, item_id, force=not _authed)
     raw_id = item_id
     if raw_id.startswith(SEASON_PREFIX):
         raw_id = raw_id[len(SEASON_PREFIX) :].rsplit("_", 1)[0]
@@ -4377,7 +4655,7 @@ def get_item_image(item_id: str, image_type: str, index: int = 0, raw: int = Que
     else:
         with Session() as _s_lv:
             _lv = _position_level(_s_lv, raw_id, level=level, tag=tag)
-    _custom = load_custom_cover(_cover_mode(), raw_id, image_type, level=_lv)
+    _custom = load_custom_cover(_cover_mode(), raw_id, image_type, level=_lv) if _authed else None
     if _custom:
         _data, _ctype, _tag = _custom
         return Response(content=_data, media_type=_ctype,
@@ -4477,9 +4755,10 @@ def get_item_image(item_id: str, image_type: str, index: int = 0, raw: int = Que
                         wid = _parse_uuid_hex(str(r.get("work_id") or ""))
                         if wid:
                             ids.append(wid)
+                ids = _filter_sub_ids_by_mode(s, ids)
                 label = "播出日历"
             else:
-                ids = _calendar_work_ids(raw_id)
+                ids = _calendar_work_ids(raw_id, s)
                 label = "今日更新" if raw_id == SUB_TODAY_ID else next(
                     (bs["Name"] for bs in _calendar_boxsets(get_server_id(s)) if bs["Id"] == raw_id), "播出日历")
             sample_works = [w_obj for wid in ids[:8] if (w_obj := s.get(Work, wid)) is not None]
@@ -4636,26 +4915,29 @@ async def upload_item_image(item_id: str, image_type: str, request: Request, lev
     raw = await request.body()
     if len(raw) > 28 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="image too large")
-    body = raw.strip()
-    if body[:3] == b"\xff\xd8\xff" or body[:8] == b"\x89PNG\r\n\x1a\n" \
-            or body[:6] in (b"GIF87a", b"GIF89a") or body[:4] == b"RIFF":
-        data = body
-    else:
+    def _upload_sync():
+        body = raw.strip()
+        if body[:3] == b"\xff\xd8\xff" or body[:8] == b"\x89PNG\r\n\x1a\n" \
+                or body[:6] in (b"GIF87a", b"GIF89a") or body[:4] == b"RIFF":
+            data = body
+        else:
+            try:
+                data = base64.b64decode(body, validate=False)
+            except (binascii.Error, ValueError):
+                raise HTTPException(status_code=400, detail="invalid base64 image")
+        with Session() as s:
+            if _strict_mode():
+                _assert_mode_allows_item(s, item_id)
+            if not _cover_target_known(s, item_id):
+                raise HTTPException(status_code=404, detail="item not found")
+            _lv = _position_level(s, item_id, level=level)
+        scope = _users.cover_scope(get_emby_mode_override() or "shared")
         try:
-            data = base64.b64decode(body, validate=False)
-        except (binascii.Error, ValueError):
-            raise HTTPException(status_code=400, detail="invalid base64 image")
-    with Session() as s:
-        if _strict_mode():
-            _assert_mode_allows_item(s, item_id)
-        if not _cover_target_known(s, item_id):
-            raise HTTPException(status_code=404, detail="item not found")
-        _lv = _position_level(s, item_id, level=level)
-    scope = _users.cover_scope(get_emby_mode_override() or "shared")
-    try:
-        tag = save_custom_cover(scope, item_id, image_type, data, level=_lv)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+            tag = save_custom_cover(scope, item_id, image_type, data, level=_lv)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return tag
+    tag = await run_in_threadpool(_upload_sync)
     return Response(status_code=204, headers={"ETag": tag})
 
 
@@ -5030,24 +5312,26 @@ async def update_item_userdata(user_id: str, item_id: str, request: Request):
         body = await request.json()
     except Exception:
         body = {}
-    res: Dict[str, Any] = {}
-    if "IsFavorite" in body:
-        res = _set_favorite(item_id, bool(body["IsFavorite"]))
-    if "Played" in body:
-        res = _set_played(item_id, bool(body["Played"]))
-    if not res:
-        res = {"PlaybackPositionTicks": 0, "PlayCount": 0, "IsFavorite": False, "Played": False, "Key": item_id}
-    return res
+    def _userdata_sync():
+        res: Dict[str, Any] = {}
+        if "IsFavorite" in body:
+            res = _set_favorite(item_id, bool(body["IsFavorite"]))
+        if "Played" in body:
+            res = _set_played(item_id, bool(body["Played"]))
+        if not res:
+            res = {"PlaybackPositionTicks": 0, "PlayCount": 0, "IsFavorite": False, "Played": False, "Key": item_id}
+        return res
+    return await run_in_threadpool(_userdata_sync)
 
 
-@router.post("/Sessions/Playing")
-@router.post("/emby/Sessions/Playing")
-@router.post("/Sessions/Playing/Progress")
-@router.post("/emby/Sessions/Playing/Progress")
-@router.post("/Sessions/Playing/Stopped")
-@router.post("/emby/Sessions/Playing/Stopped")
-@router.post("/Sessions/Playing/Ping")
-@router.post("/emby/Sessions/Playing/Ping")
+@router.post("/Sessions/Playing", dependencies=[Depends(require_emby_auth)])
+@router.post("/emby/Sessions/Playing", dependencies=[Depends(require_emby_auth)])
+@router.post("/Sessions/Playing/Progress", dependencies=[Depends(require_emby_auth)])
+@router.post("/emby/Sessions/Playing/Progress", dependencies=[Depends(require_emby_auth)])
+@router.post("/Sessions/Playing/Stopped", dependencies=[Depends(require_emby_auth)])
+@router.post("/emby/Sessions/Playing/Stopped", dependencies=[Depends(require_emby_auth)])
+@router.post("/Sessions/Playing/Ping", dependencies=[Depends(require_emby_auth)])
+@router.post("/emby/Sessions/Playing/Ping", dependencies=[Depends(require_emby_auth)])
 async def session_playing(request: Request):
     """接管播放器播放进度汇报：自动记录断点（供 Resume 恢复），播超 90% 自动标已看。
     SenPlayer/Infuse 上报格式不一（空体/表单/字符串数字）一律 204 不报错。"""
@@ -5060,141 +5344,143 @@ async def session_playing(request: Request):
         body = {}
     if not body:
         body = dict(request.query_params)
-    item_id = str(body.get("ItemId") or body.get("itemId") or "").strip()
-    try:
-        pos = int(float(body.get("PositionTicks") or 0))
-    except Exception:
-        pos = 0
-    if not item_id or pos <= 0:
-        return Response(status_code=204)
-    now = utcnow()
-    if not _users.is_admin():
+    def _playing_sync():
+        item_id = str(body.get("ItemId") or body.get("itemId") or "").strip()
+        try:
+            pos = int(float(body.get("PositionTicks") or 0))
+        except Exception:
+            pos = 0
+        if not item_id or pos <= 0:
+            return Response(status_code=204)
+        now = utcnow()
+        if not _users.is_admin():
+            with Session() as s:
+                try:
+                    _assert_mode_allows_item(s, item_id)
+                except HTTPException:
+                    return Response(status_code=204)
+                ep = None
+                wid = None
+                if item_id.startswith(EP_PREFIX):
+                    eid = _parse_uuid_hex(item_id[len(EP_PREFIX):])
+                    ep = s.get(Episode, eid) if eid else None
+                else:
+                    wid = _parse_uuid_hex(item_id)
+                    w0 = s.get(Work, wid) if wid else None
+                    if w0 and w0.media_type == "movie":
+                        rt = int((w0.meta_json or {}).get("runtime_ticks") or 0)
+                        st = _users.get_work_state(s, wid)
+                        if rt > 0 and pos >= int(rt * 0.9):
+                            st.is_played = True
+                            st.playback_position_ticks = 0
+                            lp = st.last_played_at
+                            if lp is not None and lp.tzinfo is None:
+                                lp = lp.replace(tzinfo=now.tzinfo)
+                            if not lp or (now - lp).total_seconds() > 600:
+                                st.rewatch_count = int(st.rewatch_count or 0) + 1
+                            clear_want_favorite_on_finished(s, w0)
+                        else:
+                            st.playback_position_ticks = pos
+                        st.last_played_at = now
+                        s.commit()
+                        _wq_ok = refresh_watch_queue_entry(s, wid)
+                        invalidate_light_caches(wid, {}, watch_queue=not _wq_ok)
+                        return Response(status_code=204)
+                    if not w0 and wid:
+                        ep = s.get(Episode, wid)
+                if ep:
+                    rt = int((ep.meta_json or {}).get("runtime_ticks") or 0)
+                    es = _users.get_episode_state(s, ep.episode_id)
+                    if rt > 0 and pos >= int(rt * 0.9):
+                        es.is_played = True
+                        es.playback_position_ticks = 0
+                    else:
+                        es.playback_position_ticks = pos
+                    es.last_played_at = now
+                    s.commit()
+                    _wq_ok = refresh_watch_queue_entry(s, ep.work_id)
+                    invalidate_light_caches(ep.work_id, {}, watch_queue=not _wq_ok)
+            return Response(status_code=204)
         with Session() as s:
             try:
                 _assert_mode_allows_item(s, item_id)
             except HTTPException:
                 return Response(status_code=204)
-            ep = None
-            wid = None
             if item_id.startswith(EP_PREFIX):
-                eid = _parse_uuid_hex(item_id[len(EP_PREFIX):])
+                eid = _parse_uuid_hex(item_id[len(EP_PREFIX) :])
                 ep = s.get(Episode, eid) if eid else None
-            else:
-                wid = _parse_uuid_hex(item_id)
-                w0 = s.get(Work, wid) if wid else None
-                if w0 and w0.media_type == "movie":
-                    rt = int((w0.meta_json or {}).get("runtime_ticks") or 0)
-                    st = _users.get_work_state(s, wid)
-                    if rt > 0 and pos >= int(rt * 0.9):
-                        st.is_played = True
-                        st.playback_position_ticks = 0
-                        lp = st.last_played_at
-                        if lp is not None and lp.tzinfo is None:
-                            lp = lp.replace(tzinfo=now.tzinfo)
-                        if not lp or (now - lp).total_seconds() > 600:
-                            st.rewatch_count = int(st.rewatch_count or 0) + 1
-                        clear_want_favorite_on_finished(s, w0)
-                    else:
-                        st.playback_position_ticks = pos
-                    st.last_played_at = now
-                    s.commit()
-                    _wq_ok = refresh_watch_queue_entry(s, wid)
-                    invalidate_light_caches(wid, {}, watch_queue=not _wq_ok)
-                    return Response(status_code=204)
-                if not w0 and wid:
-                    ep = s.get(Episode, wid)
-            if ep:
-                rt = int((ep.meta_json or {}).get("runtime_ticks") or 0)
-                es = _users.get_episode_state(s, ep.episode_id)
-                if rt > 0 and pos >= int(rt * 0.9):
-                    es.is_played = True
-                    es.playback_position_ticks = 0
-                else:
-                    es.playback_position_ticks = pos
-                es.last_played_at = now
-                s.commit()
-                _wq_ok = refresh_watch_queue_entry(s, ep.work_id)
-                invalidate_light_caches(ep.work_id, {}, watch_queue=not _wq_ok)
-        return Response(status_code=204)
-    with Session() as s:
-        try:
-            _assert_mode_allows_item(s, item_id)
-        except HTTPException:
-            return Response(status_code=204)
-        if item_id.startswith(EP_PREFIX):
-            eid = _parse_uuid_hex(item_id[len(EP_PREFIX) :])
-            ep = s.get(Episode, eid) if eid else None
-            if ep:
-                rt = int((ep.meta_json or {}).get("runtime_ticks") or 0)
-                if rt > 0 and pos >= int(rt * 0.9):
-                    ep.is_played = True
-                    ep.playback_position_ticks = 0
-                    w_parent = s.get(Work, ep.work_id)
-                    if w_parent:
-                        _sync_series_played_from_episodes(s, w_parent, now)
-                    ep.last_played_at = now
-                    s.commit()
-                    if w_parent:
-                        patch_work_snapshot(w_parent.work_id,
-                                            {"is_played": bool(w_parent.is_played),
-                                             "last_played_at": w_parent.last_played_at})
-                    _wq_ok = refresh_watch_queue_entry(s, ep.work_id)
-                    invalidate_light_caches(ep.work_id, {}, watch_queue=not _wq_ok)
-                    push_trakt_watched_async(ep.work_id, ep.episode_id)
-                else:
-                    ep.playback_position_ticks = pos
-                    ep.last_played_at = now
-                    s.commit()
-        else:
-            wid = _parse_uuid_hex(item_id)
-            w = s.get(Work, wid) if wid else None
-            if w and w.media_type == "movie":
-                rt = int((w.meta_json or {}).get("runtime_ticks") or 0)
-                if rt > 0 and pos >= int(rt * 0.9):
-                    w.is_played = True
-                    w.playback_position_ticks = 0
-                    # 距离上次计次超过 10 分钟才累计观看频次，避免进度条连续回调重复 +1
-                    lp = w.last_played_at
-                    if lp is not None and lp.tzinfo is None:
-                        lp = lp.replace(tzinfo=now.tzinfo)
-                    if not lp or (now - lp).total_seconds() > 600:
-                        w.rewatch_count = int(w.rewatch_count or 0) + 1
-                    s.merge(WatchState(work_id=wid, status="watched", progress_seconds=0))
-                    w.last_played_at = now
-                    clear_want_favorite_on_finished(s, w)
-                    s.commit()
-                    clear_root_boxsets_cache()
-                    patch_work_snapshot(wid, {"is_played": True,
-                                              "is_favorite": bool(w.is_favorite),
-                                              "last_played_at": now,
-                                              "playback_position_ticks": 0,
-                                              "rewatch_count": int(w.rewatch_count or 0)})
-                    _wq_ok = refresh_watch_queue_entry(s, wid)
-                    invalidate_light_caches(wid, {}, watch_queue=not _wq_ok)
-                    push_trakt_watched_async(wid)
-                else:
-                    w.playback_position_ticks = pos
-                    s.merge(WatchState(work_id=wid, status="watching", progress_seconds=pos // 10_000_000))
-                    w.last_played_at = now
-                    s.commit()
-            elif not w and wid:
-                ep = s.get(Episode, wid)
                 if ep:
                     rt = int((ep.meta_json or {}).get("runtime_ticks") or 0)
                     if rt > 0 and pos >= int(rt * 0.9):
                         ep.is_played = True
                         ep.playback_position_ticks = 0
+                        w_parent = s.get(Work, ep.work_id)
+                        if w_parent:
+                            _sync_series_played_from_episodes(s, w_parent, now)
+                        ep.last_played_at = now
+                        s.commit()
+                        if w_parent:
+                            patch_work_snapshot(w_parent.work_id,
+                                                {"is_played": bool(w_parent.is_played),
+                                                 "last_played_at": w_parent.last_played_at})
+                        _wq_ok = refresh_watch_queue_entry(s, ep.work_id)
+                        invalidate_light_caches(ep.work_id, {}, watch_queue=not _wq_ok)
+                        push_trakt_watched_async(ep.work_id, ep.episode_id)
                     else:
                         ep.playback_position_ticks = pos
-                    ep.last_played_at = now
-                    s.commit()
-    return Response(status_code=204)
+                        ep.last_played_at = now
+                        s.commit()
+            else:
+                wid = _parse_uuid_hex(item_id)
+                w = s.get(Work, wid) if wid else None
+                if w and w.media_type == "movie":
+                    rt = int((w.meta_json or {}).get("runtime_ticks") or 0)
+                    if rt > 0 and pos >= int(rt * 0.9):
+                        w.is_played = True
+                        w.playback_position_ticks = 0
+                        # 距离上次计次超过 10 分钟才累计观看频次，避免进度条连续回调重复 +1
+                        lp = w.last_played_at
+                        if lp is not None and lp.tzinfo is None:
+                            lp = lp.replace(tzinfo=now.tzinfo)
+                        if not lp or (now - lp).total_seconds() > 600:
+                            w.rewatch_count = int(w.rewatch_count or 0) + 1
+                        s.merge(WatchState(work_id=wid, status="watched", progress_seconds=0))
+                        w.last_played_at = now
+                        clear_want_favorite_on_finished(s, w)
+                        s.commit()
+                        clear_root_boxsets_cache()
+                        patch_work_snapshot(wid, {"is_played": True,
+                                                  "is_favorite": bool(w.is_favorite),
+                                                  "last_played_at": now,
+                                                  "playback_position_ticks": 0,
+                                                  "rewatch_count": int(w.rewatch_count or 0)})
+                        _wq_ok = refresh_watch_queue_entry(s, wid)
+                        invalidate_light_caches(wid, {}, watch_queue=not _wq_ok)
+                        push_trakt_watched_async(wid)
+                    else:
+                        w.playback_position_ticks = pos
+                        s.merge(WatchState(work_id=wid, status="watching", progress_seconds=pos // 10_000_000))
+                        w.last_played_at = now
+                        s.commit()
+                elif not w and wid:
+                    ep = s.get(Episode, wid)
+                    if ep:
+                        rt = int((ep.meta_json or {}).get("runtime_ticks") or 0)
+                        if rt > 0 and pos >= int(rt * 0.9):
+                            ep.is_played = True
+                            ep.playback_position_ticks = 0
+                        else:
+                            ep.playback_position_ticks = pos
+                        ep.last_played_at = now
+                        s.commit()
+        return Response(status_code=204)
+    return await run_in_threadpool(_playing_sync)
 
 
-@router.post("/Sessions/Capabilities/Full")
-@router.post("/emby/Sessions/Capabilities/Full")
-@router.post("/Sessions/Capabilities")
-@router.post("/emby/Sessions/Capabilities")
+@router.post("/Sessions/Capabilities/Full", dependencies=[Depends(require_emby_auth)])
+@router.post("/emby/Sessions/Capabilities/Full", dependencies=[Depends(require_emby_auth)])
+@router.post("/Sessions/Capabilities", dependencies=[Depends(require_emby_auth)])
+@router.post("/emby/Sessions/Capabilities", dependencies=[Depends(require_emby_auth)])
 async def session_capabilities(request: Request):
     return Response(status_code=204)
 
@@ -5278,50 +5564,54 @@ async def playback_info(request: Request, item_id: str, user_id: str = EMBY_USER
     client_identity = parse_emby_client_identity(
         request.headers.get("x-emby-authorization") or request.headers.get("authorization") or ""
     )
-    media_sources: List[Dict[str, Any]] = []
-    jobs: Dict[str, Optional[Dict[str, Any]]] = {}
-    with Session() as s:
-        _assert_mode_allows_item(s, item_id)
-        vms = get_virtual_media_source_enabled(s)
-        ps = get_provider_settings(s)
-        resolved: List[Dict[str, Any]] = []
-        if ps.get("passthrough_302", True):
-            w, ep = _resolve_work_and_ep(s, item_id)
-            if w:
-                if ep is None and w.media_type == "tv":
-                    ep = _representative_episode(s, w)
-                try:
-                    resolved = resolve_streams_for_work(
-                        s, w, episode=ep, client_identity=client_identity, on_demand=True
-                    ).get("streams") or []
-                except Exception:
-                    resolved = []
-                if resolved:
-                    media_sources = build_emby_media_sources(item_id, resolved)
-                    for st in resolved[:5]:
-                        jobs[str(st.get("stream_key"))] = prepare_transcode_job(s, st)
-        if not media_sources and vms:
-            w2, ep2 = _resolve_work_and_ep(s, item_id)
-            if w2 and ep2:
-                local = _local_media_sources(s, w2, ep2)
-                media_sources = local or _virtual_media_sources(
-                    item_id, ep2.title or w2.canonical_title, ep2.best_quality or w2.best_quality or "",
-                    display=f"[暂无可用线路] {w2.canonical_title} S{ep2.season_number:02d}E{ep2.episode_number:02d}",
-                    playable=False)
-            elif w2:
-                local = _local_media_sources(s, w2)
-                media_sources = local or _virtual_media_sources(item_id, w2.canonical_title, w2.best_quality or "")
-            else:
-                media_sources = _virtual_media_sources(item_id, "Virtual Library")
-            # 本地归档线路同样透传转码（本地服 302/HLS 都经虚拟服代理）
-            for ms in media_sources:
-                ms_id = str(ms.get("Id") or "")
-                if ms_id.startswith("local_"):
-                    rid = _parse_uuid_hex(ms_id[len("local_"):])
-                    rv = s.get(ResourceVersion, rid) if rid else None
-                    if rv:
-                        jobs[ms_id] = prepare_local_transcode_job(
-                            s, str(rv.source_id), rv.emby_item_id, rv.media_source_id)
+    def _prepare_sync():
+        media_sources: List[Dict[str, Any]] = []
+        jobs: Dict[str, Optional[Dict[str, Any]]] = {}
+        with Session() as s:
+            _assert_mode_allows_item(s, item_id)
+            vms = get_virtual_media_source_enabled(s)
+            ps = get_provider_settings(s)
+            resolved: List[Dict[str, Any]] = []
+            if ps.get("passthrough_302", True):
+                w, ep = _resolve_work_and_ep(s, item_id)
+                if w:
+                    if ep is None and w.media_type == "tv":
+                        ep = _representative_episode(s, w)
+                    try:
+                        resolved = resolve_streams_for_work(
+                            s, w, episode=ep, client_identity=client_identity, on_demand=True
+                        ).get("streams") or []
+                    except Exception:
+                        resolved = []
+                    if resolved:
+                        media_sources = build_emby_media_sources(item_id, resolved)
+                        for st in resolved[:5]:
+                            jobs[str(st.get("stream_key"))] = prepare_transcode_job(s, st)
+            if not media_sources and vms:
+                w2, ep2 = _resolve_work_and_ep(s, item_id)
+                if w2 and ep2:
+                    local = _local_media_sources(s, w2, ep2)
+                    media_sources = local or _virtual_media_sources(
+                        item_id, ep2.title or w2.canonical_title, ep2.best_quality or w2.best_quality or "",
+                        display=f"[暂无可用线路] {w2.canonical_title} S{ep2.season_number:02d}E{ep2.episode_number:02d}",
+                        playable=False)
+                elif w2:
+                    local = _local_media_sources(s, w2)
+                    media_sources = local or _virtual_media_sources(item_id, w2.canonical_title, w2.best_quality or "")
+                else:
+                    media_sources = _virtual_media_sources(item_id, "Virtual Library")
+                # 本地归档线路同样透传转码（本地服 302/HLS 都经虚拟服代理）
+                for ms in media_sources:
+                    ms_id = str(ms.get("Id") or "")
+                    if ms_id.startswith("local_"):
+                        rid = _parse_uuid_hex(ms_id[len("local_"):])
+                        rv = s.get(ResourceVersion, rid) if rid else None
+                        if rv:
+                            jobs[ms_id] = prepare_local_transcode_job(
+                                s, str(rv.source_id), rv.emby_item_id, rv.media_source_id)
+
+        return media_sources, jobs
+    media_sources, jobs = await run_in_threadpool(_prepare_sync)
 
     # 并行透传供源 PlaybackInfo 补真实转码能力/HLS（单条失败不影响直放）
     if enable_transcoding and jobs:
@@ -5551,12 +5841,12 @@ def _local_candidate_url(session, media_source_id: str) -> Optional[str]:
         session, str(rv.source_id), rv.emby_item_id, rv.media_source_id, rv.container or "mkv")
 
 
-@router.api_route("/Videos/{item_id}/stream", methods=["GET", "HEAD"])
-@router.api_route("/emby/Videos/{item_id}/stream", methods=["GET", "HEAD"])
-@router.api_route("/Videos/{item_id}/stream.{ext}", methods=["GET", "HEAD"])
-@router.api_route("/emby/Videos/{item_id}/stream.{ext}", methods=["GET", "HEAD"])
-@router.api_route("/Videos/{item_id}/original.{ext}", methods=["GET", "HEAD"])
-@router.api_route("/emby/Videos/{item_id}/original.{ext}", methods=["GET", "HEAD"])
+@router.api_route("/Videos/{item_id}/stream", methods=["GET", "HEAD"], dependencies=[Depends(require_emby_auth)])
+@router.api_route("/emby/Videos/{item_id}/stream", methods=["GET", "HEAD"], dependencies=[Depends(require_emby_auth)])
+@router.api_route("/Videos/{item_id}/stream.{ext}", methods=["GET", "HEAD"], dependencies=[Depends(require_emby_auth)])
+@router.api_route("/emby/Videos/{item_id}/stream.{ext}", methods=["GET", "HEAD"], dependencies=[Depends(require_emby_auth)])
+@router.api_route("/Videos/{item_id}/original.{ext}", methods=["GET", "HEAD"], dependencies=[Depends(require_emby_auth)])
+@router.api_route("/emby/Videos/{item_id}/original.{ext}", methods=["GET", "HEAD"], dependencies=[Depends(require_emby_auth)])
 async def video_stream(request: Request, item_id: str, ext: str = "mkv",
                        MediaSourceId: str = Query(default="")):
     """播放流入口：支持智能（局域网代理/远程302）/流式代理/302直连三模式，均内置四级缓存失效自愈闭环与真实设备透传。"""
@@ -5564,44 +5854,48 @@ async def video_stream(request: Request, item_id: str, ext: str = "mkv",
         request.headers.get("x-emby-authorization") or request.headers.get("authorization") or ""
     )
     req_host = (request.headers.get("host") or request.url.hostname or "").split(":", 1)[0].strip()
-    candidates: List[str] = []
-    cand_meta_by_url: Dict[str, Dict[str, Any]] = {}
-    fallback_302 = ""
-    work_ref: Optional[uuid.UUID] = None
-    ep_ref: Optional[uuid.UUID] = None
-    use_proxy = True
-    stream_network = "lan"
-    stream_mode = "smart"
-    with Session() as s:
-        _assert_mode_allows_item(s, item_id)
-        ps = get_provider_settings(s)
-        use_proxy, stream_network, stream_mode = _stream_transport_decision(ps, request)
-        local_url = _local_candidate_url(s, MediaSourceId)
-        if local_url:
-            candidates.append(local_url)
-        w, ep = _resolve_work_and_ep(s, item_id)
-        if w:
-            work_ref = w.work_id
-            if ep is None and w.media_type == "tv":
-                ep = _representative_episode(s, w)
-            if ep:
-                ep_ref = ep.episode_id
-            if use_proxy:
-                for _key, url, _meta in ordered_stream_candidates(
-                        s, w, preferred_stream_key=MediaSourceId, episode=ep, client_identity=client_identity):
-                    if url not in candidates:
-                        candidates.append(url)
-                        cand_meta_by_url[url] = _meta
-            else:
-                fallback_302 = pick_healthy_stream_url(
-                    s, w, preferred_stream_key=MediaSourceId, episode=ep,
-                    client_identity=client_identity, req_host=req_host) or ""
-        elif MediaSourceId:
-            meta = lookup_stream_meta(MediaSourceId)
-            url = str(meta.get("proxy_url") or lookup_stream_url(MediaSourceId) or "")
-            if url:
-                candidates.append(url)
-                cand_meta_by_url[url] = meta
+    def _candidates_sync():
+        candidates: List[str] = []
+        cand_meta_by_url: Dict[str, Dict[str, Any]] = {}
+        fallback_302 = ""
+        work_ref: Optional[uuid.UUID] = None
+        ep_ref: Optional[uuid.UUID] = None
+        use_proxy = True
+        stream_network = "lan"
+        stream_mode = "smart"
+        with Session() as s:
+            _assert_mode_allows_item(s, item_id)
+            ps = get_provider_settings(s)
+            use_proxy, stream_network, stream_mode = _stream_transport_decision(ps, request)
+            local_url = _local_candidate_url(s, MediaSourceId)
+            if local_url:
+                candidates.append(local_url)
+            w, ep = _resolve_work_and_ep(s, item_id)
+            if w:
+                work_ref = w.work_id
+                if ep is None and w.media_type == "tv":
+                    ep = _representative_episode(s, w)
+                if ep:
+                    ep_ref = ep.episode_id
+                if use_proxy:
+                    for _key, url, _meta in ordered_stream_candidates(
+                            s, w, preferred_stream_key=MediaSourceId, episode=ep, client_identity=client_identity):
+                        if url not in candidates:
+                            candidates.append(url)
+                            cand_meta_by_url[url] = _meta
+                else:
+                    fallback_302 = pick_healthy_stream_url(
+                        s, w, preferred_stream_key=MediaSourceId, episode=ep,
+                        client_identity=client_identity, req_host=req_host) or ""
+            elif MediaSourceId:
+                meta = lookup_stream_meta(MediaSourceId)
+                url = str(meta.get("proxy_url") or lookup_stream_url(MediaSourceId) or "")
+                if url:
+                    candidates.append(url)
+                    cand_meta_by_url[url] = meta
+        return candidates, cand_meta_by_url, fallback_302, work_ref, ep_ref, use_proxy, stream_network, stream_mode
+    (candidates, cand_meta_by_url, fallback_302, work_ref, ep_ref,
+     use_proxy, stream_network, stream_mode) = await run_in_threadpool(_candidates_sync)
     if not use_proxy:
         target_url = fallback_302 or (candidates[0] if candidates else "")
         if not target_url:
@@ -5614,7 +5908,11 @@ async def video_stream(request: Request, item_id: str, ext: str = "mkv",
         if _parts.hostname in ("host.docker.internal", "localhost", "127.0.0.1") and req_host:
             _netloc = req_host + (f":{_parts.port}" if _parts.port else "")
             target_url = urllib.parse.urlunparse(_parts._replace(netloc=_netloc))
-        resp = RedirectResponse(url=target_url, status_code=302)
+        # v2.5.23：302 保留但不暴露供源 token——含凭据直链换不透明代理键
+        from ..services.stream_redirect import redirect_target as _redir_target
+        from ..db.session import EMBY_MODE_SLUGS as _SLUGS, get_emby_mode_override as _gmo
+        _loc = _redir_target(target_url, ext=ext, mode_slug=_SLUGS.get(_gmo() or ""))
+        resp = RedirectResponse(url=_loc, status_code=302)
         resp.headers["X-VL-Stream-Transport"] = "redirect_302"
         resp.headers["X-VL-Stream-Network"] = stream_network
         resp.headers["X-VL-Stream-Mode"] = stream_mode
@@ -5630,26 +5928,29 @@ async def video_stream(request: Request, item_id: str, ext: str = "mkv",
     except HTTPException as exc:
         # 第 3 级自愈（代理模式）：若缓存候选全部 404/410/5xx，自动实时全服重查一次并重试转发
         if work_ref and exc.status_code in (404, 410, 502, 503):
-            fresh_cands: List[str] = []
-            with Session() as s:
-                w2 = s.get(Work, work_ref)
-                ep2 = s.get(Episode, ep_ref) if ep_ref else None
-                if w2:
-                    for _k, url, _m in ordered_stream_candidates(
-                        s, w2, preferred_stream_key="", episode=ep2,
-                        client_identity=client_identity, force_refresh=True
-                    ):
-                        if url not in fresh_cands:
-                            fresh_cands.append(url)
+            def _fresh_sync():
+                fresh_cands: List[str] = []
+                with Session() as s:
+                    w2 = s.get(Work, work_ref)
+                    ep2 = s.get(Episode, ep_ref) if ep_ref else None
+                    if w2:
+                        for _k, url, _m in ordered_stream_candidates(
+                            s, w2, preferred_stream_key="", episode=ep2,
+                            client_identity=client_identity, force_refresh=True
+                        ):
+                            if url not in fresh_cands:
+                                fresh_cands.append(url)
+                return fresh_cands
+            fresh_cands = await run_in_threadpool(_fresh_sync)
             if fresh_cands:
                 return await _proxy_upstream(request, fresh_cands, filename=f"stream.{ext}")
         raise
 
 
-@router.api_route("/StreamProxy/{key}", methods=["GET", "HEAD"])
-@router.api_route("/emby/StreamProxy/{key}", methods=["GET", "HEAD"])
-@router.api_route("/StreamProxy/{key}/{filename}", methods=["GET", "HEAD"])
-@router.api_route("/emby/StreamProxy/{key}/{filename}", methods=["GET", "HEAD"])
+@router.api_route("/StreamProxy/{key}", methods=["GET", "HEAD"], dependencies=[Depends(require_emby_auth)])
+@router.api_route("/emby/StreamProxy/{key}", methods=["GET", "HEAD"], dependencies=[Depends(require_emby_auth)])
+@router.api_route("/StreamProxy/{key}/{filename}", methods=["GET", "HEAD"], dependencies=[Depends(require_emby_auth)])
+@router.api_route("/emby/StreamProxy/{key}/{filename}", methods=["GET", "HEAD"], dependencies=[Depends(require_emby_auth)])
 async def stream_proxy(request: Request, key: str, filename: str = ""):
     """不透明代理键入口：HLS 主清单/分片/外挂字幕统一经虚拟服转发。"""
     upstream = lookup_stream_url(key)
@@ -5659,32 +5960,35 @@ async def stream_proxy(request: Request, key: str, filename: str = ""):
 
 
 @router.api_route("/Videos/{item_id}/{media_source_id}/Subtitles/{index}/Stream.{fmt}",
-                  methods=["GET", "HEAD"])
+                  methods=["GET", "HEAD"], dependencies=[Depends(require_emby_auth)])
 @router.api_route("/emby/Videos/{item_id}/{media_source_id}/Subtitles/{index}/Stream.{fmt}",
-                  methods=["GET", "HEAD"])
+                  methods=["GET", "HEAD"], dependencies=[Depends(require_emby_auth)])
 async def subtitle_stream(request: Request, item_id: str, media_source_id: str,
                           index: int, fmt: str = "srt"):
     """Emby 标准字幕流入口代理到供源（Infuse 外挂/内嵌字幕抽取）。"""
-    upstream = ""
-    with Session() as s:
-        job = provider_credentials_for_stream(s, media_source_id)
-        if job:
-            qs = urllib.parse.urlencode({"api_key": job["token"]})
-            upstream = (
-                f"{job['base_url']}/emby/Videos/{job['remote_item_id']}/"
-                f"{job['remote_media_source_id']}/Subtitles/{index}/Stream.{fmt}?{qs}")
-        else:
-            local_url = _local_candidate_url(s, media_source_id)
-            if local_url:
-                rid = _parse_uuid_hex(media_source_id[len("local_"):])
-                rv = s.get(ResourceVersion, rid) if rid else None
-                job2 = prepare_local_transcode_job(
-                    s, str(rv.source_id), rv.emby_item_id, rv.media_source_id) if rv else None
-                if job2:
-                    qs = urllib.parse.urlencode({"api_key": job2["token"]})
-                    upstream = (
-                        f"{job2['base_url']}/emby/Videos/{job2['remote_item_id']}/"
-                        f"{job2['remote_media_source_id']}/Subtitles/{index}/Stream.{fmt}?{qs}")
+    def _subtitle_sync():
+        upstream = ""
+        with Session() as s:
+            job = provider_credentials_for_stream(s, media_source_id)
+            if job:
+                qs = urllib.parse.urlencode({"api_key": job["token"]})
+                upstream = (
+                    f"{job['base_url']}/emby/Videos/{job['remote_item_id']}/"
+                    f"{job['remote_media_source_id']}/Subtitles/{index}/Stream.{fmt}?{qs}")
+            else:
+                local_url = _local_candidate_url(s, media_source_id)
+                if local_url:
+                    rid = _parse_uuid_hex(media_source_id[len("local_"):])
+                    rv = s.get(ResourceVersion, rid) if rid else None
+                    job2 = prepare_local_transcode_job(
+                        s, str(rv.source_id), rv.emby_item_id, rv.media_source_id) if rv else None
+                    if job2:
+                        qs = urllib.parse.urlencode({"api_key": job2["token"]})
+                        upstream = (
+                            f"{job2['base_url']}/emby/Videos/{job2['remote_item_id']}/"
+                            f"{job2['remote_media_source_id']}/Subtitles/{index}/Stream.{fmt}?{qs}")
+        return upstream
+    upstream = await run_in_threadpool(_subtitle_sync)
     if not upstream:
         raise HTTPException(status_code=404, detail="subtitle unavailable")
     return await _proxy_upstream(request, [upstream], filename=f"subtitle.{fmt}")

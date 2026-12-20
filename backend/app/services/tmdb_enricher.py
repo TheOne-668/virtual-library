@@ -26,7 +26,9 @@ def get_tmdb_api_key(session=None) -> str:
     if session is not None:
         row = session.get(AppState, "tmdb_settings")
         if row and isinstance(row.value, dict) and str(row.value.get("api_key") or "").strip():
-            return str(row.value["api_key"]).strip()
+            from .secret_vault import decrypt_value
+
+            return decrypt_value(row.value["api_key"]).strip()
     return (config.TMDB_API_KEY or "").strip()
 
 

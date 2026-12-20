@@ -219,6 +219,9 @@ def stale_transition(
     if not complete_scan:
         return availability, missing_streak
     streak = missing_streak + 1
+    if last_seen_at is not None and last_seen_at.tzinfo is None:
+        from datetime import timezone as _tz
+        last_seen_at = last_seen_at.replace(tzinfo=_tz.utc)
     if last_seen_at is not None and now - last_seen_at > timedelta(days=30):
         return "long_missing", streak
     if streak >= 2 or (last_seen_at is not None and now - last_seen_at > timedelta(days=7)):

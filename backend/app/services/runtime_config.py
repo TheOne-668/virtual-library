@@ -63,8 +63,23 @@ _FIELDS: Dict[str, Dict[str, Any]] = {
 def _load_overrides(session) -> Dict[str, Any]:
     row = session.get(AppState, STATE_KEY)
     if row and isinstance(row.value, dict):
-        return {k: v for k, v in row.value.items() if k in _FIELDS}
+        from .secret_vault import decrypt_value
+
+        out = {}
+        for k, v in row.value.items():
+            if k not in _FIELDS:
+                continue
+            out[k] = decrypt_value(v) if _FIELDS[k].get("secret") else v
+        return out
     return {}
+
+
+def _stored_overrides(overrides: Dict[str, Any]) -> Dict[str, Any]:
+    """落库形态：secret 字段 Fernet 加密（P1 secret 加密）。"""
+    from .secret_vault import encrypt_value
+
+    return {k: (encrypt_value(str(v)) if _FIELDS.get(k, {}).get("secret") and v else v)
+            for k, v in overrides.items()}
 
 
 def _effective(overrides: Dict[str, Any], key: str) -> Any:
@@ -120,7 +135,10 @@ def _validate(key: str, raw: Any) -> Any:
             raise ValueError(f"{key} 须在 {spec['min']}–{spec['max']} 之间")
         return val
     val = str(raw or "").strip()
-    if kind in ("url", "proxy") and val:
+    if kind == "url" and val:
+        from .outbound import validate_user_service_url
+        val = validate_user_service_url(val)
+    if kind == "proxy" and val:
         parsed = urllib.parse.urlparse(val)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise ValueError(f"{key} 须是 http(s):// 开头的完整地址")
@@ -136,17 +154,31 @@ def _validate(key: str, raw: Any) -> Any:
     return val
 
 
-def save_runtime_config(values: Dict[str, Any], clear: List[str]) -> Dict[str, Any]:
+def save_runtime_config(values: Dict[str, Any], clear: List[str],
+                        expected_rev=None) -> Dict[str, Any]:
+    # SEC-01（v2.5.21）：登录用户名/密码与超级管理员同源，普通管理员
+    # 不得经配置页重置/修改超管（PATCH /users 已拦，此处补齐旁路）。
+    # 无上下文（worker/向导可信窗口）与超级管理员本人不受影响。
+    if any(k in (values or {}) or k in (clear or [])
+           for k in ("emby_username", "emby_password")):
+        from .users import current_user as _cu
+        _u = _cu()
+        if _u is not None and _u.get("role") == "admin":
+            raise PermissionError("管理员不能修改超级管理员的登录用户名/密码")
     with Session() as s:
         overrides = _load_overrides(s)
         for key in clear or []:
             overrides.pop(str(key), None)
             if str(key) == "tmdb_api_key":
-                s.merge(AppState(key="tmdb_settings", value={}))
+                from .app_state import merge_state as _ms
+                _ms(s, "tmdb_settings", {})
         for key, raw in (values or {}).items():
             if key == "tmdb_api_key":
                 if str(raw or "").strip():
-                    s.merge(AppState(key="tmdb_settings", value={"api_key": str(raw).strip()}))
+                    from .secret_vault import encrypt_value as _enc
+
+                    from .app_state import merge_state as _ms
+                    _ms(s, "tmdb_settings", {"api_key": _enc(str(raw).strip())})
                 continue
             if key not in _FIELDS:
                 continue
@@ -158,7 +190,9 @@ def save_runtime_config(values: Dict[str, Any], clear: List[str]) -> Dict[str, A
                 overrides.pop(key, None)
             else:
                 overrides[key] = val
-        s.merge(AppState(key=STATE_KEY, value=overrides))
+        from .app_state import merge_state as _merge_state
+        _merge_state(s, STATE_KEY, _stored_overrides(overrides),
+                     expected_rev=expected_rev)
         s.flush()
         # Vidora 挂载登录名/密码与超级管理员账号同源（v2.4.20）：配置页改了，
         # 播放器登录立刻跟新名/新密码，不再两处各改各的。
@@ -246,9 +280,11 @@ def public_runtime_config() -> Dict[str, Any]:
     with Session() as s:
         overrides = _load_overrides(s)
         tmdb_row = s.get(AppState, "tmdb_settings")
+        from .secret_vault import decrypt_value as _dec
+
         tmdb_db_key = ""
         if tmdb_row and isinstance(tmdb_row.value, dict):
-            tmdb_db_key = str(tmdb_row.value.get("api_key") or "").strip()
+            tmdb_db_key = _dec(tmdb_row.value.get("api_key") or "").strip()
         bk = get_backup_settings(s)
         pv = get_provider_settings(s)
         vms = get_virtual_media_source_enabled(s)
@@ -320,4 +356,8 @@ def public_runtime_config() -> Dict[str, Any]:
             _readonly("api_token", "管理台 API Token（VL_API_TOKEN）", None, "改它会让现有调用方失效，须改 compose 后重启", configured=bool(str(config.API_TOKEN or "").strip()), secret=True),
         ]},
     ]
-    return {"groups": groups, "override_keys": sorted(overrides.keys())}
+    from .app_state import read_state as _read_state
+    with Session() as _rs:
+        _rev = _read_state(_rs, STATE_KEY)[1]
+    return {"groups": groups, "override_keys": sorted(overrides.keys()),
+            "rev": _rev}

@@ -45,11 +45,12 @@ class CompleteReq(BaseModel):
 
 
 def _norm_url(raw: str, label: str) -> str:
-    val = str(raw or "").strip().rstrip("/")
-    p = urllib.parse.urlparse(val)
-    if p.scheme not in ("http", "https") or not p.netloc:
-        raise HTTPException(status_code=400, detail=f"{label}须是 http(s):// 开头的完整地址")
-    return val
+    # 统一出站网关（v2.5.23）：内网服务可 http，但拒云元数据/内嵌凭据
+    from ...services.outbound import validate_user_service_url
+    try:
+        return validate_user_service_url(str(raw or "").strip())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"{label}{exc}")
 
 
 def _norm_proxy(raw: str, label: str) -> str:

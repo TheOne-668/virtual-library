@@ -86,6 +86,69 @@ def _state_label(state: str, lack_calc: int, total: int, media_type: str) -> str
     return "追更中" if media_type == "tv" else "订阅中"
 
 
+def subscription_scope(detail=None, category: str = "") -> str:
+    """订阅来源档：midnight=午夜加入 / regular=常规加入（v2.5.9 对称标记）。
+
+    显式标记优先于作品大类：午夜加入的非午夜大类作品只进午夜/全库，
+    常规加入的午夜大类作品只进常规/全库。无标记存量按大类回退
+    （午夜大类->midnight，其余->regular），与回填口径一致。
+    兼容 v2.5.8 的 vl_adult_mode=only，并新增 vl_scope + exclude 对称值。
+    """
+    d = detail or {}
+    scope = str(d.get("vl_scope") or "").strip().lower()
+    if scope in ("midnight", "regular"):
+        return scope
+    am = str(d.get("vl_adult_mode") or "").strip().lower()
+    if am in ("only", "midnight"):
+        return "midnight"
+    if am in ("exclude", "regular"):
+        return "regular"
+    if str(category or "") == "午夜剧场":
+        return "midnight"
+    if category:
+        return "regular"
+    return "regular"
+
+
+def _apply_subscription_scope(detail: dict, scope: str) -> dict:
+    scope = "midnight" if scope == "midnight" else "regular"
+    detail["vl_scope"] = scope
+    detail["vl_adult_mode"] = "only" if scope == "midnight" else "exclude"
+    return detail
+
+
+def _scope_for_push(adult_mode, work) -> str:
+    am = str(adult_mode or "").strip().lower()
+    if am == "only":
+        return "midnight"
+    if am == "exclude":
+        return "regular"
+    return subscription_scope(None, getattr(work, "primary_category", "") or "")
+
+
+def backfill_subscription_scopes(session) -> Dict[str, int]:
+    """存量订阅回填来源标记：已有显式标记只规范化，无标记按大类回填。"""
+    counts = {"total": 0, "midnight": 0, "regular": 0, "backfilled": 0, "normalized": 0}
+    for intent in session.scalars(select(SubscriptionIntent)).all():
+        counts["total"] += 1
+        d = dict(intent.detail or {})
+        had_scope = str(d.get("vl_scope") or "").strip().lower() in ("midnight", "regular")
+        had_mark = had_scope or str(d.get("vl_adult_mode") or "").strip().lower() in (
+            "only", "exclude", "midnight", "regular")
+        w = session.get(Work, intent.work_id) if intent.work_id else None
+        scope = subscription_scope(d, getattr(w, "primary_category", "") or "")
+        counts[scope] += 1
+        before = (d.get("vl_scope"), d.get("vl_adult_mode"))
+        _apply_subscription_scope(d, scope)
+        if (d.get("vl_scope"), d.get("vl_adult_mode")) != before:
+            intent.detail = d
+            if had_mark:
+                counts["normalized"] += 1
+            else:
+                counts["backfilled"] += 1
+    return counts
+
+
 @without_base_filter
 def sync_mp_subscriptions(trigger: str = "manual") -> Dict[str, Any]:
     """执行一轮同步；并发调用合并为一轮后补跑一轮。"""
@@ -127,6 +190,7 @@ def push_work_to_mp_subscribe(
     work: Work,
     season: Optional[int] = None,
     actor: str = "manual",
+    adult_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """将指定缺源作品推送至 MoviePilot 创建订阅（带防重校验 + 审计日志 + 异步刷新订阅中心）。"""
     if not (config.MP_BASE_URL and config.MP_API_TOKEN):
@@ -138,6 +202,14 @@ def push_work_to_mp_subscribe(
         )
     )
     if existing:
+        # v2.5.23 哥哥定：订阅 scope 保留首次加入档，后续从另一档推送
+        # 不改档；仅存量无显式标记时才按本次推送补打。
+        d = dict(existing.detail or {})
+        if str(d.get("vl_scope") or "").strip().lower() not in ("midnight", "regular"):
+            _apply_subscription_scope(d, _scope_for_push(adult_mode, work))
+            existing.detail = d
+            session.commit()
+        invalidate_mp_subscriptions_cache()
         return {"ok": True, "already_subscribed": True, "message": "该作品已在 MoviePilot 订阅列表中"}
 
     conn = MoviePilotConnector()
@@ -174,8 +246,35 @@ def push_work_to_mp_subscribe(
             },
         )
     )
+    if ok:
+        # 同步落本地订阅记录：详情按钮/订阅中心立即正确，不等异步同步周期
+        intent = session.scalar(select(SubscriptionIntent).where(
+            SubscriptionIntent.tmdb_id == str(work.tmdb_id or ""),
+            SubscriptionIntent.media_type == work.media_type)) if work.tmdb_id else None
+        if not intent:
+            intent = SubscriptionIntent(tmdb_id=str(work.tmdb_id or ""), media_type=work.media_type)
+            session.add(intent)
+        d = dict(intent.detail or {})
+        data = res.get("data")
+        mp_id = data.get("id") if isinstance(data, dict) else (data if isinstance(data, int) else None)
+        d.update({
+            "mp_subscribe_id": mp_id or d.get("mp_subscribe_id"),
+            "state": d.get("state") or ("N" if work.media_type == "movie" else "R"),
+            "state_label": d.get("state_label") or "订阅中",
+            "season": eff_season,
+            "title": work.canonical_title or work.original_title or "",
+            "year": work.year,
+            "in_library": bool(d.get("in_library")),
+        })
+        if str(d.get("vl_scope") or "").strip().lower() not in ("midnight", "regular"):
+            _apply_subscription_scope(d, _scope_for_push(adult_mode, work))
+        intent.work_id = work.work_id
+        intent.status = "active"
+        intent.detail = d
+        intent.last_seen_at = utcnow()
     session.commit()
     if ok:
+        invalidate_mp_subscriptions_cache()
         start_async_mp_sync("manual")
     return {
         "ok": ok,
@@ -291,6 +390,9 @@ def _sync_once(trigger: str) -> Dict[str, Any]:
             if not intent:
                 intent = SubscriptionIntent(tmdb_id=tmdb_id, media_type=media_type)
                 s.add(intent)
+            # 同步保留来源标记不被覆盖；无标记存量按大类回填（v2.5.9）
+            _apply_subscription_scope(
+                detail, subscription_scope(intent.detail or {}, w.primary_category or ""))
             intent.work_id = w.work_id
             intent.status = "paused" if state == "S" else "active"
             intent.detail = detail
@@ -357,6 +459,7 @@ def _sync_once(trigger: str) -> Dict[str, Any]:
         run.complete = True
         run.finished_at = utcnow()
         run.counts = counts
+        counts["scope_backfill"] = backfill_subscription_scopes(s)
         s.add(AuditEvent(kind="mp_subscribe_sync", actor=trigger, detail=counts))
         s.merge(AppState(key="mp_sync_status", value={
             "ok": True, "trigger": trigger, "at": utcnow().isoformat(),
@@ -451,6 +554,40 @@ def _refresh_mp_subscriptions_bg() -> None:
             _mp_subs_cache["refreshing"] = False
 
 
+def cancel_work_mp_subscribe(session, work: Work, actor: str = "manual") -> Dict[str, Any]:
+    """取消指定作品在 MoviePilot 的订阅（二次确认由前端负责）。"""
+    if not (config.MP_BASE_URL and config.MP_API_TOKEN):
+        raise RuntimeError("尚未配置 MoviePilot 地址或 API Token")
+    intent = session.scalar(select(SubscriptionIntent).where(
+        SubscriptionIntent.work_id == work.work_id,
+        SubscriptionIntent.status != "ended"))
+    sub_id = (intent.detail or {}).get("mp_subscribe_id") if intent else None
+    conn = MoviePilotConnector()
+    try:
+        if not sub_id:
+            for sub in conn.list_subscriptions():
+                sid = str(sub.get("media_id") or sub.get("tmdbid") or "")
+                if work.tmdb_id and sid == str(work.tmdb_id):
+                    sub_id = sub.get("id"); break
+        if not sub_id:
+            return {"ok": False, "message": "MoviePilot 订阅列表中未找到该作品，未取消"}
+        res = conn.delete_subscription(sub_id)
+    finally:
+        conn.close()
+    ok = bool(res.get("success"))
+    if ok and intent:
+        intent.status = "ended"
+    session.add(AuditEvent(kind="mp_subscribe_cancel", actor=actor, detail={
+        "work_id": str(work.work_id), "title": work.canonical_title,
+        "tmdb_id": work.tmdb_id, "mp_subscribe_id": sub_id, "ok": ok,
+        "message": str(res.get("message") or "")[:200]}))
+    session.commit()
+    if ok:
+        invalidate_mp_subscriptions_cache()
+        start_async_mp_sync("manual")
+    return {"ok": ok, "message": res.get("message") or ("已取消 MP 订阅" if ok else "MoviePilot 拒绝取消订阅")}
+
+
 def get_mp_subscriptions() -> Dict[str, Any]:
     now = time.time()
     data = _mp_subs_cache["data"]
@@ -518,6 +655,7 @@ def _get_mp_subscriptions_uncached() -> Dict[str, Any]:
                                 wall["unaired_eps"] += 1
                     if not wall["max_aired"]:
                         wall["max_aired"] = wall["max_have_ep"]
+            _scope = subscription_scope(d, getattr(w, "primary_category", "") or "")
             rows.append({
                 "work_id": str(intent.work_id) if intent.work_id else "",
                 "title": (w.canonical_title if w else d.get("title") or ""),
@@ -525,8 +663,11 @@ def _get_mp_subscriptions_uncached() -> Dict[str, Any]:
                 "tmdb_id": intent.tmdb_id,
                 "status": intent.status,
                 "asset_status": w.asset_status if w else "",
+                "category": getattr(w, "primary_category", "") or "",
                 "poster_url": f"/emby/Items/{w.work_id.hex}/Images/Primary" if w else (d.get("poster") or ""),
                 **d, **wall,
+                "vl_scope": _scope,
+                "vl_adult_mode": "only" if _scope == "midnight" else "exclude",
                 "provider_availability": str(((w.meta_json or {}).get("provider_availability") or "")) if w and isinstance(w.meta_json, dict) else "",
             })
             sh = wall_shows.get(str(d.get("mp_subscribe_id")))

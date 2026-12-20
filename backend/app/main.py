@@ -23,6 +23,12 @@ async def _lifespan(_app):
     init_db()
     with Session() as _s:
         load_cover_style_settings(_s)  # 一级/二级封面风格启动即生效，签名与设置一致
+    try:  # 存量明文 secret 一次性加密（v2.5.23，幂等）
+        from .services.secret_vault import sweep_plaintext_secrets
+        with Session() as _s:
+            sweep_plaintext_secrets(_s)
+    except Exception:
+        pass
     apply_runtime_config()  # 页面覆盖（服务器名称/用户名等）启动即生效，重启不回落环境变量
     try:  # 基本盘补登记：向导/设置填的 Emby 在覆盖生效后登记为基本盘源（v2.4.34）
         from .services.base_sources import ensure_base_sources
@@ -32,6 +38,11 @@ async def _lifespan(_app):
         pass
     warm_startup_caches()
     yield
+    try:  # 退出前 flush 请求统计缓冲（10 秒/100 条一批，最后不满一批不丢）
+        from .services.provider_stats import flush_stats
+        flush_stats()
+    except Exception:
+        pass
 
 
 app = FastAPI(title="Virtual Library", version=config.VERSION, lifespan=_lifespan)
@@ -121,10 +132,12 @@ class UserContextMiddleware:
                 user = admin_user_dict(s)
                 s.commit()
         except Exception:
-            user = {"user_id": "", "username": config.EMBY_USERNAME or "TheOne",
+            # DB 异常 fail-closed（v2.5.11 审计高3）：查不到超级管理员是否设了
+            # 密码时按"已设密码"处理，内网不自动进入；不缓存失败，下个请求重试。
+            return {"user_id": "", "username": config.EMBY_USERNAME or "TheOne",
                     "display_name": config.EMBY_USERNAME or "TheOne",
                     "role": "super_admin", "enabled": True,
-                    "has_password": bool(config.EMBY_PASSWORD)}
+                    "has_password": True}
         self._admin_cache.update(at=now, user=user, epoch=ADMIN_CACHE_EPOCH)
         return user
 

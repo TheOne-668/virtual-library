@@ -45,7 +45,8 @@ def bump_admin_cache_epoch() -> None:
     with _token_cache_lock:
         _token_cache.clear()
 
-_current_user: contextvars.ContextVar = contextvars.ContextVar("vl_current_user", default=None)
+_NO_CONTEXT = object()  # 无请求上下文（worker/同步/后台）：存量链路按超级管理员
+_current_user: contextvars.ContextVar = contextvars.ContextVar("vl_current_user", default=_NO_CONTEXT)
 
 
 def set_current_user(user: Optional[Dict[str, Any]]):
@@ -57,19 +58,32 @@ def reset_current_user(token) -> None:
 
 
 def current_user() -> Optional[Dict[str, Any]]:
-    return _current_user.get()
+    u = _current_user.get()
+    return None if u is _NO_CONTEXT else u
 
 
 def is_super(user: Optional[Dict[str, Any]] = None) -> bool:
-    """超级管理员（存量数据主人）。无上下文（worker/同步/后台）按超级管理员，存量链路不变。"""
-    u = user if user is not None else current_user()
-    return u is None or u.get("role") == "super_admin"
+    """超级管理员（存量数据主人）。
+
+    无请求上下文（worker/同步/后台，从未 set 过）按超级管理员，存量链路不变；
+    请求上下文里未登录（中间件显式 set None）绝不算超级管理员（v2.5.11 审计高1）。
+    """
+    if user is not None:
+        return user.get("role") == "super_admin"
+    u = _current_user.get()
+    if u is _NO_CONTEXT:
+        return True
+    return bool(u) and u.get("role") == "super_admin"
 
 
 def is_privileged(user: Optional[Dict[str, Any]] = None) -> bool:
-    """系统权限：超级管理员 + 管理员（日常同步/配置/管普通用户）。"""
-    u = user if user is not None else current_user()
-    return u is None or u.get("role") in ("super_admin", "admin")
+    """系统权限：超级管理员 + 管理员（日常同步/配置/管普通用户）。未登录请求不算。"""
+    if user is not None:
+        return user.get("role") in ("super_admin", "admin")
+    u = _current_user.get()
+    if u is _NO_CONTEXT:
+        return True
+    return bool(u) and u.get("role") in ("super_admin", "admin")
 
 
 def is_admin(user: Optional[Dict[str, Any]] = None) -> bool:
@@ -89,23 +103,30 @@ def current_user_id() -> Optional[uuid.UUID]:
 
 def user_cache_prefix() -> str:
     u = current_user()
-    return f"u:{u['user_id']}:" if u else "u:admin:"
+    if u:
+        return f"u:{u['user_id']}:"
+    # ARCH-09 fail-closed：未登录请求不得共用超管缓存命名空间
+    return "u:admin:" if _current_user.get() is _NO_CONTEXT else "u:anon:"
 
 
 def state_key(base: str) -> str:
     """个人 app_state 命名空间：超级管理员沿用旧 key，其余用户 key:<uid>。"""
     u = current_user()
-    if u is None or u.get("role") == "super_admin":
-        return base
-    return f"{base}:{u['user_id']}"
+    if u is not None and u.get("role") != "super_admin":
+        return f"{base}:{u['user_id']}"
+    if u is None and _current_user.get() is not _NO_CONTEXT:
+        return f"{base}:anonymous"  # ARCH-09：未登录隔离命名空间，绝不落超管
+    return base
 
 
 def cover_scope(scope: str) -> str:
     """封面 scope 用户维度：超级管理员沿用旧 scope，其余用户加前缀隔离。"""
     u = current_user()
-    if u is None or u.get("role") == "super_admin":
-        return scope
-    return f"u{str(u['user_id'])[:8]}_{scope}"
+    if u is not None and u.get("role") != "super_admin":
+        return f"u{str(u['user_id'])[:8]}_{scope}"
+    if u is None and _current_user.get() is not _NO_CONTEXT:
+        return f"uanon_{scope}"  # ARCH-09 fail-closed
+    return scope
 
 
 # ---------------- 密码 ----------------
@@ -134,17 +155,38 @@ _fail_lock = threading.Lock()
 _failures: Dict[str, List[float]] = {}
 
 
+_FAIL_WINDOW = 600
+_FAIL_MAX_KEYS = 10000
+
+
+def _prune_failures(now: float) -> None:
+    for k in [k for k, v in _failures.items()
+              if not v or now - v[-1] >= _FAIL_WINDOW]:
+        _failures.pop(k, None)
+    while len(_failures) > _FAIL_MAX_KEYS:
+        _failures.pop(next(iter(_failures)), None)
+
+
 def login_rate_limited(key: str) -> bool:
+    """限流键由调用方给 IP 与 IP:用户名两把（v2.5.12）：换用户名也绕不过 IP 计数。"""
     now = time.time()
     with _fail_lock:
-        hits = [t for t in _failures.get(key, []) if now - t < 600]
-        _failures[key] = hits
-        return len(hits) >= 10
+        _prune_failures(now)
+        hits = [t for t in _failures.get(key, []) if now - t < _FAIL_WINDOW]
+        if hits:
+            _failures[key] = hits
+        else:
+            _failures.pop(key, None)
+        # IP 总计数阈值放宽（家人共用出口），单账号仍 10 次
+        limit = 30 if key.startswith("ip:") else 10
+        return len(hits) >= limit
 
 
 def note_login_failure(key: str) -> None:
+    now = time.time()
     with _fail_lock:
-        _failures.setdefault(key, []).append(time.time())
+        _prune_failures(now)
+        _failures.setdefault(key, []).append(now)
 
 
 def clear_login_failures(key: str) -> None:
@@ -265,11 +307,25 @@ def sync_super_identity(session, username: Optional[str] = None,
     return admin
 
 
-def authenticate(session, username: str, password: str) -> Optional[VlUser]:
+_DUMMY_HASH = ""
+
+
+def authenticate(session, username: str, password: str,
+                 allow_empty_password: bool = False) -> Optional[VlUser]:
+    global _DUMMY_HASH
     u = find_user(session, username)
-    if u is None or not u.enabled:
-        return None
-    if not verify_password(password or "", u.password_hash or ""):
+    if u is None or not u.enabled or not u.password_hash:
+        # 用户不存在/停用/无密码也跑一遍 pbkdf2，防时序枚举用户名（v2.5.12）
+        if not _DUMMY_HASH:
+            _DUMMY_HASH = hash_password(secrets.token_hex(16))
+        verify_password(password or "", _DUMMY_HASH)
+        if u is None or not u.enabled:
+            return None
+        # SEC-02（v2.5.21）：空密码账号只允许可信网段（本机/局域网/
+        # Tailscale）登录，远程一律拒绝，fail-closed。
+        if password or not allow_empty_password:
+            return None
+    elif not verify_password(password or "", u.password_hash or ""):
         return None
     u.last_login_at = datetime.now(timezone.utc)
     return u
@@ -392,6 +448,12 @@ def personalize_works(session, works: Iterable[Any]) -> List[Any]:
         for k, v in _PERSONAL_DEFAULTS.items():
             setattr(cp, k, list(v) if isinstance(v, list) else v)
         st = states.get(w.work_id)
+        # 个人收藏意图写进副本 meta，want/loved 统一口径不串超管存量
+        _meta = dict(cp.meta_json) if isinstance(getattr(cp, "meta_json", None), dict) else {}
+        _meta.pop("favorite_intent", None)
+        if st is not None and st.is_favorite and str(st.favorite_intent or "").strip():
+            _meta["favorite_intent"] = str(st.favorite_intent).strip().lower()
+        cp.meta_json = _meta
         if st is not None:
             cp.is_favorite = bool(st.is_favorite)
             cp.is_played = bool(st.is_played)

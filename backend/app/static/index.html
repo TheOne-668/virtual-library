@@ -548,10 +548,20 @@ body{
 .pchip .pname:hover{color:var(--accent)}
 .pchip .pstar{background:0;border:0;color:var(--muted);cursor:pointer;padding:0 1px;font-size:13px;line-height:1}
 .pchip .pstar.on{color:var(--gold)}
-
+.detail-actions{display:flex;gap:7px;flex-wrap:wrap;margin-top:14px;align-items:center}
+.detail-actions .btn-close{margin-left:auto}
+.status-badges{display:flex;gap:6px;flex-wrap:wrap;margin-top:9px}
+.sbadge{display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border-radius:999px;background:rgba(255,255,255,.055);border:1px solid var(--border);font-size:11.5px;color:var(--text2);line-height:1.35}
+.sbadge b{color:var(--text);font-weight:650}
+.sbadge.ok{border-color:rgba(52,211,153,.38);color:#6ee7b7}
+.sbadge.srcok{border-color:rgba(52,211,153,.55);color:var(--text2)}
+.sbadge.warn{background:rgba(255,255,255,.055);border-color:var(--border);color:var(--text2)}
+.people-row{display:grid;grid-template-rows:repeat(2,auto);grid-auto-flow:column;grid-template-columns:repeat(var(--pcols,6),minmax(max-content,1fr));gap:7px 8px;overflow-x:auto;overflow-y:hidden;padding:9px 2px 8px;-webkit-overflow-scrolling:touch;scrollbar-width:thin}
+.people-row .pchip{margin:0;white-space:nowrap;justify-content:center}
 .row{display:flex;align-items:center;justify-content:space-between;padding:11px 0;border-bottom:1px solid var(--border);gap:10px;flex-wrap:wrap}
 .row:last-child{border-bottom:0}
 .note{font-size:12.5px;color:var(--muted);line-height:1.68}
+a code{cursor:pointer}a:hover code{border-color:var(--accent);color:var(--accent)}
 code{background:var(--card2);padding:2px 6px;border-radius:5px;color:var(--accent);font-size:12px;border:1px solid var(--border)}
 .textarea{width:100%;min-height:104px;background:rgba(255,255,255,.04);border:1px solid var(--border2);color:var(--text);border-radius:10px;padding:10px 12px;font-size:13px;font-family:inherit;outline:none;resize:vertical}
 .textarea:focus{border-color:var(--accent)}
@@ -680,7 +690,7 @@ code{background:var(--card2);padding:2px 6px;border-radius:5px;color:var(--accen
   font-size:12.5px;font-weight:600;color:var(--text);display:inline-flex;align-items:center;gap:6px;
 }
 
-.toast{position:fixed;top:18px;right:18px;background:rgba(20,28,44,.95);backdrop-filter:blur(10px);color:var(--text);border:1px solid var(--border-hi);padding:10px 16px;border-radius:10px;font-size:13px;z-index:90;opacity:0;transform:translateY(-8px);transition:all .2s;pointer-events:none;box-shadow:0 10px 28px rgba(0,0,0,.5)}
+.toast{position:fixed;bottom:18px;right:18px;max-width:min(360px,calc(100vw - 36px));background:rgba(20,28,44,.95);backdrop-filter:blur(10px);color:var(--text);border:1px solid var(--border-hi);padding:10px 16px;border-radius:10px;font-size:13px;z-index:90;opacity:0;transform:translateY(8px);transition:all .2s;pointer-events:none;box-shadow:0 10px 28px rgba(0,0,0,.5)}
 .toast.on{opacity:1;transform:translateY(0)}
 
 @media(max-width:1040px){
@@ -862,6 +872,130 @@ button.save-fail{background:#dc2626!important;border-color:#dc2626!important;col
 .pvst-status.fail{color:#fca5a5}.pvst-status.fail .fill{width:100%;background:var(--red)}
 @keyframes pvstPulse{0%{opacity:.45}50%{opacity:1}100%{opacity:.45}}
 button.pvst-loading{opacity:.65;pointer-events:none}
+
+/* ========== v2.5.2 手机端排版重做（≤860px，哥哥 2026-12-19） ==========
+   顶栏（品牌+模式）+ 横滑导航药丸 + 网格工具条 + 3 列海报墙 + 底部抽屉弹窗 */
+@media(max-width:860px){
+  html,body{overflow-x:hidden}
+  body{font-size:14px;-webkit-tap-highlight-color:transparent}
+  .layout{flex-direction:column;min-height:100dvh;width:100%;max-width:100vw}
+  /* ---- 顶栏 ---- */
+  .side{width:100%;height:auto;position:sticky;top:0;z-index:40;flex-direction:column;
+    border-right:0;border-bottom:1px solid var(--border);background:rgba(9,12,19,.94)}
+  .brand{display:flex!important;align-items:center;gap:9px;padding:10px 14px 8px;border-bottom:0}
+  .brand-logo{width:28px;height:28px;border-radius:8px}
+  .brand h1{font-size:15px}
+  .brand .sub{margin-top:1px}
+  .brand .sub span:last-child{display:none}
+  .mode-seg{margin:0 12px 9px}
+  .mode-seg button{padding:7px 0;font-size:13px}
+  .side-scroll{display:flex;flex-direction:row;overflow-x:auto;overflow-y:hidden;padding:0 12px 10px;gap:7px;
+    scrollbar-width:none;-webkit-overflow-scrolling:touch}
+  .side-scroll::-webkit-scrollbar{display:none}
+  .nav-label{display:none!important}
+  .nav-btn{width:auto;flex:none;white-space:nowrap;padding:8px 13px;border-radius:999px;
+    background:rgba(255,255,255,.045);border:1px solid var(--border);font-size:13px}
+  .nav-btn.on{background:var(--accent-bg);border-color:var(--border-hi)}
+  .nav-sub{display:contents!important}
+  .nav-sub.closed{display:none!important}
+  .nav-sub .nav-btn{font-size:12.5px;padding:8px 12px;background:rgba(96,165,250,.07)}
+  .cat-group{display:none!important}
+  .nav-fold-body{display:contents!important}
+  .nav-fold-body.closed{display:none!important}
+  #sideCats{display:none!important}
+  .side-sys{display:flex;align-items:center;gap:8px;padding:0 12px 10px;border-top:0;background:transparent}
+  .side-sys .nav-sub{display:contents!important}
+  .side-sys .nav-sub.closed{display:none!important}
+  .side-sys .nav-btn[data-nav="settings"]{display:flex!important}
+  #viewModeSel{display:none!important}
+  #syncTopBtn{grid-column:1/-1}
+  .side-foot{display:flex!important;margin:0 0 0 auto;padding:0;border-top:0;flex:none}
+  .side-foot-status span:last-child{display:none}
+  .side-foot-user{font-size:12px}
+  /* ---- 主区 ---- */
+  .main{padding:14px 12px 48px;width:100%;max-width:100vw}
+  .bar-header{flex-direction:column;align-items:stretch;gap:10px;margin-bottom:14px}
+  .page-title{font-size:20px}
+  .page-sub{font-size:12px;line-height:1.6}
+  .toolbar{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;width:100%}
+  .toolbar>*{min-width:0}
+  .toolbar .search-wrap{grid-column:1/-1;width:100%}
+  .toolbar .sel,.toolbar .btn{width:100%;height:42px;font-size:14px}
+  .toolbar .sort-group{display:flex;width:100%}
+  .toolbar .sort-group .sel{flex:1;min-width:0}
+  .toolbar .sort-dir{height:42px;width:40px;flex:none}
+  .mob-cat{display:block}
+  .search,.sel,input,select,textarea{font-size:16px!important}
+  .search{height:44px}
+  .sel{height:42px}
+  .btn{min-height:40px}
+  .btn.sm{min-height:34px}
+  .btn.save-btn{min-width:0;width:100%}
+  /* ---- 海报墙 / Hero ---- */
+  .grid{grid-template-columns:repeat(3,minmax(0,1fr));gap:16px 10px}
+  .poster .t{font-size:13px}
+  .poster .m{font-size:11px}
+  .home-hero{min-height:0;margin-bottom:16px;border-radius:16px}
+  .hh-inner{padding:18px 16px}
+  .hh-title{font-size:22px}
+  .hh-ov{-webkit-line-clamp:3}
+  .hh-actions .btn-hero,.hh-actions .btn-glass{height:42px;flex:1;justify-content:center}
+  .rw-bar{gap:8px}
+  .rw-pills{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;padding-bottom:2px}
+  .rw-pills::-webkit-scrollbar{display:none}
+  .rpill{flex:none;height:32px}
+  .group-tabs{margin-bottom:12px;overflow-x:auto;scrollbar-width:none}
+  .group-tabs::-webkit-scrollbar{display:none}
+  .pager{flex-wrap:wrap;gap:10px;margin-top:22px}
+  /* ---- 卡片与网格：全部单列，指标双列 ---- */
+  .card{padding:15px 14px;border-radius:14px;margin-bottom:12px}
+  .card h2{font-size:15px;line-height:1.45;flex-wrap:wrap}
+  .bento-2,.cfg-grid,.col-grid,.person-grid,.tpl-grid,.sp-grid,.vision-grid,.guide-grid,.sc-list,
+  .mp-sub-grid,.rate-list,.tl-grid,.hb-row,.bk-cols{grid-template-columns:1fr!important;gap:12px}
+  .kpis{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  .hb-kpis{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  .hb-kpi{padding:12px 14px}.hb-kpi .n{font-size:22px}
+  .hb-libs{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+  .hb-posters{grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+  .hb-sec{padding:14px}
+  .home-board .hb-title{font-size:19px}
+  .col-card{padding:12px}
+  .pl-poster{width:76px}
+  /* ---- 订阅中心 ---- */
+  .subs-head{flex-direction:column;align-items:stretch;gap:10px}
+  .subs-toolbar{flex-direction:column;align-items:stretch;gap:8px}
+  .subs-filters{flex:none}
+  .subs-search{flex:none;width:100%;max-width:none;height:42px;margin-left:0}
+  .subs-grid{grid-template-columns:repeat(3,minmax(0,1fr))!important;gap:16px 10px}
+  .subs-stats{gap:4px 14px}
+  /* ---- 表单 / 行 ---- */
+  .main [style*="min-width"]{min-width:0!important}
+  .main img{max-width:100%}
+  .main table{display:block;overflow-x:auto;-webkit-overflow-scrolling:touch}
+  .note{word-break:break-word}
+  code{word-break:break-all}
+  .vm-row{padding:12px;gap:8px}
+  .drag-grip{padding:6px 4px;font-size:16px}
+  .bk-mod{padding:13px 12px}
+  .bk-dest-row .bk-name,.bk-dest-row .bk-target{flex:1 1 100%}
+  .mp-sub-right{min-width:0}
+  .rate-nums{gap:8px}
+  .rate-nums button{min-width:42px;min-height:42px}
+  /* ---- 弹窗：底部抽屉 ---- */
+  .modal-bg{padding:0;align-items:flex-end}
+  .modal{width:100%;max-height:94dvh;border-radius:20px 20px 0 0}
+  .modal-body{padding:0 16px 26px}
+  .detail-poster{width:104px}
+  .toast{left:auto;right:12px;top:auto;bottom:calc(14px + env(safe-area-inset-bottom));max-width:calc(100vw - 24px);text-align:left}
+  .login-page{padding:16px}
+  .login-card{padding:26px 22px 22px;border-radius:18px}
+}
+@media(max-width:480px){
+  .page-title{font-size:19px}
+  .grid{gap:14px 9px}
+  .kpi{padding:12px 13px}.kpi .n{font-size:20px}
+}
+:focus-visible{outline:2px solid var(--accent,#f5b942);outline-offset:2px}
 </style>
 </head>
 <body>
@@ -963,7 +1097,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
           <div class="bar-title-wrap">
             <h2 class="page-title" id="libTitle">精选片库</h2>
             <span class="page-count" id="libCount"></span>
-            <button class="btn ghost sm" id="backAllBtn" style="display:none;margin-left:4px" onclick="goLibrary('')">返回首页</button>
+            <button class="btn ghost sm" id="backAllBtn" style="display:none;margin-left:4px" onclick="goBackNav()">返回上一页</button>
           </div>
           <div class="page-sub" id="libSub" style="display:none"></div>
         </div>
@@ -1609,7 +1743,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
         <div id="runtimeCfgBody" class="note">加载中…</div>
       </div>
       <div class="card">
-        <h2>防灾自动备份与快照管理（便携 JSONL · 含评分/重刷/短评）</h2>
+        <h2>防灾自动备份与快照管理（真全量加密 + 便携 JSONL）</h2>
         <div class="bk-cols"><div class="bk-mod"><div class="bk-mod-head"><span class="bk-head-l"><svg class="fold-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>快照列表</span><span class="bk-count" id="bkFileCount"></span></div>
         <div id="bkFiles"></div>
         </div><div class="bk-mod"><div class="bk-mod-head"><span class="bk-head-l"><svg class="fold-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>备份设置与目的地</span></div>
@@ -1628,7 +1762,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
           <label class="btn ghost sm" style="cursor:pointer">导入备份恢复<input type="file" id="bkImportFile" accept=".jsonl" style="display:none" onchange="importBackupFile(this)"></label>
           <span class="note" id="bkStatus"></span>
         </div>
-        <div class="note" style="margin-bottom:8px">备份目的地（可多处同时备份，本地快照始终保留）：本地目录填容器内绝对路径（需在 compose 挂载该目录）；网盘走 WebDAV（CD2/115/123 等网盘的 WebDAV 入口地址+账号密码，密码加密存储不回显）。恢复：列表里点「增量恢复」，或「导入备份恢复」上传以前下载的 .jsonl 快照；均为只增不减合并，不删除现有作品。重装前先下载一份快照，装好后导入恢复即可。</div>
+        <div class="note" style="margin-bottom:8px">备份目的地（可多处同时备份，本地快照始终保留）：本地目录填容器内绝对路径（需在 compose 挂载该目录）；网盘走 WebDAV（CD2/115/123 等网盘的 WebDAV 入口地址+账号密码，密码加密存储不回显）。每轮同时产出两份：真全量备份 vl-full-*.jsonl.enc（全部数据表含多用户状态/观看事件，整文件加密，恢复先校验后单事务原子合并）与便携快照 vl-assets-*.jsonl（人类可读、无密钥、只增不减增量恢复）。恢复：列表里点恢复，或「导入备份恢复」上传以前下载的 .jsonl 便携快照；均不删除现有作品。重装前先下载一份，装好后导入恢复即可；全量备份解密需原密钥文件（secrets 目录），请一并妥善保管。</div>
         <div id="bkDests"></div>
         <div style="display:flex;gap:8px;margin:8px 0">
           <button class="btn ghost sm" onclick="addBkDest('local')">＋本地目录</button>
@@ -2015,7 +2149,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
         <div class="g-box">
           <h3>挂载信息与安全红线</h3>
           <ul>
-            <li><b>服务器地址</b>：三档各一个——常规 <code>http://<本机IP>:18097/regular</code>、全库 <code>http://<本机IP>:18097/full</code>、午夜 <code>http://<本机IP>:18097/midnight</code>（局域网把主机换成本机局域网地址）；旧地址 <code>http://<本机IP>:18097</code> 继续可用、跟随映射模式。</li>
+            <li><b>服务器地址</b>：三档各一个——常规 <code>http://100.64.0.10:18097/regular</code>、全库 <code>http://100.64.0.10:18097/full</code>、午夜 <code>http://100.64.0.10:18097/midnight</code>（局域网把主机换成本机局域网地址）；旧地址 <code>http://100.64.0.10:18097</code> 继续可用、跟随映射模式。</li>
             <li><b>登录账号</b>：用户名严格校验 <code>TheOne</code>（不区分大小写，错误用户名返回 401），内网密码留空，<b>严禁直接暴露到公网</b>。</li>
             <li><b>只增不减铁律</b>：外部取消收藏、删片、关服永不自动删库；任何时候不删除历史冷备。</li>
           </ul>
@@ -2040,7 +2174,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
 <div class="modal-bg" id="modalBg" onclick="if(event.target===this)closeModal()">
   <div class="modal" id="modalBody"></div>
 </div>
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <script>
 const CATS=['华语电影','日韩电影','欧美电影','动画电影','国产剧','日韩剧','欧美剧','国漫','日漫','欧美动漫','综艺','纪录片','儿童片','演唱会','午夜剧场','其他电影','其他剧集'];
@@ -2114,10 +2248,68 @@ function restoreRoute(){
   _routeDetailId=snap.detailId||'';
   return true;
 }
+/* ---- 导航返回栈（v2.5.3）：人物/片单钻取逐级返回上一页，
+   保留筛选、分页、滚动与打开的影片详情位置，不再只能回首页 ---- */
+let _navStack=[];
+function snapshotNav(){
+  const snap={state:{},controls:{},scrollY:window.scrollY||0,
+    detailId:(document.getElementById('modalBg')?.classList.contains('open')&&_detailWork?.work_id)?_detailWork.work_id:'',
+    modalScroll:document.querySelector('.modal')?.scrollTop||0};
+  ROUTE_STATE_FIELDS.forEach(k=>{snap.state[k]=state[k];});
+  ROUTE_CONTROL_IDS.forEach(id=>{const el=document.getElementById(id);if(el)snap.controls[id]=el.value;});
+  return snap;
+}
+function updateBackBtn(){
+  const b=document.getElementById('backAllBtn');if(!b)return;
+  b.textContent=_navStack.length?'← 返回上一页':'返回首页';
+}
+function pushNav(){
+  _navStack.push(snapshotNav());
+  if(_navStack.length>30)_navStack.shift();
+  updateBackBtn();
+}
+async function restoreNav(snap){
+  ROUTE_STATE_FIELDS.forEach(k=>{if(k in snap.state)state[k]=snap.state[k];});
+  state.midnightMode=(state.viewMode==='midnight');
+  state.hideAdult=(state.viewMode==='normal');
+  Object.entries(snap.controls||{}).forEach(([id,val])=>{
+    const el=document.getElementById(id);if(!el)return;
+    if(el.tagName==='SELECT'&&val!==''&&![...el.options].some(o=>o.value===String(val))){
+      const o=document.createElement('option');o.value=String(val);o.textContent=String(val);el.appendChild(o);
+    }
+    el.value=val;
+  });
+  ROUTE_TABS.forEach(k=>{const el=document.getElementById('tab-'+k);if(el)el.style.display=k===state.tab?'block':'none';});
+  const optCol=document.getElementById('optColOrder');
+  if(optCol)optCol.style.display=state.collectionId?'':'none';
+  syncMidnightBtn();syncSortDirBtn();updateNavActive();updateBackBtn();
+  if(state.tab==='library')await loadWorks();
+  else if(state.tab==='persons')await loadFavoritePersons();
+  else if(state.tab==='collections')await loadCollections();
+  else if(state.tab==='history')await loadHistory();
+  else if(state.tab==='ratings')await loadRatingsPage();
+  else if(state.tab==='subs')await loadSubsWall();
+  window.scrollTo(0,snap.scrollY||0);
+  if(snap.detailId){
+    await openDetail(snap.detailId);
+    window.scrollTo(0,snap.scrollY||0);
+    const md=document.querySelector('.modal');if(md)md.scrollTop=snap.modalScroll||0;
+  }else{
+    document.getElementById('modalBg')?.classList.remove('open');
+  }
+  saveRoute();updateBackBtn();
+}
+async function goBackNav(){
+  const snap=_navStack.pop();
+  if(!snap){goLibrary('');return;}
+  await restoreNav(snap);
+}
 let searchTimer=null,toastTimer=null,_detailWork=null,_traktDevTimer=null,_traktSyncTimer=null;
 const fmt=n=>(n??0).toLocaleString('zh-CN');
 const fmtSize=b=>!b?'—':b>1e9?(b/1073741824).toFixed(2)+' GB':b>1e6?(b/1048576).toFixed(1)+' MB':(b/1024).toFixed(0)+' KB';
 const esc=s=>String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+/* onclick 单引号参数专用转义（v2.5.23）：esc 的 &#39; 会被浏览器在属性层解码回 ' 击穿 JS 字符串；escJs 先 JS 转义反斜杠与单引号，再 HTML 转义（不碰单引号） */
+const escJs=s=>String(s||'').replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
 
 /* 保存按钮反馈（v2.3.101 老板定）：全站保存按钮统一口径。
@@ -2128,7 +2320,8 @@ document.addEventListener('click',e=>{
   const b=e.target.closest&&e.target.closest('button');
   if(b){const oc=b.getAttribute('onclick')||'';const tx=b.textContent.trim();
     /* 全局规则（哥哥2026-12-18）：不管什么按钮，保存成功变绿「保存成功」5秒，失败变红 */
-    if(/保存|确定|应用|提交|启用|添加|创建|更新|改名|改服名|置顶|加入|确认/.test(tx)||/save|submit|apply|update|create|edit|confirm|add|rename/i.test(oc)){_saveBtn=b;_saveBtnAt=Date.now();}}
+    if(/保存|确定|应用|提交|启用|添加|创建|更新|改名|改服名|置顶|加入|确认/.test(tx)||/save|submit|apply|update|create|edit|confirm|add|rename/i.test(oc)){_saveBtn=b;_saveBtnAt=Date.now();}
+    else{_saveBtn=null;}} /* UX-03：点其他按钮取消待反馈，防无关请求误报 */
 },true);
 function saveFeedback(ok){
   const btn=_saveBtn;_saveBtn=null;
@@ -2158,14 +2351,90 @@ function toast(msg){
   el.textContent=msg;el.classList.add('on');
   clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.classList.remove('on'),2600);
 }
+/* v2.5.13 中9：GET 共享缓存——同 URL 在途去重（多处独立拉取只发一遍）
+   + 高频只读接口短 TTL（dashboard/订阅/片单/统计/评分汇总）；任一写操作
+   成功后全清，登录切换同理（登录本身是 POST），不串用户/不读旧数。
+   真发网络时仍 no-store，缓存只活在本页内存。opt.fresh=true 强制直拉。 */
+const _apiInflight=new Map(),_apiCache=new Map();
+function _apiTtlMs(url){
+  if(url.startsWith('/api/v1/dashboard'))return 10000;
+  if(url.startsWith('/api/v1/mp-subscriptions'))return 15000;
+  if(url.startsWith('/api/v1/collections')||url.startsWith('/api/v1/smart-playlists'))return 15000;
+  if(url.startsWith('/api/v1/providers/stats'))return 30000;
+  if(url.startsWith('/api/v1/ratings/summary'))return 10000;
+  return 0;
+}
+function _apiClone(v){return v==null||typeof v!=='object'?v:JSON.parse(JSON.stringify(v));}
 async function api(url,opt={}){
-  const _isSave=!!_saveBtn&&(Date.now()-_saveBtnAt<20000)&&((opt.method||'GET').toUpperCase()!=='GET');
+  const _method=(opt.method||'GET').toUpperCase();
+  const _isSave=!!_saveBtn&&(Date.now()-_saveBtnAt<8000)&&(_method!=='GET');
+  if(_method==='GET'&&!opt.fresh){
+    const _ttl=_apiTtlMs(url);
+    if(_ttl){
+      const _hit=_apiCache.get(url);
+      if(_hit&&Date.now()-_hit.at<_ttl)return _apiClone(_hit.data);
+    }
+    const _pending=_apiInflight.get(url);
+    if(_pending)return _apiClone(await _pending);
+    const _task=(async()=>{
+      let r;
+      try{r=await fetch(url,{headers:{'Content-Type':'application/json',...(opt.headers||{})},...opt,cache:'no-store'});}
+      catch(e){throw e;}
+      if(!r.ok){let d='HTTP '+r.status;try{const j=await r.json();if(j.detail)d=j.detail;}catch(_){}throw new Error(d);}
+      const data=await r.json();
+      if(_ttl)_apiCache.set(url,{at:Date.now(),data});
+      return data;
+    })();
+    _apiInflight.set(url,_task);
+    try{return _apiClone(await _task);}
+    finally{if(_apiInflight.get(url)===_task)_apiInflight.delete(url);}
+  }
   let r;
   try{r=await fetch(url,{headers:{'Content-Type':'application/json',...(opt.headers||{})},...opt,cache:'no-store'});}
   catch(e){if(_isSave)saveFeedback(false);throw e;}
   if(!r.ok){let d='HTTP '+r.status;try{const j=await r.json();if(j.detail)d=j.detail;}catch(_){}if(_isSave)saveFeedback(false);throw new Error(d);}
+  const _data=await r.json().catch(()=>({}));
+  /* UX-03：HTTP 200 但业务 ok:false 是失败，不报保存成功 */
+  if(_data&&_data.ok===false){if(_isSave)saveFeedback(false);throw new Error(_data.error||_data.detail||'操作失败');}
   if(_isSave)saveFeedback(true);
-  return r.json();
+  if(_method!=='GET')_apiCache.clear();
+  return _data;
+}
+/* v2.5.13 中9：打分/收藏/重刷后侧边栏计数局部增量，不再全量 dashboard */
+function applyLocalCountDelta(d){
+  const t=state.dash&&state.dash.totals;
+  if(t){
+    if(d.rated)t.rated=Math.max(0,(t.rated||0)+d.rated);
+    if(d.rewatch)t.rewatch=Math.max(0,(t.rewatch||0)+d.rewatch);
+    if(d.favorites)t.favorites=Math.max(0,(t.favorites||0)+d.favorites);
+  }
+  const set=(id,v)=>{const e=document.getElementById(id);if(e&&v!=null)e.textContent=fmt(v);};
+  if(t){
+    set('cntRated',t.rated);set('cntRewatch',t.rewatch);set('cntFavWorks',t.favorites);
+    set('cntFavTotal',(t.favorites||0)+(t.favorite_persons||0));
+  }
+  renderGroupTabs();
+}
+function patchPosterRating(id,rating,isFav){
+  document.querySelectorAll('.poster').forEach(card=>{
+    if(!(card.getAttribute('onclick')||'').includes(id))return;
+    let tag=card.querySelector('.mt.myr');
+    if(rating){
+      if(!tag){
+        const box=card.querySelector('.poster-bottom-tags');
+        if(!box)return;
+        tag=document.createElement('span');tag.className='mt myr';tag.title='我的个人评分';box.appendChild(tag);
+      }
+      tag.textContent='♥ '+rating;
+    }else if(tag)tag.remove();
+    if(isFav!=null){
+      let fav=card.querySelector('.mt.fav');
+      if(isFav&&!fav){
+        const box=card.querySelector('.poster-bottom-tags');
+        if(box){fav=document.createElement('span');fav.className='mt fav';fav.textContent='藏';box.appendChild(fav);}
+      }else if(!isFav&&fav)fav.remove();
+    }
+  });
 }
 
 function currentNavGroup(){
@@ -2545,7 +2814,7 @@ async function saveRuntimeConfig(){
   if(!Object.keys(values).length){toast('没有改动');return;}
   const btn=document.getElementById('runtimeCfgSaveBtn');btn.disabled=true;
   try{
-    const d=await api('/api/v1/settings/runtime-config',{method:'POST',body:JSON.stringify({values,clear:[]})});
+    const d=await api('/api/v1/settings/runtime-config',{method:'POST',body:JSON.stringify({values,clear:[],expected_rev:(_runtimeCfg&&_runtimeCfg.rev!=null)?_runtimeCfg.rev:null})});
     _runtimeCfg=d;renderRuntimeConfig(d);toast('配置已保存，即时生效');loadDashboard();
   }catch(e){toast('保存失败：'+e.message);}
   btn.disabled=false;
@@ -2553,7 +2822,7 @@ async function saveRuntimeConfig(){
 async function clearRuntimeOverride(key){
   if(!confirm('确认清除该项页面覆盖，恢复环境变量原值？'))return;
   try{
-    const d=await api('/api/v1/settings/runtime-config',{method:'POST',body:JSON.stringify({values:{},clear:[key]})});
+    const d=await api('/api/v1/settings/runtime-config',{method:'POST',body:JSON.stringify({values:{},clear:[key],expected_rev:(_runtimeCfg&&_runtimeCfg.rev!=null)?_runtimeCfg.rev:null})});
     _runtimeCfg=d;renderRuntimeConfig(d);toast('已恢复环境变量');loadDashboard();
   }catch(e){toast('恢复失败：'+e.message);}
 }
@@ -2562,7 +2831,7 @@ async function clearRuntimeOverrides(){
   if(!keys.length){toast('当前没有页面覆盖');return;}
   if(!confirm('清除全部 '+keys.length+' 项页面覆盖，恢复环境变量原值？'))return;
   try{
-    const d=await api('/api/v1/settings/runtime-config',{method:'POST',body:JSON.stringify({values:{},clear:keys.concat(['tmdb_api_key'])})});
+    const d=await api('/api/v1/settings/runtime-config',{method:'POST',body:JSON.stringify({values:{},clear:keys,expected_rev:(_runtimeCfg&&_runtimeCfg.rev!=null)?_runtimeCfg.rev:null}) /* UX-14：不清 TMDB Key */});
     _runtimeCfg=d;renderRuntimeConfig(d);toast('已恢复全部环境变量');loadDashboard();
   }catch(e){toast('恢复失败：'+e.message);}
 }
@@ -2968,6 +3237,7 @@ function syncMidnightBtn(){
 }
 function goLibrary(cat,deferLoad){
   if(state.tab!=='library'&&!confirmLeaveIfDirty('library'))return;
+  _navStack=[];updateBackBtn();
   const prevCat=state.category;const prevViewMode=state.viewMode;
   state.tab='library';state.category=cat||'';state.subGroup='';state.region='';state.decade='';state.midnightTier='';state.midnightRegion='';state.only4k=false;state.qualityTier='';state.onlyAnim=false;state.excludeAnim=false;state.minRating=0;state.smartPlaylistId='';state.smartPlaylistName='';state.personalTag='';state.midnightFilter='all';state.collectionId='';state.collectionName='';state.personName='';state.page=1;
   if(state.category==='午夜剧场'){
@@ -3019,6 +3289,7 @@ function saveCurrentSliceAsSmartPlaylist(){
   });
 }
 function viewSmartPlaylist(id,name){
+  pushNav();
   state.tab='library';state.category='';state.region='';state.decade='';state.only4k=false;state.qualityTier='';state.onlyAnim=false;state.minRating=0;
   state.collectionId='';state.collectionName='';state.personName='';state.smartPlaylistId=id;state.smartPlaylistName=name;state.page=1;
   ['library','board','subs','collections','persons','history','ratings','missing','tombstones','center','mapping','guide'].forEach(k=>{const el=document.getElementById('tab-'+k);if(el)el.style.display=k==='library'?'block':'none';});
@@ -3052,6 +3323,7 @@ async function pickRandomRewatch(){
   openDetail(d.items[0].work_id);
 }
 function viewCollection(id,name){
+  pushNav();
   state.tab='library';state.category='';state.smartPlaylistId='';state.smartPlaylistName='';state.collectionId=id;state.collectionName=name;state.personName='';state.page=1;
   const optCol=document.getElementById('optColOrder'),sortEl=document.getElementById('sortSel');
   if(optCol)optCol.style.display='';
@@ -3059,14 +3331,29 @@ function viewCollection(id,name){
   ['library','board','subs','collections','persons','history','missing','tombstones','center','mapping','guide'].forEach(k=>document.getElementById('tab-'+k).style.display=k==='library'?'block':'none');
   updateNavActive();loadWorks();
 }
-function viewPersonWorks(name){
-  state.tab='library';state.category='';state.smartPlaylistId='';state.smartPlaylistName='';state.collectionId='';state.collectionName='';state.personName=name;state.page=1;
+async function viewPersonWorks(name){
+  const personName=String(name||'').trim();if(!personName)return;
+  // v2.5.9：评分中心等任意来源点演职员，直接跳人物作品页上方人物区；
+  // 先压返回栈（来源页+详情+滚动原位），再清残留筛选防跳到空/错页。
+  pushNav();
+  state.tab='library';state.category='';state.subGroup='';state.region='';state.decade='';
+  state.midnightTier='';state.midnightRegion='';state.only4k=false;state.qualityTier='';
+  state.onlyAnim=false;state.excludeAnim=false;state.minRating=0;
+  state.smartPlaylistId='';state.smartPlaylistName='';state.personalTag='';state.midnightFilter='all';
+  state.collectionId='';state.collectionName='';state.personName=personName;state.page=1;
   const optCol=document.getElementById('optColOrder'),sortEl=document.getElementById('sortSel');
   if(optCol)optCol.style.display='none';
-  if(sortEl&&sortEl.value==='collection')sortEl.value='rating';
+  if(sortEl&&(sortEl.value==='collection'||sortEl.value==='my_rating'))sortEl.value='rating';
+  ['q','grpSel','stSel'].forEach(id=>{const el=document.getElementById(id);if(el)el.value=id==='stSel'?'all':'';});
   closeModal();
   ['library','board','subs','collections','persons','history','missing','tombstones','center','mapping','guide'].forEach(k=>document.getElementById('tab-'+k).style.display=k==='library'?'block':'none');
-  updateNavActive();loadWorks();
+  updateNavActive();updateBackBtn();
+  try{
+    await loadWorks();
+    const head=document.getElementById('libTitle');
+    if(head)head.scrollIntoView({behavior:'smooth',block:'start'});
+    else window.scrollTo({top:0,behavior:'smooth'});
+  }catch(e){toast('人物作品加载失败：'+e.message);}
 }
 
 /* ========== 影院焦点横幅（仅在首页无搜索且第 1 页展现） ========== */
@@ -3138,7 +3425,7 @@ function renderHomeBoard(){
   const o=b.overview||{};
   const kpis=[[fmt(o.movies),'电影'],[fmt(o.series),'剧集'],[fmt(o.episodes),'总集数'],
     [fmt(o.play_count),'播放次数'],[fmt(o.active_audience),'活跃观众'],[fmt(o.duration_hours),'播放时长（小时）']];
-  const libs=(b.libraries||[]).map(x=>`<div class="hb-lib ${x.has_custom?'hb-lib-custom':'hb-lib-generated'}" onclick="goLibrary('${esc(x.name)}')" title="${esc(x.name)}">
+  const libs=(b.libraries||[]).map(x=>`<div class="hb-lib ${x.has_custom?'hb-lib-custom':'hb-lib-generated'}" onclick="goLibrary('${escJs(x.name)}')" title="${esc(x.name)}">
       ${x.poster_url?`<img src="${esc(x.poster_url)}" alt="${esc(x.name)}" loading="lazy" onerror="this.remove()">`:''}
       ${(x.has_custom||!x.poster_url)?`<div class="hb-lib-t">${esc(x.name)}</div><div class="hb-lib-c">${fmt(x.count)} 部</div>`:''}</div>`).join('');
   const recent=(b.recent||[]).map(x=>_hbPosterCard(x,`${x.year||''}${x.rating?' · '+Number(x.rating).toFixed(1)+'分':''}`)).join('')||'<div class="note">暂无最近入库</div>';
@@ -3178,8 +3465,11 @@ function renderHomeBoard(){
     </div>`;
 }
 
+let _dashSeq=0;
 async function loadDashboard(){
+  const _seq=++_dashSeq;
   const d=await api('/api/v1/dashboard?adult_mode='+currentAdultMode());
+  if(_seq!==_dashSeq)return;
   state.dash=d;
   renderHomeBoard();
   document.getElementById('verText').textContent='v'+d.version;
@@ -3211,18 +3501,18 @@ async function loadDashboard(){
     const lockIco=isMid?'<svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>':'';
     const headStyle=isMid?'margin-top:4px;border-top:1px dashed var(--border);padding-top:9px;color:#e879f9':'';
     if(!kids.length){
-      return `<button class="nav-btn" data-nav="${esc(c.name)}" onclick="goLibrary('${esc(c.name)}')" style="${headStyle}">
+      return `<button class="nav-btn" data-nav="${esc(c.name)}" onclick="goLibrary('${escJs(c.name)}')" style="${headStyle}">
         <span class="nav-left">${lockIco}<span>${esc(c.name)}</span></span>
         <span class="nav-cnt">${fmt(c.count)}</span>
       </button>`;
     }
     const closed=c.name!==_openCat;
-    return `<button class="nav-btn nav-group-head${closed?' closed':''}" data-nav="${esc(c.name)}" data-cat-group="${esc(c.name)}" aria-expanded="${String(!closed)}" title="点一级展开/收起二级栏目" onclick="toggleCatNav('${esc(c.name)}')" style="${headStyle}">
+    return `<button class="nav-btn nav-group-head${closed?' closed':''}" data-nav="${esc(c.name)}" data-cat-group="${esc(c.name)}" aria-expanded="${String(!closed)}" title="点一级展开/收起二级栏目" onclick="toggleCatNav('${escJs(c.name)}')" style="${headStyle}">
       <span class="nav-left">${lockIco}<span>${esc(c.name)}</span></span>
       <span class="nav-right"><span class="nav-cnt">${fmt(c.count)}</span>${foldChevHtml()}</span>
     </button>
     <div class="nav-sub${closed?' closed':''}" id="navSub-cat-${TOP_GROUPS.indexOf(c.name)}">
-      ${kids.map(k=>`<button class="nav-btn" data-nav="cat:${esc(c.name)}:${esc(k.key)}" data-cat-child="${esc(c.name)}|${esc(k.key)}" onclick="goLibrarySub('${esc(c.name)}','${esc(k.key)}')"><span class="nav-left">${esc(k.name)}</span><span class="nav-cnt">${fmt(k.count)}</span></button>`).join('')}
+      ${kids.map(k=>`<button class="nav-btn" data-nav="cat:${esc(c.name)}:${esc(k.key)}" data-cat-child="${esc(c.name)}|${esc(k.key)}" onclick="goLibrarySub('${escJs(c.name)}','${escJs(k.key)}')"><span class="nav-left">${esc(k.name)}</span><span class="nav-cnt">${fmt(k.count)}</span></button>`).join('')}
     </div>`;
   }).join('');
 
@@ -3303,10 +3593,10 @@ async function loadDashboard(){
     return `<div class="row">
       <div><b>${esc(s.name)}</b> <span class="note">· ${role} · ${s.health}</span></div>
       <div style="display:flex;gap:6px;align-items:center">
-        ${s.kind!=='emby_provider'?`<span class="note">${s.last_success_at?new Date(s.last_success_at).toLocaleDateString('zh-CN'):'未同步'}</span><button class="btn ghost sm" onclick="syncSource('${s.source_id}','${esc(s.name)}','${s.kind}')">同步</button>`:''}
-        ${s.username?`<button class="btn ghost sm" data-relogin-sid="${s.source_id}" style="${reloginStyle(s.source_id)}" onclick="openReloginModal('${s.source_id}','${esc(s.name)}','${esc(s.username)}',${!!s.has_saved_password})" title="输密码重新登录换 token，密码加密存储，401 时自动重登">${reloginLabel(s.source_id)}</button>`:''}
-        <button class="btn ghost sm" onclick="editSourceDisplayName('${s.source_id}','${esc(s.name)}','${esc(s.custom_name||'')}')" title="自定义这台 Emby 服的名称，同步到播放器显示">改服名</button>
-        ${s.kind!=='emby'&&s.kind!=='mp'?`<button class="btn danger sm" onclick="deleteSource('${s.source_id}','${esc(s.name)}')">移除</button>`:''}
+        ${s.kind!=='emby_provider'?`<span class="note">${s.last_success_at?new Date(s.last_success_at).toLocaleDateString('zh-CN'):'未同步'}</span><button class="btn ghost sm" onclick="syncSource('${s.source_id}','${escJs(s.name)}','${s.kind}')">同步</button>`:''}
+        ${s.username?`<button class="btn ghost sm" data-relogin-sid="${s.source_id}" style="${reloginStyle(s.source_id)}" onclick="openReloginModal('${s.source_id}','${escJs(s.name)}','${escJs(s.username)}',${!!s.has_saved_password})" title="输密码重新登录换 token，密码加密存储，401 时自动重登">${reloginLabel(s.source_id)}</button>`:''}
+        <button class="btn ghost sm" onclick="editSourceDisplayName('${s.source_id}','${escJs(s.name)}','${escJs(s.custom_name||'')}')" title="自定义这台 Emby 服的名称，同步到播放器显示">改服名</button>
+        ${s.kind!=='emby'&&s.kind!=='mp'?`<button class="btn danger sm" onclick="deleteSource('${s.source_id}','${escJs(s.name)}')">移除</button>`:''}
       </div>
     </div>`;
   }).join('')||'<div class="note">暂无来源</div>';
@@ -3326,12 +3616,14 @@ async function loadDashboard(){
       <div><b>${esc(f.name)}</b> ${f.is_legacy?'<span class="mt">历史冷备</span>':''} <span class="note">· ${fmtSize(f.size_bytes)} · ${new Date(f.modified_at).toLocaleString('zh-CN')}</span></div>
       <div style="display:flex;gap:6px">
         <a class="btn ghost sm" style="text-decoration:none" href="/api/v1/backups/${encodeURIComponent(f.name)}/download">下载</a>
-        ${!f.is_legacy?`<button class="btn ghost sm" onclick="restoreBackup('${esc(f.name)}')">增量恢复</button>`:''}
+        ${!f.is_legacy?`<button class="btn ghost sm" onclick="restoreBackup('${escJs(f.name)}')">增量恢复</button>`:''}
       </div>
     </div>`).join('')||'<div class="note">暂无快照文件</div>';
 }
 
+let _worksSeq=0;
 async function loadWorks(){
+  const _wseq=++_worksSeq;
   saveRoute();
   if(state.category==='待观看'||state.category==='观看中'){await loadWatchQueue();return;}
   const q=document.getElementById('q').value.trim();
@@ -3343,7 +3635,7 @@ async function loadWorks(){
   const sort=document.getElementById('sortSel').value;
   const p=new URLSearchParams({page:state.page,page_size:48,sort_by:sort,sort_order:state.sortOrder});
   if(q)p.set('q',q);
-  const isMidView=state.midnightMode||state.category==='午夜剧场';
+  const isMidView=!state.personName&&(state.midnightMode||state.category==='午夜剧场');
   if(state.smartPlaylistId){
     p.set('smart_playlist_id',state.smartPlaylistId);
   }else if(isMidView){
@@ -3384,7 +3676,7 @@ async function loadWorks(){
     const dynTags=(state.dash?.rewatch_tags)||[];
     rwPills.innerHTML=
       subs.map(([k,lb])=>`<button class="rpill ${state.subGroup===k?'on':''}" onclick="setRwSub('${k}')">${lb}</button>`).join('')+
-      (dynTags.length?'<span class="rw-sep"></span>'+dynTags.map(t=>`<button class="rpill ${t.name==='10分殿堂'?'gold':''} ${state.personalTag===t.name?'on':''}" onclick="setRwTag('${esc(t.name)}')">${esc(t.name)} <span style="opacity:.7">${t.count}</span></button>`).join(''):'');
+      (dynTags.length?'<span class="rw-sep"></span>'+dynTags.map(t=>`<button class="rpill ${t.name==='10分殿堂'?'gold':''} ${state.personalTag===t.name?'on':''}" onclick="setRwTag('${escJs(t.name)}')">${esc(t.name)} <span style="opacity:.7">${t.count}</span></button>`).join(''):'');
     if(rwAct)rwAct.innerHTML=`<button class="btn ghost sm" onclick="pickRandomRewatch()">随机抽一部</button>`;
     rwBar.classList.add('on');
   }else if(isMidView){
@@ -3430,6 +3722,7 @@ async function loadWorks(){
   renderHomeHero(isPureHome);
 
   const d=await api('/api/v1/works?'+p.toString());
+  if(_wseq!==_worksSeq)return;
   // 「全部类别」下拉只显示当前视图内有资源的类别（带数量）；已选类别即使为 0 也保留
   if(grpEl&&d.sub_group_counts){
     const grpLabels=[['movie','电影'],['tv','电视剧'],['anime','动漫'],['variety','综艺'],['doc','纪录片'],['concert','演唱会'],['kids','儿童片']].concat(state.category==='影视收藏'?[['midnight','午夜剧场']]:[]);
@@ -3478,8 +3771,9 @@ async function loadWorks(){
     subEl.style.display='none';backBtn.style.display='inline-flex';
   }else{
     titleEl.textContent=isPureHome?'精选片库':'全部影视';
-    subEl.style.display='none';backBtn.style.display='none';
+    subEl.style.display='none';backBtn.style.display=_navStack.length?'inline-flex':'none';
   }
+  updateBackBtn();
 
   const grid=document.getElementById('grid');grid.style.display='';
   if(!d.items.length){grid.innerHTML='<div class="note">当前筛选暂无作品。</div>';document.getElementById('pager').innerHTML='';return;}
@@ -3496,7 +3790,7 @@ async function loadWorks(){
       <div class="img">
         <div class="fallback-t">${esc(w.title)}</div>
         ${w.year?`<div class="fallback-y">${w.year}</div>`:''}
-        <img loading="lazy" decoding="async" src="${rawPoster}" onerror="this.style.display='none'">
+        <img loading="lazy" decoding="async" alt="${esc(w.title)} 海报" src="${rawPoster}" onerror="this.style.display='none'">
         <div class="img-vignette"></div>
         ${w.rating?`<span class="score-badge"${isMissing?' style="right:26px"':''}>★ ${Number(w.rating).toFixed(1)}</span>`:''}
         ${isMissing?'<span class="missing-dot" title="缺源：源池全无资源"></span>':''}
@@ -3716,19 +4010,24 @@ async function openDetail(id){
             ${w.rating?'★ '+Number(w.rating).toFixed(1):''}${m.critic_rating?' · 影评 '+m.critic_rating+'%':''}${m.official_rating?' · '+m.official_rating:''}${mins?' · '+mins:''}${m.status?' · '+(m.status==='Ended'?'已完结':'连载中'):''}
           </div>
           <div class="note">${(w.genres||[]).join(' / ')||'—'} · ${(w.origin_country||[]).join(' / ')||'—'} · 分类：<b>${esc(w.top_group||'')} · ${esc(w.category)}${w.sub_category?' · '+esc(w.sub_category):''}</b>${w.category_locked?' (已锁)':''}</div>
-          <div class="note" style="margin-top:4px">TMDB <code>${w.tmdb_id||'—'}</code> · IMDb <code>${w.imdb_id||'—'}</code> · 画质 <b>${esc(w.best_quality||'—')}</b></div>
-          <div class="note" style="margin-top:4px">入库状态：<b>${esc(w.source_label||(w.asset_status==='owned'?'已入库':'未入库'))}</b>${w.asset_status!=='owned'?' · 主库没有此作品':''}${w.provider_availability==='available'?' · 源池有资源可播':w.provider_availability==='missing'?' · 源池全无资源（右上角橘黄点）':w.asset_status!=='owned'?' · 源池未探测':''}</div>
-          ${w.watch?`<div class="note" style="margin-top:4px">追看状态：<b>${esc(w.watch.watch_label||w.watch.bucket_label||'')}</b>${(w.watch.source_labels||[]).length?' · 来源 '+esc(w.watch.source_labels.join(' · ')):''}${w.watch.bucket==='watching'&&w.media_type!=='movie'?' · 已看 '+(w.watch.ep_played||0)+'/已播 '+(w.watch.ep_aired||0)+' · 还差 '+(w.watch.ep_remaining||0)+' 集':''}</div>`:''}
-          <div style="display:flex;gap:7px;flex-wrap:wrap;margin-top:14px">
-            <button class="btn ${w.is_pinned?'':'ghost'} sm" onclick="saveReview('${w.work_id}',{is_pinned:${!w.is_pinned}})">${w.is_pinned?'▲ 已置顶':'△ 分区置顶'}</button>
-            <button class="btn ${w.is_favorite?'':'ghost'} sm" onclick="toggleFav('${w.work_id}',${!w.is_favorite})">${w.is_favorite?'★ 已收藏':'☆ 加入收藏'}</button>
-            <button class="btn ${w.is_played?'':'ghost'} sm" onclick="togglePlayed('${w.work_id}',${!w.is_played})">${w.is_played?'✓ 已观看':'○ 标为已看'}</button>
-            ${w.category==='午夜剧场'?`<button class="btn ${w.midnight_tier==='art'?'':'ghost'} sm" onclick="setMidnightTier('${w.work_id}','art')" title="归为午夜艺术情色佳作">艺术情色</button><button class="btn ${w.midnight_tier==='adult'?'':'ghost'} sm" onclick="setMidnightTier('${w.work_id}','adult')" title="归为午夜感官三级">感官三级</button>`:''}
-            ${w.watch&&['dismissed','snoozed'].includes(w.watch.bucket)?`<button class="btn ghost sm" onclick="wqAction('${w.work_id}','resume')">恢复追看</button>`:w.watch&&['queued','watching','caught_up'].includes(w.watch.bucket)?`<button class="btn ghost sm" onclick="wqAction('${w.work_id}','remove')">移出追看</button><button class="btn ghost sm" onclick="wqAction('${w.work_id}','snooze')">搁置</button>`:`<button class="btn ghost sm" onclick="wqAction('${w.work_id}','join')">加入待观看</button>`}
+          <div class="note" style="margin-top:4px">TMDB ${w.tmdb_id?`<a href="https://www.themoviedb.org/${w.media_type==='movie'?'movie':'tv'}/${w.tmdb_id}" target="_blank" rel="noopener noreferrer" title="新窗口打开 TMDB 条目"><code>${w.tmdb_id}</code></a>`:'<code>—</code>'} · IMDb ${w.imdb_id?`<a href="https://www.imdb.com/title/${w.imdb_id}/" target="_blank" rel="noopener noreferrer" title="新窗口打开 IMDb 条目"><code>${w.imdb_id}</code></a>`:'<code>—</code>'}</div>
+          <div class="status-badges" id="detailStatusBadges">
+            <span class="sbadge ${w.asset_status==='owned'?'ok':'warn'}"><b>${esc(w.source_label||(w.asset_status==='owned'?'已入库':'未入库'))}</b>${w.asset_status!=='owned'?' · 主库没有':''}</span>
+            ${w.provider_availability==='available'?'<span class="sbadge srcok">源池有资源可播</span>':w.provider_availability==='missing'?'<span class="sbadge warn">源池全无资源</span>':w.asset_status!=='owned'?'<span class="sbadge">源池未探测</span>':''}
+            ${w.watch?`<span class="sbadge">追看 <b>${esc(w.watch.watch_label||w.watch.bucket_label||'')}</b>${w.watch.bucket==='watching'&&w.media_type!=='movie'?' · 已看 '+(w.watch.ep_played||0)+'/已播 '+(w.watch.ep_aired||0)+' · 还差 '+(w.watch.ep_remaining||0)+' 集':''}</span>${(w.watch.source_labels||[]).length?`<span class="sbadge">来源 ${esc(w.watch.source_labels.join(' · '))}</span>`:''}`:''}
+            ${w.best_quality?`<span class="sbadge">画质 <b>${esc(w.best_quality)}</b></span>`:''}
+          </div>
+          <div class="detail-actions">
+            <button id="detailFavBtn" class="btn ${w.is_favorite?'':'ghost'} sm" onclick="toggleFav('${w.work_id}',${!w.is_favorite})">${w.is_favorite?'★ 已收藏':'☆ 加入收藏'}</button>
+            ${(w.asset_status!=='owned'||w.provider_availability==='missing')?`<button id="detailMpSubBtn" class="btn ${w.subscription&&w.subscription.status!=='ended'?'':'ghost'} sm" ${w.mp_configured?'':'disabled title="尚未配置 MoviePilot 地址或 API Token"'} onclick="toggleMpSubscribe('${w.work_id}',${!!(w.subscription&&w.subscription.status!=='ended')})">${w.subscription&&w.subscription.status!=='ended'?'✓ 已在MP订阅 · 取消':'＋ 加入MP订阅'}</button>`:''}
+            <button id="detailPlayedBtn" class="btn ${w.is_played?'':'ghost'} sm" onclick="togglePlayed('${w.work_id}',${!w.is_played})">${w.is_played?'✓ 已观看':'○ 标为已看'}</button>
             <select id="addColSel" class="sel" style="height:30px;font-size:12px">${colOpts}</select>
             <button class="btn ghost sm" ${cols.length?'':'disabled'} onclick="addWorkToCol('${w.work_id}')">加片单</button>
+            <button class="btn ${w.is_pinned?'':'ghost'} sm" onclick="saveReview('${w.work_id}',{is_pinned:${!w.is_pinned}})">${w.is_pinned?'▲ 已置顶':'△ 分区置顶'}</button>
+            ${w.watch&&['dismissed','snoozed'].includes(w.watch.bucket)?`<button class="btn ghost sm" onclick="wqAction('${w.work_id}','resume')">恢复追看</button>`:w.watch&&['queued','watching','caught_up'].includes(w.watch.bucket)?`<button class="btn ghost sm" onclick="wqAction('${w.work_id}','remove')">移出追看</button><button class="btn ghost sm" onclick="wqAction('${w.work_id}','snooze')">搁置</button>`:`<button class="btn ghost sm" onclick="wqAction('${w.work_id}','join')">加入待观看</button>`}
+            ${w.category==='午夜剧场'?`<button class="btn ${w.midnight_tier==='art'?'':'ghost'} sm" onclick="setMidnightTier('${w.work_id}','art')" title="归为午夜艺术情色佳作">艺术情色</button><button class="btn ${w.midnight_tier==='adult'?'':'ghost'} sm" onclick="setMidnightTier('${w.work_id}','adult')" title="归为午夜感官三级">感官三级</button>`:''}
             ${state.collectionId?`<button class="btn ghost sm" onclick="removeWorkFromCol('${state.collectionId}','${w.work_id}')">移出片单</button>`:''}
-            <button class="btn ghost sm" onclick="closeModal()">关闭</button>
+            <button class="btn ghost sm btn-close" onclick="closeModal()">关闭</button>
           </div>
         </div>
       </div>
@@ -3743,7 +4042,7 @@ async function openDetail(id){
       <div id="dt-intro">
         <div class="rate-box">
           <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px">
-            <div style="font-size:13px;font-weight:600">我的评分（1~10 整分 · 仅 10 分或标「值得重刷」进「百看不厌」）</div>
+            <div style="font-size:13px;font-weight:600">我的评分（1~10 整分 · 8 分以上自动收藏 · 10 分或标「值得重刷」进「百看不厌」）</div>
             <div style="display:flex;gap:6px;align-items:center">
               <button class="btn ${w.rewatch_worthy?'':'ghost'} sm" onclick="saveReview('${w.work_id}',{rewatch_worthy:${!w.rewatch_worthy}})">${w.rewatch_worthy?'★ 值得重刷':'☆ 值得重刷'}</button>
               <button class="btn ghost sm" onclick="saveReview('${w.work_id}',{rewatch_count:${(w.rewatch_count||0)+1}})">已刷 ${w.rewatch_count||0} 次 (+1)</button>
@@ -3755,7 +4054,7 @@ async function openDetail(id){
           <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:10px">
             ${[...new Set(['下饭神器','音画试机','解压爽片','情绪治愈','神作细品',...(w.personal_tags||[])])].map(tg=>{
               const has=(w.personal_tags||[]).includes(tg);
-              return `<button class="ptag ${has?'on':''}" onclick="togglePersonalTag('${w.work_id}','${esc(tg)}')">${esc(tg)}</button>`;
+              return `<button class="ptag ${has?'on':''}" onclick="togglePersonalTag('${w.work_id}','${escJs(tg)}')">${esc(tg)}</button>`;
             }).join('')}
             <input class="search" id="customTagIn" placeholder="+ 自定义标签回车" style="width:126px;height:28px;font-size:11.5px;border-radius:999px" onkeydown="if(event.key==='Enter'){event.preventDefault();addCustomTag('${w.work_id}');}">
           </div>
@@ -3765,13 +4064,13 @@ async function openDetail(id){
           </div>
         </div>
         <p class="note" style="color:var(--text2);margin-top:0">${esc(w.overview||'暂无简介')}</p>
-        ${(m.people||[]).length?`<div class="note" style="margin-top:8px"><b>演职员</b>（点姓名看作品，点 ★ 收藏人物）：<div style="margin-top:6px">${(m.people||[]).slice(0,16).map(p=>{
+        ${(m.people||[]).length?`<div style="margin-top:14px"><div class="note"><b>演职员</b>（两行左右滑动 · 点姓名看作品，点 ★ 收藏人物）</div><div class="people-row" style="--pcols:${Math.max(1,Math.ceil((m.people||[]).length/2))}">${(m.people||[]).map(p=>{
           const nm=String(p.Name||'').trim();if(!nm)return '';
           const role=p.Type==='Director'?'导演':'演员';
           const _dsc=(_detailWork&&_detailWork.category==='午夜剧场')||state.viewMode==='midnight'?'midnight':'regular';
           const isF=(state.favPersons||[]).some(fp=>String(fp.name||'').toLowerCase()===nm.toLowerCase()&&(fp.scope||'regular')===_dsc);
           const safeNm=nm.replace(/\\/g,'\\\\').replace(/'/g,"\\'");
-          return `<span class="pchip"><span class="pname" onclick="viewPersonWorks('${safeNm}')">${esc(nm)}${p.Type==='Director'?' (导)':''}</span><button class="pstar ${isF?'on':''}" title="${isF?'取消收藏人物':'收藏该人物'}" onclick="toggleFavPersonQuick('${safeNm}','${role}')">${isF?'★':'☆'}</button></span>`;
+          return `<span class="pchip"><span class="pname" title="查看该人物全部作品" onclick="viewPersonWorks(decodeURIComponent('${encodeURIComponent(nm)}'))">${esc(nm)}${p.Type==='Director'?' (导)':''}</span><button class="pstar ${isF?'on':''}" title="${isF?'取消收藏人物':'收藏该人物'}" onclick="toggleFavPersonQuick('${safeNm}','${role}')">${isF?'★':'☆'}</button></span>`;
         }).join('')}</div></div>`:''}
         ${(m.studios||[]).length?`<div class="note" style="margin-top:4px"><b>出品：</b>${esc((m.studios||[]).map(s=>s.Name).join(' · '))}</div>`:''}
         <div class="note" style="margin-top:4px"><b>来源轨迹：</b>${esc((w.intake_tags||[]).join('、')||'—')}</div>
@@ -3846,17 +4145,65 @@ async function deleteToTombstone(id,title){
 async function toggleFav(id,val){
   await api(`/api/v1/works/${id}/favorite`,{method:'POST',body:JSON.stringify({value:val})});
   toast(val?'已加入收藏（未看将自动归入「待观看」）':'已取消收藏');
-  await Promise.all([loadDashboard(),loadWorks(),openDetail(id)]);
+  await loadDashboard();await loadWorks();await openDetail(id);
 }
 async function togglePlayed(id,val){
   await api(`/api/v1/works/${id}/played`,{method:'POST',body:JSON.stringify({value:val})});
+  // 即时反馈：按钮与追看徽标先变，列表随后同步，不等重开详情
+  if(_detailWork&&_detailWork.work_id===id){
+    _detailWork.is_played=!!val;
+    const pb=document.getElementById('detailPlayedBtn');
+    if(pb){pb.textContent=val?'✓ 已观看':'○ 标为已看';pb.className='btn '+(val?'':'ghost')+' sm';pb.setAttribute('onclick',`togglePlayed('${id}',${!val})`);}
+    const badges=document.getElementById('detailStatusBadges');
+    if(badges&&val){
+      badges.querySelectorAll('.sbadge').forEach(b=>{if(b.textContent.includes('追看'))b.innerHTML='追看 <b>已看完</b>';});
+    }
+  }
   toast(val?'已标为已观看（自动归入对应媒体库）':'已标为未观看');
-  await Promise.all([loadDashboard(),loadWorks(),openDetail(id)]);
+  await loadDashboard();await loadWorks();await openDetail(id);
 }
 async function saveReview(id,patch){
-  await api(`/api/v1/works/${id}/review`,{method:'PATCH',body:JSON.stringify(patch)});
+  let r;
+  try{
+    r=await api(`/api/v1/works/${id}/review`,{method:'PATCH',body:JSON.stringify(patch)});
+  }catch(e){
+    toast('保存失败：'+(e&&e.message?e.message:e));
+    return;
+  }
+  if(patch&&patch.personal_rating!==undefined){
+    // 评分即时反馈：选中态已在按钮上，收藏按钮按后端真实 is_favorite 立刻刷新，不弹保存成功
+    // v2.5.13 中9：只局部更新计数与海报角标，不再全量 dashboard+works
+    const _oldRating=_detailWork&&_detailWork.work_id===id?(_detailWork.personal_rating||0):null;
+    const _oldFav=_detailWork&&_detailWork.work_id===id?!!_detailWork.is_favorite:null;
+    const _worthy=_detailWork&&_detailWork.work_id===id?!!_detailWork.rewatch_worthy:false;
+    if(_detailWork&&_detailWork.work_id===id){
+      _detailWork.personal_rating=r.personal_rating;
+      _detailWork.is_favorite=!!r.is_favorite;
+      document.querySelectorAll('.rnum').forEach((b,i)=>b.classList.toggle('on',r.personal_rating===i+1));
+      const fb=document.getElementById('detailFavBtn');
+      if(fb){
+        fb.textContent=r.is_favorite?'★ 已收藏':'☆ 加入收藏';
+        fb.className='btn '+(r.is_favorite?'':'ghost')+' sm';
+        fb.setAttribute('onclick',`toggleFav('${id}',${!r.is_favorite})`);
+      }
+    }
+    if(_oldRating!=null){
+      applyLocalCountDelta({
+        rated:(r.personal_rating?1:0)-(_oldRating?1:0),
+        rewatch:_worthy?0:((r.personal_rating===10?1:0)-(_oldRating===10?1:0)),
+        favorites:_oldFav==null?0:((r.is_favorite?1:0)-(_oldFav?1:0)),
+      });
+    }
+    patchPosterRating(id,r.personal_rating,r.is_favorite);
+    return;
+  }
   toast('已保存个人评分与重刷记录');
-  await Promise.all([loadDashboard(),loadWorks(),openDetail(id)]);
+  // v2.5.13 中9：重刷/短评/标签只重开详情局部刷新，计数增量本地算
+  if(patch&&patch.rewatch_worthy!==undefined&&_detailWork&&_detailWork.work_id===id
+     &&_detailWork.personal_rating!==10){
+    applyLocalCountDelta({rewatch:(patch.rewatch_worthy?1:0)-(_detailWork.rewatch_worthy?1:0)});
+  }
+  await openDetail(id);
 }
 async function togglePersonalTag(id,tag){
   const cur=Array.isArray(_detailWork?.personal_tags)?[..._detailWork.personal_tags]:[];
@@ -3936,17 +4283,20 @@ function toggleColCreate(){
   row.style.display=show?'flex':'none';
   if(show)document.getElementById('colName')?.focus();
 }
-const ASSIGN_OPTS=[['','仅我的片单'],['chinese_movies','华语电影'],['foreign_movies','外语电影'],['subs','订阅中心'],['calendar','播出日历'],['midnight','午夜剧场']];
-function assignSelectHtml(boxId,cur){
+const ASSIGN_OPTS=[['my','仅我的片单'],['chinese_movies','华语电影'],['foreign_movies','外语电影'],['subs','订阅中心'],['calendar','播出日历'],['midnight','午夜剧场']];
+const MIDNIGHT_ASSIGN_OPTS=[['my','仅我的片单'],['subs','订阅中心'],['calendar','播出日历'],['midnight','午夜剧场']];
+function assignSelectHtml(boxId,cur,isMidnight){
+  // 午夜管理视角只列当前模式存在的入口；全库/常规管理页保留全部可挂靠位置
+  const opts=(isMidnight&&currentAdultMode()==='only')?MIDNIGHT_ASSIGN_OPTS:ASSIGN_OPTS;
   return `<label class="note" style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px">归属
-    <select class="sel" style="height:26px;font-size:11.5px;padding:0 26px 0 9px" title="同时在归属合集里显示（仍保留在我的片单；华语/外语需切「片单合集」形态）" onchange="setCollectionAssignment('${boxId}',this.value)">
-    ${ASSIGN_OPTS.map(([v,t])=>`<option value="${v}" ${v===(cur||'')?'selected':''}>${t}</option>`).join('')}
+    <select class="sel" style="height:26px;font-size:11.5px;padding:0 26px 0 9px" title="${isMidnight&&currentAdultMode()==='only'?'午夜模式只列当前模式存在的归属入口':'移到归属合集里显示，不在我的片单重复（播放器按三档隔离；华语/外语需切「片单合集」形态）'}" onchange="setCollectionAssignment('${boxId}',this.value)">
+    ${opts.map(([v,t])=>`<option value="${v}" ${v===(cur||'my')?'selected':''}>${t}</option>`).join('')}
     </select></label>`;
 }
 async function setCollectionAssignment(boxId,containerKey){
   try{
-    const r=await api('/api/v1/collections/assignment',{method:'POST',body:JSON.stringify({boxset_id:boxId,container_key:containerKey})});
-    toast(containerKey?`已设归属「${r.assignment_label}」，同时在该合集显示`:'已取消归属，仅在我的片单显示');
+    const r=await api('/api/v1/collections/assignment',{method:'POST',body:JSON.stringify({boxset_id:boxId,container_key:containerKey,adult_mode:currentAdultMode()})});
+    toast(containerKey==='my'?'已移回我的片单显示':`已移到「${r.assignment_label}」显示（不在我的片单重复）`);
     await loadCollections();
   }catch(e){toast('设置归属失败：'+e.message);await loadCollections();}
 }
@@ -3958,14 +4308,20 @@ function plPosterHtml(covers,fallbackUrl,onclickAttr){
   if(one)return `<div class="pl-poster one"${click}><img loading="lazy" decoding="async" src="${one}" alt=""></div>`;
   return `<div class="pl-poster one"${click}><div class="pl-empty">暂无海报</div></div>`;
 }
+let _colSeq=0;
 async function loadCollections(){
+  const _cseq=++_colSeq;
   const am=currentAdultMode();
-  const [spList,tplList,list,midCols]=await Promise.all([
+  let spList,tplList,list,midCols;
+  try{
+  [spList,tplList,list,midCols]=await Promise.all([
     api('/api/v1/smart-playlists?adult_mode='+am).catch(()=>[]),
     api('/api/v1/smart-playlists/templates?adult_mode='+am).catch(()=>[]),
     api('/api/v1/collections?adult_mode='+am),
     state.viewMode==='normal'?api('/api/v1/collections?adult_mode=only').catch(()=>[]):Promise.resolve([]),
   ]);
+  }catch(e){toast('片单加载失败：'+e.message);return;}
+  if(_cseq!==_colSeq)return;
   _smartPlCache=spList;_smartTplCache=tplList;state.collections=list;
   const spBox=document.getElementById('smartPlList');
   if(spBox){
@@ -3986,7 +4342,7 @@ async function loadCollections(){
           <button class="btn ghost sm" onclick="renameSmartPlaylistByIdx(${idx})" title="编辑智能片单名称（Web 与播放器同步）">改名</button>
           <button class="btn ghost sm" onclick="openSmartPlaylistEditorByIdx(${idx})">调参数</button>
           <span class="note" style="font-size:11px">${sp.map_to_emby?'已映射播放器':'仅 Web 可见'}</span>
-          ${assignSelectHtml('uspl_'+sp.id,sp.assignment)}
+          ${assignSelectHtml('uspl_'+sp.id,sp.assignment,sp.is_midnight)}
           <button class="btn danger sm" style="margin-left:auto" onclick="deleteSmartPlaylist('${sp.id}','${sn}')">删除</button>
         </div>
         </div>
@@ -4042,7 +4398,7 @@ async function loadCollections(){
           <button class="btn ghost sm" ${i===0?'disabled':''} onclick="moveColCard(${i},-1)" title="前移">↑</button>
           <button class="btn ghost sm" ${i===list.length-1?'disabled':''} onclick="moveColCard(${i},1)" title="后移">↓</button>
           <button class="btn ghost sm" ${i===0?'disabled':''} onclick="topColCard(${i})" title="置顶">置顶</button>
-          ${assignSelectHtml(c.emby_id||('col_'+c.collection_id.replace(/-/g,'')),c.assignment)}
+          ${assignSelectHtml(c.emby_id||('col_'+c.collection_id.replace(/-/g,'')),c.assignment,c.is_midnight)}
           <button class="btn danger sm" style="margin-left:auto" onclick="deleteCollection('${c.collection_id}','${safeName}')">删除</button>
         </div>
       </div>
@@ -4115,7 +4471,7 @@ async function saveCustomColOrder(orderedCols){
 let _boxsetItems=[],_sublistContainers=[],_activeSublistKey='my';
 function markBoxsetDirty(){_boxsetDirty=true;const e=document.getElementById('boxsetDirty');if(e)e.style.display='';}
 function clearBoxsetDirty(){_boxsetDirty=false;const e=document.getElementById('boxsetDirty');if(e)e.style.display='none';}
-async function loadBoxsetsOrder(preferKey){
+async function loadBoxsetsOrder(preferKey,force){
   if(_sublistContainers.length)renderSublistSection();
   try{
     const d=await api('/api/v1/mapping/sublists?adult_mode='+currentAdultMode());
@@ -4123,8 +4479,11 @@ async function loadBoxsetsOrder(preferKey){
     if(preferKey&&_sublistContainers.some(c=>c.key===preferKey))_activeSublistKey=preferKey;
     else if(!_sublistContainers.some(c=>c.key===_activeSublistKey)&&_sublistContainers.length)_activeSublistKey=_sublistContainers[0].key;
     const cur=_sublistContainers.find(c=>c.key===_activeSublistKey);
-    _boxsetItems=cur?cur.items.map(x=>({...x})):[];
-    clearBoxsetDirty();
+    /* UX-06：有未保存编排时刷新不覆盖本地改动（保存后 force 重载） */
+    if(!_boxsetDirty||force){
+      _boxsetItems=cur?cur.items.map(x=>({...x})):[];
+      clearBoxsetDirty();
+    }
     renderSublistSection();
   }catch(e){
     if(!_boxsetItems.length)document.getElementById('boxsetOrderList').innerHTML='<div class="note">加载失败，请刷新重试</div>';
@@ -4156,7 +4515,7 @@ function renderSublistSection(){
   const cur=_sublistContainers.find(c=>c.key===_activeSublistKey);
   if(tabsEl){
     tabsEl.innerHTML=_sublistContainers.map(c=>`
-      <button class="sublist-tab ${c.key===_activeSublistKey?'on':''} ${c.active?'':'is-inactive'}" onclick="selectSublistContainer('${esc(c.key)}')">
+      <button class="sublist-tab ${c.key===_activeSublistKey?'on':''} ${c.active?'':'is-inactive'}" onclick="selectSublistContainer('${escJs(c.key)}')">
         <span>${esc(c.name)}</span>
         <span class="st-tag">${fmt(c.count)}</span>
         ${c.active?'':'<span class="st-tag">当前平铺</span>'}
@@ -4185,7 +4544,7 @@ function renderBoxsetsOrderEditor(){
         <span class="drag-grip" title="按住上下拖动排序">⋮⋮</span>
         <span class="vm-idx">${i+1}</span>
         <div>
-          <div style="font-size:13.5px;font-weight:600;color:var(--text)">${esc(x.name)} <span class="mt" style="margin-left:4px">${kLabel}</span> ${x.promoted?'<span class="mt" style="background:rgba(250,204,21,.16);color:#fde047;margin-left:4px">已升主映射 · 原合集内隐藏</span>':''} <span class="note" style="margin-left:4px">${fmt(x.count)} 部</span></div>
+          <div style="font-size:13.5px;font-weight:600;color:var(--text)">${esc(x.name)} <span class="mt" style="margin-left:4px">${kLabel}</span> ${x.promoted?'<span class="mt" style="background:rgba(250,204,21,.16);color:#fde047;margin-left:4px">已升主映射 · 子菜单默认隐藏</span>':''} <span class="note" style="margin-left:4px">${fmt(x.count)} 部</span></div>
         </div>
       </div>
       <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end">
@@ -4212,12 +4571,20 @@ async function togglePromoteBoxset(boxsetId,promoted){
     if(r.sublists&&r.sublists.containers){
       _sublistContainers=r.sublists.containers;
       const cur=_sublistContainers.find(c=>c.key===_activeSublistKey);
-      if(cur)_boxsetItems=cur.items.map(x=>({...x}));
+      if(cur){
+        const fresh=cur.items.map(x=>({...x}));
+        if(_boxsetDirty){ /* UX-06：升主刷新保留未保存排序/显隐 */
+          const byId=new Map(fresh.map(x=>[x.id,x]));
+          const kept=_boxsetItems.filter(x=>byId.has(x.id)).map(x=>({...byId.get(x.id),visible:x.visible}));
+          const seen=new Set(kept.map(x=>x.id));
+          _boxsetItems=[...kept,...fresh.filter(x=>!seen.has(x.id))];
+        }else _boxsetItems=fresh;
+      }
       renderSublistSection();
     }else{
       await loadBoxsetsOrder(_activeSublistKey);
     }
-    toast(promoted?'已升为首页主映射（原合集内自动隐藏，可在上方拖拽调整首页位置）':'已从首页主映射撤回（已恢复在原合集内显示）');
+    toast(promoted?'已升为首页主映射（子菜单默认隐藏，可在编排中手动显示/排序）':'已从首页主映射撤回（已恢复在原合集内显示）');
   }catch(e){
     toast('操作失败：'+e.message);
     await Promise.all([loadBoxsetsOrder(_activeSublistKey),loadEmbyViewsSettings()]);
@@ -4267,7 +4634,7 @@ async function saveBoxsetsOrder(){
   clearBoxsetDirty();
   const curName=(_sublistContainers.find(c=>c.key===key)||{}).name||'合集';
   toast(`「${curName}」子片单排序与显隐已保存，刷新播放器即刻生效`);
-  await Promise.all([loadBoxsetsOrder(key),loadEmbyViewsSettings()]);
+  await Promise.all([loadBoxsetsOrder(key,true),loadEmbyViewsSettings()]);
 }
 
 async function loadFavoritePersons(){
@@ -4392,7 +4759,7 @@ async function createCollection(){
   const created=await api('/api/v1/collections',{method:'POST',body:JSON.stringify({name,description})});
   const assignKey=(document.getElementById('colAssign')||{}).value||'';
   if(assignKey&&created.collection_id){
-    await api('/api/v1/collections/assignment',{method:'POST',body:JSON.stringify({boxset_id:'col_'+created.collection_id.replace(/-/g,''),container_key:assignKey})});
+    await api('/api/v1/collections/assignment',{method:'POST',body:JSON.stringify({boxset_id:'col_'+created.collection_id.replace(/-/g,''),container_key:assignKey,adult_mode:currentAdultMode()})});
   }
   document.getElementById('colName').value='';document.getElementById('colDesc').value='';
   if(document.getElementById('colAssign'))document.getElementById('colAssign').value='';
@@ -4585,7 +4952,7 @@ function renderBaseSources(d){
           <option value="none" ${base.kind==='none'?'selected':''}>不设置基本盘源</option>
         </select>
         <button class="btn sm" onclick="saveBaseSource()">保存基本盘源</button>
-        ${base.kind==='emby'&&base.ref_source_id?`<button class="btn ghost sm" onclick="editSourceDisplayName('${base.ref_source_id}','${esc(base.name||'')}','${esc(base.custom_name||'')}')" title="自定义基本盘 Emby 服的名称，同步到播放器显示">改服名</button>`:''}
+        ${base.kind==='emby'&&base.ref_source_id?`<button class="btn ghost sm" onclick="editSourceDisplayName('${base.ref_source_id}','${escJs(base.name||'')}','${escJs(base.custom_name||'')}')" title="自定义基本盘 Emby 服的名称，同步到播放器显示">改服名</button>`:''}
       </div>
     </div>
   </div>
@@ -4906,6 +5273,26 @@ function mpPushBtnHtml(workId){
 function refreshMpPushBtn(workId){
   document.querySelectorAll(`[data-mp-push="${workId}"]`).forEach(b=>{b.outerHTML=mpPushBtnHtml(workId);});
 }
+async function toggleMpSubscribe(workId,subscribed){
+  const btn=document.getElementById('detailMpSubBtn');
+  if(subscribed&&!confirm('确认取消这部作品的 MP 订阅？取消后 MoviePilot 将不再自动搜索下载。'))return;
+  if(btn){btn.disabled=true;btn.textContent=subscribed?'取消中…':'加入中…';}
+  try{
+    const season=(_detailWork&&_detailWork.media_type==='tv')?Math.max(1,...((_detailWork.episodes||[]).map(e=>e.season||1))):null;
+    const payload={adult_mode:currentAdultMode()};if(season)payload.season=season;
+    const r=await api(`/api/v1/works/${workId}/mp-subscribe`,{method:subscribed?'DELETE':'POST',body:subscribed?undefined:JSON.stringify(payload)});
+    if(r&&r.ok===false)throw new Error(r.message||'MoviePilot 未确认成功');
+    toast(subscribed?'已取消 MP 订阅':'已加入 MP 订阅');
+    if(_detailWork&&_detailWork.work_id===workId)_detailWork.subscription=subscribed?{status:'ended'}:{status:'active'};
+    if(_mpPushState[workId])_mpPushState[workId]={state:subscribed?'idle':'done'};
+    if(_mcData){[...(_mcData.items||[]),...(_mcData.stale_items||[])].forEach(w=>{if(w.work_id===workId)w.mp_subscribed=!subscribed;});}
+    await openDetail(workId);
+    loadMpSubs();loadSubsWall();
+  }catch(e){
+    toast((subscribed?'取消':'加入')+' MP 订阅失败：'+e.message);
+    if(btn){btn.disabled=false;btn.textContent=subscribed?'✓ 已在MP订阅 · 取消':'＋ 加入MP订阅';}
+  }
+}
 async function pushMpSubscribe(workId){
   const cur=_mpPushState[workId];
   if(cur?.state==='pushing'||cur?.state==='done')return;
@@ -4913,7 +5300,7 @@ async function pushMpSubscribe(workId){
   _mpPushState[workId]={state:'pushing'};
   refreshMpPushBtn(workId);
   try{
-    const r=await api(`/api/v1/works/${workId}/mp-subscribe`,{method:'POST',body:'{}'});
+    const r=await api(`/api/v1/works/${workId}/mp-subscribe`,{method:'POST',body:JSON.stringify({adult_mode:currentAdultMode()})});
     if(r&&r.ok===false)throw new Error(r.message||'MoviePilot 拒绝了订阅');
     _mpPushState[workId]={state:'done'};
     if(_mcData){[...(_mcData.items||[]),...(_mcData.stale_items||[])].forEach(w=>{if(w.work_id===workId)w.mp_subscribed=true;});}
@@ -5161,7 +5548,7 @@ async function loadProviderStats(prefix,manual){
         ${((x.lines&&x.lines.length)||x.unassigned_total)?`<div class="pvst-lines">${(x.lines||[]).map(L=>`<div class="pvst-line ${L.bad?'bad':(L.state==='ok'?'ok':'')}"><span class="dot"></span><b>${esc(L.label)}</b><span>${esc(L.state_text)}${L.last_status?' · HTTP '+L.last_status:''}</span>${L.latency_ms?`<span>${L.latency_ms}ms</span>`:''}<span>${L.last_success_at?'最近成功 '+esc(L.last_success_at):'无成功记录'}</span><span title="累计共${L.cumulative_total||0}次/错${L.cumulative_errors||0}">本时段共${L.total||0}次/错${L.errors||0}</span></div>`).join('')}${x.unassigned_total?`<div class="pvst-line"><span class="dot"></span><b>未归线</b><span>历史数据/无线路请求</span><span>本时段共${x.unassigned_total}次/错${x.unassigned_errors||0}</span></div>`:''}</div>`:''}
         <div class="pvst-trend">${bars}</div>
         <div class="note" style="display:flex;justify-content:space-between"><span>${esc(trend[0]?.label||'')}</span><span>${hours<=24?'每小时趋势':'每日趋势'}</span><span>${esc(trend[trend.length-1]?.label||'')}</span></div>
-        ${open?`<div style="margin-top:10px"><button class="btn ghost sm" onclick="resetProviderCircuit('${x.source_id}','${esc(x.name)}')">换好 token 后重置熔断</button></div>`:''}
+        ${open?`<div style="margin-top:10px"><button class="btn ghost sm" onclick="resetProviderCircuit('${x.source_id}','${escJs(x.name)}')">换好 token 后重置熔断</button></div>`:''}
       </div>`;
     }).join('')+'</div><div class="note" style="margin-top:10px">'+esc(d.scope_note||'')+' · 生成于 '+esc((d.generated_at||'').replace('T',' ').slice(0,19))+'</div>';
     if(P==='board'){try{localStorage.setItem(_ck,JSON.stringify({html:el.innerHTML,badge:(document.getElementById('boardPvStatsBadge')||{}).textContent||'',alerts:(document.getElementById('boardProviderStatsAlerts')||{}).innerHTML||'',at:new Date().toLocaleTimeString('zh-CN',{hour12:false}),ts:Date.now()}));}catch(e){}
@@ -5211,7 +5598,7 @@ function renderProviderList(){
             </div>
             <div style="display:flex;gap:5px;margin-top:6px;flex-wrap:wrap">
               <button class="btn ghost sm" onclick="addLineRow('${p.source_id}')">+ 加一条线路</button>
-              ${(p.lines||[]).length>1?`<button class="btn ghost sm" onclick="promoteFastestLine('${p.source_id}','${esc(p.name)}')">最快节点置顶</button>`:''}
+              ${(p.lines||[]).length>1?`<button class="btn ghost sm" onclick="promoteFastestLine('${p.source_id}','${escJs(p.name)}')">最快节点置顶</button>`:''}
               <button class="btn sm" onclick="saveProviderLines('${p.source_id}')">保存线路</button>
             </div>
           </details>
@@ -5222,10 +5609,10 @@ function renderProviderList(){
         <button class="btn ghost sm" ${i===_providers.length-1?'disabled':''} onclick="moveProvider(${i},1)" title="降低优先级">↓</button>
         <button class="btn ghost sm" ${i===0?'disabled':''} onclick="topProvider(${i})" title="设为主线路">置顶</button>
         <button class="btn ghost sm" onclick="openScopeModal('${p.source_id}')">适用范围</button>
-        <button class="btn ghost sm" onclick="testProvider('${p.source_id}','${esc(p.name)}')">测速</button>
-        <button class="btn ghost sm" onclick="editProviderPublicUrl('${p.source_id}','${esc(p.name)}','${esc(p.public_url||p.effective_public_url||'')}')">对外直链</button>
+        <button class="btn ghost sm" onclick="testProvider('${p.source_id}','${escJs(p.name)}')">测速</button>
+        <button class="btn ghost sm" onclick="editProviderPublicUrl('${p.source_id}','${escJs(p.name)}','${escJs(p.public_url||p.effective_public_url||'')}')">对外直链</button>
         <button class="btn ${p.provider_enabled?'':'ghost'} sm" onclick="toggleProvider('${p.source_id}',${!p.provider_enabled})">${p.provider_enabled?'已加入线路':'未加入'}</button>
-        ${p.kind!=='emby'?`<button class="btn danger sm" onclick="deleteSource('${p.source_id}','${esc(p.name)}')">移除</button>`:''}
+        ${p.kind!=='emby'?`<button class="btn danger sm" onclick="deleteSource('${p.source_id}','${escJs(p.name)}')">移除</button>`:''}
       </div>
     </div>`;
   }).join('');
@@ -5382,9 +5769,9 @@ function openReloginModal(sid,name,username,hasSaved){
       </div>
       <div class="note" id="rlOut" style="margin-top:10px;min-height:20px"></div>
       <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;flex-wrap:wrap">
-        ${hasSaved?`<button class="btn danger" onclick="clearProviderPassword('${sid}','${esc(name)}')">清除已存密码</button>`:''}
+        ${hasSaved?`<button class="btn danger" onclick="clearProviderPassword('${sid}','${escJs(name)}')">清除已存密码</button>`:''}
         <button class="btn ghost" onclick="closeModal()">取消</button>
-        <button class="btn" id="rlBtn" onclick="submitRelogin('${sid}','${esc(name)}')">登录换 token 并存密码</button>
+        <button class="btn" id="rlBtn" onclick="submitRelogin('${sid}','${escJs(name)}')">登录换 token 并存密码</button>
       </div>
     </div>`;
   document.getElementById('modalBg').classList.add('open');
@@ -5496,7 +5883,7 @@ async function searchProviderForBackup(workId,mediaType){
     box.innerHTML=items.slice(0,6).map(it=>`
       <div class="row" style="padding:7px 0">
         <div class="note"><b style="color:var(--text)">${esc(it.title)}</b> ${it.year?'('+it.year+')':''} · ${esc(it.quality_label||'—')} ${esc(it.size_label||'')}</div>
-        <button class="btn ghost sm" onclick="bindRemoteBackup('${workId}','${it.source_id}','${esc(it.source_name)}','${it.remote_item_id}','${it.remote_media_source_id}','${esc(it.container)}','${esc(it.quality_label||'备用')}')">绑定为备用线路</button>
+        <button class="btn ghost sm" onclick="bindRemoteBackup('${workId}','${it.source_id}','${escJs(it.source_name)}','${it.remote_item_id}','${it.remote_media_source_id}','${escJs(it.container)}','${escJs(it.quality_label||'备用')}')">绑定为备用线路</button>
       </div>`).join('');
   }catch(e){box.innerHTML=`<div class="note">搜索失败：${esc(e.message)}</div>`;}
 }
@@ -5607,7 +5994,7 @@ async function startTraktAuth(){
       `<div class="note">验证码就在下面（8 位）。先记住/复制，再点按钮打开 Trakt 授权页，用 Apple 登录后输入验证码：</div>`+
       `<div style="font-size:32px;font-weight:800;letter-spacing:5px;color:var(--gold);margin:8px 0">${esc(r.user_code)}</div>`+
       `<a class="btn sm" href="${esc(r.verification_url)}" target="_blank" rel="noopener">打开 Trakt 授权页</a> `+
-      `<button class="btn ghost sm" onclick="copyTraktCode('${esc(r.user_code)}')">复制验证码</button> `+
+      `<button class="btn ghost sm" onclick="copyTraktCode('${escJs(r.user_code)}')">复制验证码</button> `+
       `<span class="note" id="traktDevWait">等待授权中…确认后自动同步</span></div></div>`;
     box.scrollIntoView({behavior:'smooth',block:'center'});
     clearInterval(_traktDevTimer);
@@ -5784,6 +6171,26 @@ async function saveBkDests(){
       (r.destinations||[]).forEach(d=>{if(d.id)window._bkExpandedIds.delete(d.id);});
       if(Array.isArray(r.destinations)){window._bkDests=r.destinations;renderBkDests();}
     }
+    if(r&&r.probe_pending){
+      // 保存已落库，连通性后台监测中：轮询结果，不挂页面
+      if(btn){btn.textContent='已保存·监测连通性中…';btn.style.background='#b45309';}
+      toast('备份目的地已保存，正在后台监测连通性…');
+      const _t0=Date.now();
+      while(Date.now()-_t0<75000){
+        await new Promise(res=>setTimeout(res,2000));
+        let st=null;try{st=await api('/api/v1/settings/backup');}catch(_){continue;}
+        if(st&&!(st.probe_state&&st.probe_state.running)){
+          if(Array.isArray(st.destinations)){window._bkDests=st.destinations;renderBkDests();}
+          const _pr=(st.probe_state&&st.probe_state.results)||st.last_probe_results||[];
+          const _bad=_pr.filter(x=>x.ok===false),_ok=_pr.filter(x=>x.ok===true);
+          if(btn){btn.textContent=_bad.length?'保存成功·有目的地不通':'保存成功';btn.style.background=_bad.length?'#b45309':'#16a34a';setTimeout(()=>{btn.textContent='保存目的地';btn.style.background='';btn.disabled=false;},5000);}
+          toast(_bad.length?('备份目的地已保存，但不通：'+_bad.map(x=>x.name+'（'+x.detail+'）').join('；')):(_ok.length?'备份目的地已保存，连通正常':'备份目的地已保存'));
+          break;
+        }
+      }
+      if(btn&&btn.disabled&&btn.textContent.includes('监测')){btn.textContent='保存目的地';btn.style.background='';btn.disabled=false;}
+      await loadDashboard();return;
+    }
     const _pr=(r&&r.probe_results)||[];
     const _bad=_pr.filter(x=>x.ok===false),_ok=_pr.filter(x=>x.ok===true);
     if(btn){btn.textContent=_bad.length?'保存成功·有目的地不通':'保存成功';btn.style.background=_bad.length?'#b45309':'#16a34a';setTimeout(()=>{btn.textContent='保存目的地';btn.style.background='';btn.disabled=false;},5000);}
@@ -5857,8 +6264,8 @@ function renderEmbyViewsEditor(){
         <button type="button" class="${!isBox?'on-flat':''}" onclick="setVmDisplayMode(${i},'flat')">平铺大类</button>
         <button type="button" class="${isBox?'on-box':''}" onclick="setVmDisplayMode(${i},'boxsets')">片单合集</button>
       </div>`:'';
-    const subJump=(isBox&&x.sublist_key)?`<button class="btn ghost sm" onclick="jumpToSublist('${esc(x.sublist_key)}')" title="跳转到下方编排该合集内部的子片单顺序">子片单 ↓</button>`:'';
-    const demoteBtn=x.is_promoted?`<button class="btn ghost sm vm-btn-promote" onclick="togglePromoteBoxset('${esc(x.promoted_id)}',false)" title="撤回主映射，仅保留在原一级合集内">撤回片单</button>`:'';
+    const subJump=(isBox&&x.sublist_key)?`<button class="btn ghost sm" onclick="jumpToSublist('${escJs(x.sublist_key)}')" title="跳转到下方编排该合集内部的子片单顺序">子片单 ↓</button>`:'';
+    const demoteBtn=x.is_promoted?`<button class="btn ghost sm vm-btn-promote" onclick="togglePromoteBoxset('${escJs(x.promoted_id)}',false)" title="撤回主映射，仅保留在原一级合集内">撤回片单</button>`:'';
     return `
     <div class="vm-row ${x.visible?'':'is-hidden'}" draggable="true" data-idx="${i}"
          ondragstart="onVmDragStart(event,${i})" ondragover="onVmDragOver(event,${i})"
@@ -6240,6 +6647,8 @@ function renderRatingsSummaryUI(){
         ['8','8分 · 佳作',tc['8']||0,'green'],
         ['6_7','6–7分 · 尚可',tc['6_7']||0,''],
         ['1_5','1–5分 · 避雷',tc['1_5']||0,'pink'],
+        ['rewatch','重刷',s.rewatch_count||0,'gold'],
+        ['favorite','收藏',s.favorite_count||0,'green'],
       ];
       tierPills.innerHTML=defs.map(([k,lb,cnt,cls])=>`<button class="rpill ${cls} ${!state.rateScore&&state.rateTier===k?'on':''}" onclick="setRatingTier('${k}')">${lb} <span style="opacity:.7">${cnt}</span></button>`).join('')+
         (state.rateScore?`<span class="rw-sep"></span><button class="rpill gold on" onclick="toggleRatingScoreBar(${state.rateScore})">仅看 ${state.rateScore} 分 ×</button>`:'');
@@ -6268,7 +6677,7 @@ async function loadRatingsWorks(){
   if(sumEl)sumEl.textContent=`共 ${fmt(d.total)} 部`;
   const listEl=document.getElementById('rateList');
   if(!d.items||!d.items.length){
-    listEl.innerHTML=`<div class="note">${state.rateMode==='unrated'?'太棒了！当前视角下所有已看作品都已评分完毕。':'当前筛选暂无已评作品。'}</div>`;
+    listEl.innerHTML=`<div class="note">${state.rateMode==='unrated'?'太棒了！当前视角下所有已看作品都已评分完毕。':state.rateTier==='favorite'?'当前视角下暂无收藏作品。':state.rateTier==='rewatch'?'当前视角下暂无重刷作品。':'当前筛选暂无已评作品。'}</div>`;
     document.getElementById('ratePager').innerHTML='';
     return;
   }
@@ -6292,6 +6701,7 @@ async function loadRatingsWorks(){
         <div class="rate-btns">
           ${btns}
           <button class="btn ${it.rewatch_worthy?'':'ghost'} sm" style="height:25px;padding:0 8px;font-size:11.5px;margin-left:2px" onclick="doQuickRewatch('${it.work_id}',${it.rewatch_worthy?'false':'true'})">${it.rewatch_worthy?'✓ 重刷':'重刷'}</button>
+          <button class="btn ${it.is_favorite?'':'ghost'} sm" style="height:25px;padding:0 8px;font-size:11.5px;margin-left:2px" onclick="doQuickFavorite('${it.work_id}',${it.is_favorite?'false':'true'})">${it.is_favorite?'★ 收藏':'收藏'}</button>
         </div>
         <input class="rate-note-in" value="${esc(it.personal_note||'')}" placeholder="一句话短评（回车保存）…" onkeydown="if(event.key==='Enter'){doQuickNote('${it.work_id}',this.value);this.blur();}" onblur="if(this.value!==this.defaultValue){doQuickNote('${it.work_id}',this.value);this.defaultValue=this.value;}">
       </div>
@@ -6304,15 +6714,24 @@ async function loadRatingsWorks(){
     `<button class="btn ghost sm" ${state.ratePage>=pages?'disabled':''} onclick="state.ratePage++;loadRatingsWorks();window.scrollTo({top:0,behavior:'smooth'})">下一页</button>`;
 }
 async function doQuickRate(wid,score,btn){
-  await api(`/api/v1/works/${wid}/quick-rate`,{method:'POST',body:JSON.stringify({personal_rating:score})});
+  const _row=document.getElementById('rrow_'+wid);
+  const _old=(_row&&_row.querySelector('.rq-btn.on'))?parseInt(_row.querySelector('.rq-btn.on').textContent,10)||0:0;
+  const _worthy=!!(_row&&[..._row.querySelectorAll('button')].some(b=>b.textContent.includes('✓ 重刷')));
+  const _r=await api(`/api/v1/works/${wid}/quick-rate`,{method:'POST',body:JSON.stringify({personal_rating:score})});
   toast(`已评分 ★ ${score}/10`+(score===10?' · 已自动加入百看不厌':''));
+  // v2.5.13 中9：侧边栏计数局部增量，不再全量 dashboard
+  applyLocalCountDelta({
+    rated:(score?1:0)-(_old?1:0),
+    rewatch:_worthy?0:((score===10?1:0)-(_old===10?1:0)),
+    favorites:(_r&&_r.is_favorite!=null)?((_r.is_favorite?1:0)-((_row&&[..._row.querySelectorAll('button')].some(b=>b.textContent.includes('★ 收藏')))?1:0)):0,
+  });
+  patchPosterRating(wid,score,_r?_r.is_favorite:null);
   if(state.rateMode==='unrated'){
     const row=document.getElementById('rrow_'+wid);
     if(row){row.style.opacity='0.2';setTimeout(()=>row.remove(),180);}
   }
   const [sum]=await Promise.all([
     api('/api/v1/ratings/summary?adult_mode='+currentAdultMode()).catch(()=>null),
-    loadDashboard(),
     state.rateMode==='rated'?loadRatingsWorks():Promise.resolve(),
   ]);
   if(sum){state.rateSummary=sum;renderRatingsSummaryUI();}
@@ -6320,7 +6739,21 @@ async function doQuickRate(wid,score,btn){
 async function doQuickRewatch(wid,val){
   await api(`/api/v1/works/${wid}/quick-rate`,{method:'POST',body:JSON.stringify({rewatch_worthy:val})});
   toast(val?'已加入百看不厌':'已取消重刷标记');
-  await Promise.all([loadDashboard(),loadRatingsWorks()]);
+  const _rrow=document.getElementById('rrow_'+wid);
+  if(!(_rrow&&_rrow.textContent.includes('♥ 10/10')))applyLocalCountDelta({rewatch:val?1:-1});
+  const [sum]=await Promise.all([
+    api('/api/v1/ratings/summary?adult_mode='+currentAdultMode()).catch(()=>null),
+    loadRatingsWorks()]);
+  if(sum){state.rateSummary=sum;renderRatingsSummaryUI();}
+}
+async function doQuickFavorite(wid,val){
+  await api(`/api/v1/works/${wid}/favorite`,{method:'POST',body:JSON.stringify({value:val})});
+  toast(val?'已加入收藏':'已取消收藏');
+  applyLocalCountDelta({favorites:val?1:-1});
+  const [sum]=await Promise.all([
+    api('/api/v1/ratings/summary?adult_mode='+currentAdultMode()).catch(()=>null),
+    loadRatingsWorks()]);
+  if(sum){state.rateSummary=sum;renderRatingsSummaryUI();}
 }
 async function doQuickNote(wid,note){
   await api(`/api/v1/works/${wid}/quick-rate`,{method:'POST',body:JSON.stringify({personal_note:note})});
@@ -6391,14 +6824,14 @@ async function loadVlUsers(){
       +'<span style="opacity:.65">'+(u.enabled?'启用':'已停用')+(u.has_password?'':' · 无密码')+'</span>'
       +'<span style="flex:1"></span>'
       +((u.role==='user'||isVlSuper())&&u.role!=='super_admin'
-        ?(isVlSuper()?'<button class="btn ghost sm" onclick="loadUserInsights(\''+u.user_id+'\',\''+esc(u.username)+'\')">观影数据</button>':'')
-        +'<button class="btn ghost sm" onclick="resetVlUserPassword(\''+u.user_id+'\',\''+esc(u.username)+'\')">重设密码</button>'
+        ?(isVlSuper()?'<button class="btn ghost sm" onclick="loadUserInsights(\''+u.user_id+'\',\''+escJs(u.username)+'\')">观影数据</button>':'')
+        +'<button class="btn ghost sm" onclick="resetVlUserPassword(\''+u.user_id+'\',\''+escJs(u.username)+'\')">重设密码</button>'
         +'<button class="btn ghost sm" onclick="toggleVlUser(\''+u.user_id+'\','+(!u.enabled)+')">'+(u.enabled?'停用':'启用')+'</button>'
         +(isVlSuper()?'<button class="btn ghost sm" onclick="toggleVlUserRole(\''+u.user_id+'\',\''+(u.role==='admin'?'user':'admin')+'\')">'+(u.role==='admin'?'降为普通用户':'升为管理员')+'</button>':'')
-        +'<button class="btn danger sm" onclick="deleteVlUser(\''+u.user_id+'\',\''+esc(u.username)+'\')">删除</button>'
+        +'<button class="btn danger sm" onclick="deleteVlUser(\''+u.user_id+'\',\''+escJs(u.username)+'\')">删除</button>'
         :(u.role==='super_admin'?(isVlSuper()
-          ?'<button class="btn ghost sm" onclick="renameVlSuper(\''+u.user_id+'\',\''+esc(u.username)+'\')">修改用户名</button>'
-          +'<button class="btn ghost sm" onclick="resetVlUserPassword(\''+u.user_id+'\',\''+esc(u.username)+'\',true)">修改密码</button>'
+          ?'<button class="btn ghost sm" onclick="renameVlSuper(\''+u.user_id+'\',\''+escJs(u.username)+'\')">修改用户名</button>'
+          +'<button class="btn ghost sm" onclick="resetVlUserPassword(\''+u.user_id+'\',\''+escJs(u.username)+'\',true)">修改密码</button>'
           +'<span style="opacity:.65">唯一最高权限</span>'
           :'<span style="opacity:.65">唯一最高权限</span>')
           :'<span style="opacity:.65">仅超级管理员可管</span>'))
