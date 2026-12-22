@@ -2,9 +2,10 @@
 
 定位（哥哥 2026-12-20 定：真全量为主、保留便携快照）：
 - 便携快照 vl-assets-*.jsonl：人类可读、只增不减增量恢复、无密钥（保留不变）；
-- 真全量 vl-full-*.jsonl.enc：全部数据表逐行导出（含多用户 user_work_state、
+- 真全量 vl-full-*.jsonl：全部数据表逐行导出（含多用户 user_work_state、
   watch_events、vl_users、app_state 全量、供源/资源/集等便携快照没有的表），
-  整文件 Fernet 加密（密钥在 VL_SECRET_DIR，与备份分离）；仅排除 vl_sessions
+  明文、无需密钥（哥哥 2026-12-22 定：完全重装后从 WebDAV 导入即可恢复）；
+  旧 .jsonl.enc 仍兼容解密恢复；仅排除 vl_sessions
   （登录会话恢复无意义且是凭据材料）。
 - 首行 manifest：版本/schema/各表行数/正文 sha256；恢复前先全量校验
   （解密、逐行 JSON、表名白名单、行数与校验和对账），校验不过零写入；
@@ -28,7 +29,8 @@ from ..models.schema import Base
 
 EXCLUDE_TABLES = {"vl_sessions"}
 FULL_PREFIX = "vl-full-"
-FULL_SUFFIX = ".jsonl.enc"
+FULL_SUFFIX = ".jsonl"
+FULL_ENC_SUFFIX = ".jsonl.enc"  # 旧加密备份兼容
 
 
 def _serialize(value):
@@ -51,7 +53,7 @@ def _tables():
     return [t for t in Base.metadata.sorted_tables if t.name not in EXCLUDE_TABLES]
 
 
-def export_full_backup(encrypt: bool = True) -> str:
+def export_full_backup(encrypt: bool = False) -> str:
     """导出真全量备份，返回文件路径。原子落盘（tmp+replace）。"""
     config.BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -76,7 +78,7 @@ def export_full_backup(encrypt: bool = True) -> str:
         "created_at": datetime.now(timezone.utc).isoformat(),
         "tables": counts, "total_rows": sum(counts.values()),
         "body_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
-        "excluded_tables": sorted(EXCLUDE_TABLES),
+        "excluded_tables": sorted(EXCLUDE_TABLES), "encrypted": bool(encrypt),
     }
     payload = json.dumps(manifest, ensure_ascii=False) + "\n" + body + ("\n" if body else "")
     try:
@@ -86,6 +88,10 @@ def export_full_backup(encrypt: bool = True) -> str:
             tmp.write_bytes(_fernet().encrypt(payload.encode("utf-8")))
         else:
             tmp.write_text(payload, encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)  # 明文全量含全部数据，权限收紧
+        except Exception:
+            pass
         os.replace(tmp, fp)
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -201,8 +207,11 @@ def prune_full_backups(max_keep: int = 3) -> int:
     keep = max(1, int(max_keep or 3))
     if not config.BACKUP_DIR.exists():
         return 0
-    files = sorted(config.BACKUP_DIR.glob(f"{FULL_PREFIX}*{FULL_SUFFIX}"),
-                   key=lambda p: p.stat().st_mtime, reverse=True)
+    # 明文与旧加密同属全量、共享保留名额，不互相挤占便携快照
+    files = sorted(
+        list(config.BACKUP_DIR.glob(f"{FULL_PREFIX}*{FULL_SUFFIX}"))
+        + list(config.BACKUP_DIR.glob(f"{FULL_PREFIX}*{FULL_ENC_SUFFIX}")),
+        key=lambda p: p.stat().st_mtime, reverse=True)
     removed = 0
     for old in files[keep:]:
         try:

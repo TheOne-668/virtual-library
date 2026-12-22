@@ -687,12 +687,70 @@ def is_want_favorite(work) -> bool:
     return bool(getattr(work, "is_favorite", False)) and favorite_intent_of(work) == "want"
 
 
-def apply_work_favorite(session, work: Work, fav: bool, note: str = "", auto: bool = False) -> str:
-    """方案 A 升级版（老板 2026-12-14 定）：
-    - 未看完时点收藏 => favorite_intent='want'（作为待观看想看收件箱，不混进「我的收藏」）；
-    - 已看完后再点收藏 => favorite_intent='loved'（真收藏，永久保留并进入「我的收藏」）；
+def ensure_loved_intent(work) -> None:
+    """同步/恢复路径补写真收藏标记（v2.5.29 定、v2.5.30 补强）：
+    Trakt 收藏/高分、Emby 收藏同步进来的，一律算真收藏 loved，
+    空 intent 与旧 want 都升级；Trakt 想看（watchlist）不走这里，
+    只进待观看。"""
+    if favorite_intent_of(work) == "loved":
+        return
+    meta = dict(work.meta_json or {}) if isinstance(work.meta_json, dict) else {}
+    meta["favorite_intent"] = "loved"
+    work.meta_json = meta
+
+
+def backfill_empty_favorite_intent(session) -> int:
+    """存量空 intent 收藏回填 loved（v2.5.29，幂等，启动时跑）：
+    早期 Trakt/Emby 同步只写 is_favorite 没写 intent，显示算真收藏、
+    清理却会误清；哥哥定这批（含 Trakt 想看/示范残留）全部加入真收藏。
+    只补空缺，want/loved 不动。返回回填部数（超管作品 + 普通用户状态）。"""
+    from ..models.schema import UserWorkState
+
+    n = 0
+    for work in session.scalars(select(Work).where(Work.is_favorite.is_(True))).all():
+        if not favorite_intent_of(work):
+            ensure_loved_intent(work)
+            n += 1
+    for st in session.scalars(
+        select(UserWorkState).where(UserWorkState.is_favorite.is_(True))
+    ).all():
+        if not str(st.favorite_intent or "").strip():
+            st.favorite_intent = "loved"
+            n += 1
+    if n:
+        session.commit()
+    return n
+
+
+def upgrade_want_favorite_to_loved(session) -> int:
+    """存量 want 收藏升级真收藏 loved（v2.5.30，幂等，启动时跑）：
+    虚拟服/Vidora 点收藏=真收藏定版后，旧 want（未看完点收藏记的想看）
+    一并升级；Trakt 想看不点收藏、不在此列。返回升级部数。"""
+    from ..models.schema import UserWorkState
+
+    n = 0
+    for work in session.scalars(select(Work).where(Work.is_favorite.is_(True))).all():
+        if favorite_intent_of(work) == "want":
+            ensure_loved_intent(work)
+            n += 1
+    for st in session.scalars(
+        select(UserWorkState).where(UserWorkState.is_favorite.is_(True))
+    ).all():
+        if str(st.favorite_intent or "").strip().lower() == "want":
+            st.favorite_intent = "loved"
+            n += 1
+    if n:
+        session.commit()
+    return n
+
+
+def apply_work_favorite(session, work: Work, fav: bool, note: str = "", auto: bool = False, loved: bool = False) -> str:
+    """收藏口径（2026-12-22 哥哥定版，v2.5.30）：
+    - 任何入口点收藏都是真收藏 loved：VL 管理台、批量、虚拟服/Vidora
+      播放器（未看完也 loved）、评分≥8 自动收藏，看完不自动取消；
+    - 想看只来自 Trakt watchlist，进待观看、不点收藏（不走这里）；
     - 取消收藏 => 同步清除 is_favorite 与 favorite_intent。
-    返回生效后的 intent（'want' | 'loved' | ''）。
+    loved 参数保留兼容旧调用，现恒为真收藏。返回 'loved' | ''。
     """
     from ..models.schema import Favorite
     from .users import current_user, get_work_state
@@ -702,7 +760,7 @@ def apply_work_favorite(session, work: Work, fav: bool, note: str = "", auto: bo
         st = get_work_state(session, work.work_id)
         if fav:
             st.is_favorite = True
-            st.favorite_intent = "loved" if (bool(st.is_played) or auto) else "want"
+            st.favorite_intent = "loved"
             if not auto:
                 st.favorite_suppressed = False
             session.flush()
@@ -716,14 +774,18 @@ def apply_work_favorite(session, work: Work, fav: bool, note: str = "", auto: bo
     meta = dict(work.meta_json or {}) if isinstance(work.meta_json, dict) else {}
     if fav:
         work.is_favorite = True
-        intent = "loved" if (bool(work.is_played) or auto) else "want"
+        intent = "loved"
         meta["favorite_intent"] = intent
         if not auto:
             # 手动收藏清除评分自动收藏的 optout，之后评分规则恢复生效
             meta.pop("rating_fav_optout", None)
         work.meta_json = meta
-        if not session.get(Favorite, work.work_id):
+        _fav_row = session.get(Favorite, work.work_id)
+        if not _fav_row:
             session.add(Favorite(work_id=work.work_id, note=note or ("真爱收藏" if intent == "loved" else "待观看想看")))
+        elif loved and _fav_row.note in ("待观看想看", "Vidora/Emby 收藏"):
+            # 再点收藏把存量想看升级为真收藏，来源备注同步更新
+            _fav_row.note = note or "真爱收藏"
         _patch_snapshot_favorite(work)
         return intent
     work.is_favorite = False
@@ -770,7 +832,8 @@ def clear_want_favorite_on_finished(session, work: Work) -> bool:
     _u = current_user()
     if _u is not None and _u.get("role") != "super_admin":
         st = get_work_state(session, work.work_id)
-        if not st.is_favorite or st.favorite_intent == "loved":
+        if not st.is_favorite or st.favorite_intent != "want":
+            # 只清想看 want；loved 与空 intent（存量真收藏）看完不自动取消（v2.5.29）
             return False
         st.is_favorite = False
         st.favorite_intent = ""
@@ -780,7 +843,8 @@ def clear_want_favorite_on_finished(session, work: Work) -> bool:
         return False
     meta = dict(work.meta_json or {}) if isinstance(work.meta_json, dict) else {}
     intent = str(meta.get("favorite_intent") or "").strip().lower()
-    if intent == "loved":
+    if intent != "want":
+        # 只清想看 want；loved 与空 intent（存量真收藏）看完不自动取消（v2.5.29）
         return False
     # 剧集若仍有活跃 MP 订阅或未播集，属于「等待更新」而非「真正看完」，保留不误清
     if work.media_type == "tv":

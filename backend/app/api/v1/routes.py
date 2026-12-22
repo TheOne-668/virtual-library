@@ -124,11 +124,13 @@ from ...services.stream_resolver import (
     test_all_providers_latency,
 )
 from ...services.app_state import merge_state as _merge_state
+from ...services.progress_sync import progress_sync_enabled
 from ...services.base_filter import disable_base_filter
 from ...services.base_sources import (
     delete_initial as _delete_initial_source,
     display_source_name,
     line_source_name,
+    provider_sort_key,
     source_custom_name,
     overview as _base_sources_overview,
     set_base_source as _set_base_source,
@@ -167,7 +169,6 @@ from ...services.sync_engine import (
     get_async_sync_state,
     schedule_emby_webhook_sync,
     start_async_sync,
-    sync_emby_favorites_source,
     sync_emby_source,
 )
 from ...services.tmdb_enricher import _tmdb_get, enrich_missing_works, enrich_work_with_tmdb, get_tmdb_api_key
@@ -176,6 +177,7 @@ from ...services.trakt_sync import (
     get_trakt_public_status,
     get_trakt_settings_raw,
     push_trakt_rating_async,
+    push_trakt_rating_remove_async,
     push_trakt_watched_async,
     save_trakt_settings_raw,
     start_async_trakt_sync,
@@ -242,6 +244,16 @@ class BackupSettingsReq(BaseModel):
     destinations: Optional[List[BackupDestinationReq]] = None
 
 
+class WebDavBrowseReq(BaseModel):
+    """WebDAV 目录选择（v2.5.30）：dest_id 指向已保存目的地时，
+    target/username/password 留空则用已存值（密码只在服务端解密使用、不回显）。"""
+    dest_id: str = ""
+    target: str = ""
+    username: str = ""
+    password: str = ""
+    name: str = ""  # 新建文件夹名（仅 mkdir 用）
+
+
 class FlagToggleReq(BaseModel):
     value: bool
 
@@ -290,7 +302,7 @@ class EmbySourceCreateReq(BaseModel):
     base_url: str
     username: str
     password: str = ""
-    mode: str = "provider_only"  # provider_only | favorites_only | favorites_and_provider | full
+    mode: str = "provider_only"  # provider_only | full（旧 favorites_* 兼容映射供源池，v2.5.37 下线仅拉收藏）
     provider_enabled: Optional[bool] = None
     lines: List[ProviderLineItem] = Field(default_factory=list)
 
@@ -1206,6 +1218,8 @@ def _dashboard_uncached(amode: str, request: Request):
                 "provider_priority": int((r.config_json or {}).get("provider_priority") or (1 if r.kind == "emby" else 50)),
                 "username": str((r.config_json or {}).get("username") or ""),
                 "has_saved_password": bool(str((r.config_json or {}).get("password_enc") or "").strip()),
+                # v2.5.31 每服播放进度同步开关（基本盘默认开、其余默认关）
+                "progress_sync": progress_sync_enabled(r),
             }
             for r in sorted(sources, key=lambda r: (
                 0 if r.kind == "mp" else (1 if r.kind == "emby" else 2),
@@ -1816,6 +1830,7 @@ def update_personal_review(work_id: str, body: PersonalReviewReq):
         t = w if _users.is_admin() else _users.get_work_state(s, wid)
         if body.personal_rating is not None:
             t.personal_rating = None if body.personal_rating == 0 else int(body.personal_rating)
+            t.personal_rating_updated_at = utcnow()
             if t.personal_rating == 10:
                 t.rewatch_worthy = True
             maybe_rating_auto_favorite(s, w)
@@ -1832,8 +1847,11 @@ def update_personal_review(work_id: str, body: PersonalReviewReq):
             t.pinned_at = utcnow() if t.is_pinned else None
         s.commit()
         w = t
-        if body.personal_rating is not None and t.personal_rating and _users.is_admin():
-            push_trakt_rating_async(wid, int(t.personal_rating))
+        if body.personal_rating is not None and _users.is_admin():
+            if t.personal_rating:
+                push_trakt_rating_async(wid, int(t.personal_rating), rated_at=t.personal_rating_updated_at)
+            else:
+                push_trakt_rating_remove_async(wid)
         # 轻操作分级失效：评分/标签/置顶只补丁快照单部 + dashboard/works
         # 轻量键，禁止连带整库快照与观看历史（v2.4.30）
         _fields = {}
@@ -2337,8 +2355,11 @@ def quick_rate_work(work_id: str, body: QuickRateReq):
             raise HTTPException(status_code=404, detail="work not found")
         t = w if _users.is_admin() else _users.get_work_state(s, wid)
         if body.personal_rating is not None:
+            t.personal_rating_updated_at = utcnow()
             if body.personal_rating == 0:
                 t.personal_rating = None
+                if _users.is_admin():
+                    push_trakt_rating_remove_async(wid)
             else:
                 t.personal_rating = int(body.personal_rating)
                 pushed_score = t.personal_rating if _users.is_admin() else None
@@ -2433,6 +2454,13 @@ def delete_work_to_tombstone(work_id: str, body: TombstoneCreateReq):
 
 def _build_watch_history_entries() -> List[Dict[str, Any]]:
     alive_all, by_id, dead = get_alive_works_snapshot()
+    # 无 TMDB 且无 IMDb 直接过滤（v2.5.42 哥哥定）：同步存量无ID记录
+    # 不进观看历史（事件/作品/逐集三处统一滤，facets 随之干净）
+    def _has_ext_id(w) -> bool:
+        return bool(str(getattr(w, "tmdb_id", "") or "").strip()
+                    or str(getattr(w, "imdb_id", "") or "").strip())
+    alive_all = [w for w in alive_all if _has_ext_id(w)]
+    by_id = {k: w for k, w in by_id.items() if _has_ext_id(w)}
     cst = timezone(timedelta(hours=8))
     merged_by_key: Dict[tuple, Dict[str, Any]] = {}
     work_day_keys = set()
@@ -2493,15 +2521,28 @@ def _build_watch_history_entries() -> List[Dict[str, Any]]:
                    "personal_rating", "rating", "rewatch_count"):
             if not ex.get(_f) and item.get(_f):
                 ex[_f] = item[_f]
-        ex_srcs = [x.strip() for x in str(ex.get("source") or "").split(" · ") if x.strip()]
+        ex_srcs = ex.get("_src_list")
+        if ex_srcs is None:
+            ex_srcs = [x.strip() for x in str(ex.get("source") or "").split(" · ") if x.strip()]
+            ex["_src_list"] = ex_srcs
         new_src = _clean_src(item.get("source") or "")
-        if new_src and new_src not in ex_srcs:
-            ex_srcs.append(new_src)
+        # 来源本身可能是多服合并串，逐个去重并入
+        for _tok in [t.strip() for t in new_src.split(" · ") if t.strip()]:
+            if _tok not in ex_srcs:
+                ex_srcs.append(_tok)
+        if ex_srcs:
             ex["source"] = " · ".join(ex_srcs)
 
     def _prog(obj) -> Any:
-        meta = obj.meta_json if isinstance(getattr(obj, "meta_json", None), dict) else {}
-        rt = int(meta.get("runtime_ticks") or 0)
+        _rt_text = getattr(obj, "runtime_ticks_text", None)
+        if _rt_text is not None:
+            try:
+                rt = int(float(_rt_text))
+            except Exception:
+                rt = 0
+        else:
+            meta = obj.meta_json if isinstance(getattr(obj, "meta_json", None), dict) else {}
+            rt = int(meta.get("runtime_ticks") or 0)
         pos = int(getattr(obj, "playback_position_ticks", 0) or 0)
         pct = round(pos * 100 / rt) if rt and pos else None
         return (min(pct, 99) if pct else None), (round(rt / 600_000_000) if rt else None)
@@ -2526,39 +2567,99 @@ def _build_watch_history_entries() -> List[Dict[str, Any]]:
         return out
 
     with Session() as s:
-        # 映射每部作品归属的具体 Emby 服务器名（避免只显示笼统的「Emby」）
-        emby_src_by_work: Dict[uuid.UUID, str] = {}
-        for wid_r, sname_r in s.execute(
-            select(ResourceVersion.work_id, Source.name)
-            .join(Source, Source.source_id == ResourceVersion.source_id)
-            .where(ResourceVersion.work_id.is_not(None))
+        # 来源写具体 Emby 服名（v2.5.36 哥哥定）：多服都有资源时按供源排序
+        # （provider_priority，与供源池/线路排序同口径）取首位服名，
+        # 不再只写笼统的「Emby」，也不任意取第一条资源。
+        _all_src_rows = s.scalars(select(Source).where(
+            Source.kind.in_(("emby", "emby_favorites", "emby_provider")))).all()
+        # 关掉同步的服来源不再显示（v2.5.43 哥哥定）：归属与资源映射
+        # 都只认开同步的服；历史本身保留，重新开同步即恢复显示。
+        _enabled_src_names = set()
+        for _r in _all_src_rows:
+            if progress_sync_enabled(_r):
+                _enabled_src_names.add(_r.name)
+                _enabled_src_names.add(line_source_name(_r).strip())
+        _src_by_id = {
+            r.source_id: r for r in _all_src_rows if progress_sync_enabled(r)
+        }
+        _cands_by_work: Dict[uuid.UUID, Dict[uuid.UUID, Source]] = {}
+        for wid_r, sid_r in s.execute(
+            select(ResourceVersion.work_id, ResourceVersion.source_id)
+            .where(ResourceVersion.work_id.is_not(None),
+                   ResourceVersion.source_id.in_(list(_src_by_id) or [uuid.uuid4()]))
+            .distinct()
         ).all():
-            if wid_r and sname_r and wid_r not in emby_src_by_work:
-                emby_src_by_work[wid_r] = str(sname_r).strip()
+            if wid_r and sid_r in _src_by_id:
+                _cands_by_work.setdefault(wid_r, {})[sid_r] = _src_by_id[sid_r]
+        emby_src_by_work: Dict[uuid.UUID, str] = {}
+        for wid_r, per in _cands_by_work.items():
+            ordered = sorted(per.values(), key=provider_sort_key)
+            for src_r in ordered:
+                sname = line_source_name(src_r).strip()
+                if sname and sname != "Emby":
+                    emby_src_by_work[wid_r] = sname
+                    break
+        # 个人数据来源归属（v2.5.38）：供源池无 ResourceVersion 映射，
+        # 只看资源映射会把其他服历史全算到基本盘（facets 其他服 0 条）。
+        # 同步时记录的 personal_sync_sources（played）优先逐服显示，
+        # 无记录的存量才回退资源映射/基本盘。
+        _order_by_name = {}
+        for _r in sorted(_src_by_id.values(), key=provider_sort_key):
+            _order_by_name.setdefault(_r.name, len(_order_by_name))
+            _order_by_name.setdefault(line_source_name(_r).strip(),
+                                      len(_order_by_name))
+        _personal_by_work: Dict[uuid.UUID, List[str]] = {}
+        try:
+            for wid_r, per_r in s.execute(
+                select(Work.work_id,
+                       Work.meta_json["personal_sync_sources"]).where(
+                    Work.meta_json.has_key("personal_sync_sources"))  # noqa: W601
+            ).all():
+                names = [n for n, rec in (per_r or {}).items()
+                         if isinstance(rec, dict) and rec.get("played")
+                         and n in _enabled_src_names]
+                if names:
+                    names.sort(key=lambda n: _order_by_name.get(n, 999))
+                    _personal_by_work[wid_r] = names
+        except Exception:
+            _personal_by_work = {}
 
         def _emby_src_label(wid_val: uuid.UUID) -> str:
-            sname = emby_src_by_work.get(wid_val) or config.SOURCE_NAME or "主服"
-            return f"Emby({sname})"
+            names = _personal_by_work.get(wid_val)
+            if names:
+                return " · ".join(f"Emby({n})" for n in names)
+            sname = emby_src_by_work.get(wid_val)
+            if sname:
+                return f"Emby({sname})"
+            # 无开同步服归属/资源：不再回退基本盘冒充来源（v2.5.43）
+            return ""
 
         # 1. 精确观影事件（Trakt 历史日志 + Vidora/Emby 实时标已看事件）
-        _ev_stmt = select(WatchEvent).where(WatchEvent.kind.in_(("trakt_watched", "played")))
+        # detail 只取 source/season/episode 三个标量（PG ->>），
+        # 免 3 万+ JSON 全量反序列化（v2.5.43 性能）
+        _ev_stmt = select(
+            WatchEvent.work_id, WatchEvent.episode_id, WatchEvent.kind,
+            WatchEvent.created_at,
+            WatchEvent.detail.op("->>")("source").label("ev_source"),
+            WatchEvent.detail.op("->>")("season").label("ev_season"),
+            WatchEvent.detail.op("->>")("episode").label("ev_episode")).where(
+            WatchEvent.kind.in_(("trakt_watched", "played")))
         if _users.is_admin():
             _ev_stmt = _ev_stmt.where(WatchEvent.user_id.is_(None))
         else:
             _ev_stmt = _ev_stmt.where(WatchEvent.user_id == _users.current_user_id())
-        evs = s.scalars(_ev_stmt.order_by(desc(WatchEvent.created_at)).limit(60000)).all()
+        evs = s.execute(_ev_stmt.order_by(desc(WatchEvent.created_at)).limit(60000)).all()
         need_eids = list({
             ev.episode_id for ev in evs
-            if ev.episode_id and (
-                not isinstance(ev.detail, dict)
-                or ev.detail.get("season") is None
-                or ev.detail.get("episode") is None
-            )
+            if ev.episode_id and (ev.ev_season is None or ev.ev_episode is None)
         })
         e_cache: Dict[uuid.UUID, Episode] = {}
         if need_eids:
-            for ep_row in s.scalars(select(Episode).where(Episode.episode_id.in_(need_eids))).all():
-                e_cache[ep_row.episode_id] = ep_row
+            for _eid, _sn, _en in s.execute(select(
+                    Episode.episode_id, Episode.season_number,
+                    Episode.episode_number).where(
+                    Episode.episode_id.in_(need_eids))).all():
+                e_cache[_eid] = (_sn, _en)
 
         for ev in evs:
             if ev.work_id in dead:
@@ -2566,13 +2667,12 @@ def _build_watch_history_entries() -> List[Dict[str, Any]]:
             w = by_id.get(ev.work_id)
             if not w:
                 continue
-            pl = ev.detail if isinstance(ev.detail, dict) else {}
-            snum = pl.get("season")
-            enum = pl.get("episode")
+            snum = int(ev.ev_season) if str(ev.ev_season or "").lstrip("-").isdigit() else None
+            enum = int(ev.ev_episode) if str(ev.ev_episode or "").lstrip("-").isdigit() else None
             if ev.episode_id and (snum is None or enum is None):
                 ep = e_cache.get(ev.episode_id)
                 if ep:
-                    snum, enum = ep.season_number, ep.episode_number
+                    snum, enum = ep
             day_str = _local_day(ev.created_at)
             day_k = (str(w.work_id), day_str)
             work_day_keys.add((str(w.work_id), day_str))
@@ -2593,7 +2693,7 @@ def _build_watch_history_entries() -> List[Dict[str, Any]]:
                     "rewatch_count": int(w.rewatch_count or 0),
                     "episode": enum,
                     "watched_at": ev.created_at.isoformat() if ev.created_at else None,
-                    "source": _clean_src(str(pl.get("source") or ("Trakt" if ev.kind == "trakt_watched" else "Vidora/本地"))),
+                    "source": _clean_src(str(ev.ev_source or ("Trakt" if ev.kind == "trakt_watched" else "Vidora/本地"))),
                     "personal_rating": w.personal_rating,
                     "rating": w.rating,
                     "poster_url": f"/emby/Items/{w.work_id.hex}/Images/Primary?raw=1",
@@ -2645,8 +2745,12 @@ def _build_watch_history_entries() -> List[Dict[str, Any]]:
                 },
             )
 
-        played_eps = s.scalars(
-            select(Episode)
+        played_eps = s.execute(
+            select(Episode.work_id, Episode.season_number,
+                   Episode.episode_number, Episode.last_played_at,
+                   Episode.playback_position_ticks,
+                   Episode.meta_json.op("->>")("runtime_ticks")
+                   .label("runtime_ticks_text"))
             .where(Episode.is_played.is_(True), Episode.last_played_at.is_not(None))
             .order_by(desc(Episode.last_played_at))
             .limit(20000)
@@ -2685,6 +2789,7 @@ def _build_watch_history_entries() -> List[Dict[str, Any]]:
             )
     entries = list(merged_by_key.values())
     for _e in entries:
+        _e.pop("_src_list", None)
         _eps = sorted(_e.pop("_ep_set", set()))
         _e["episodes"] = [{"season": a, "episode": b} for a, b in _eps]
         _e["episode_count"] = len(_eps)
@@ -2739,7 +2844,7 @@ def list_watch_history(
     cat_want = category.strip()
     genre_want = genre.strip().lower()
 
-    def _match(it, use_type: bool = True) -> bool:
+    def _match(it, use_type: bool = True, use_source: bool = True) -> bool:
         if adult_mode == "only" and it["category"] != "午夜剧场":
             return False
         if (adult_mode == "exclude" or (hide_adult and adult_mode != "only")) and it["category"] == "午夜剧场":
@@ -2752,7 +2857,7 @@ def list_watch_history(
             return False
         if status == "unrated" and it.get("personal_rating"):
             return False
-        if source and source.lower() not in str(it.get("source") or "").lower():
+        if use_source and source and source.lower() not in str(it.get("source") or "").lower():
             return False
         if year and not str(it.get("watched_at") or "").startswith(str(year)):
             return False
@@ -2774,7 +2879,38 @@ def list_watch_history(
         _cat_counts[it["category"]] = _cat_counts.get(it["category"], 0) + 1
         for g in it.get("genres") or []:
             _genre_counts[g] = _genre_counts.get(g, 0) + 1
+    # 来源筛选项：Trakt / Vidora·本地在前，Emby 逐服写具体服名，
+    # 按供源排序（provider_priority）排列（v2.5.36 哥哥定），带条数。
+    _src_base = [it for it in entries if _match(it, use_type=False, use_source=False)]
+    _src_counts: Dict[str, int] = {}
+    for it in _src_base:
+        for tok in str(it.get("source") or "").split(" · "):
+            tok = tok.strip()
+            if tok:
+                _src_counts[tok] = _src_counts.get(tok, 0) + 1
+    _emby_labels: List[str] = []
+    try:
+        with Session() as _s:
+            _rows = _s.scalars(select(Source).where(
+                Source.kind.in_(("emby", "emby_favorites", "emby_provider")))).all()
+            for _r in sorted(_rows, key=provider_sort_key):
+                _nm = line_source_name(_r).strip()
+                if _nm and _nm != "Emby":
+                    _lbl = f"Emby({_nm})"
+                    if _lbl not in _emby_labels:
+                        _emby_labels.append(_lbl)
+    except Exception:
+        _emby_labels = []
+    _ordered_src = ["Trakt", "Vidora/本地"] + _emby_labels
+    _source_facets = [
+        {"name": n, "count": _src_counts[n]} for n in _ordered_src if n in _src_counts
+    ] + [
+        {"name": n, "count": c}
+        for n, c in sorted(_src_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        if n not in _ordered_src
+    ]
     facets = {
+        "sources": _source_facets,
         "media": [
             {"name": "movie", "count": sum(1 for i in facet_base if i["media_type"] == "movie")},
             {"name": "tv", "count": sum(1 for i in facet_base if i["media_type"] == "tv")},
@@ -3815,7 +3951,7 @@ def emby_webhook_status_route():
 
 @router.post("/sources/emby", dependencies=[Depends(require_admin)])
 def add_emby_source(body: EmbySourceCreateReq):
-    """新增外部 Emby 源：支持「纯供源池（0污染）」「仅拉收藏」「收藏+供源」「全量归档」四种角色。"""
+    """新增外部 Emby 源：「纯供源池（0污染）」或「全量归档」；收藏/历史由每服同步开关单向拉入（v2.5.37 删仅拉收藏角色，旧 mode 兼容映射供源池）。"""
     name = body.name.strip()
     base_url = body.base_url.strip().rstrip("/")
     username = body.username.strip()
@@ -3832,12 +3968,11 @@ def add_emby_source(body: EmbySourceCreateReq):
     if mode == "full":
         kind = "emby"
         prov_en = True if body.provider_enabled is None else bool(body.provider_enabled)
-    elif mode == "favorites_only":
-        kind = "emby_favorites"
-        prov_en = False if body.provider_enabled is None else bool(body.provider_enabled)
-    elif mode == "favorites_and_provider":
-        kind = "emby_favorites"
-        prov_en = True if body.provider_enabled is None else bool(body.provider_enabled)
+    elif mode in ("favorites_only", "favorites_and_provider"):
+        # v2.5.37 仅拉收藏下线：旧客户端 mode 兼容映射纯供源池，
+        # 是否加入线路仍由 provider_enabled 独立开关决定。
+        kind = "emby_provider"
+        prov_en = (mode == "favorites_and_provider") if body.provider_enabled is None else bool(body.provider_enabled)
     else:
         kind = "emby_provider"
         prov_en = True if body.provider_enabled is None else bool(body.provider_enabled)
@@ -3874,15 +4009,14 @@ def add_emby_source(body: EmbySourceCreateReq):
         s.commit()
         sid = str(src.source_id)
     clear_resolve_cache()
-    # 仅收藏模式立即 1 秒拉取收藏；纯供源池绝不拉取任何影片，0 污染收藏系统
-    sync_res = sync_emby_favorites_source(sid) if kind == "emby_favorites" else None
+    # 纯供源池接入不拉取任何影片；收藏/历史开同步开关后单向拉入
     return {
         "ok": True,
         "source_id": sid,
         "name": name,
         "kind": kind,
         "provider_enabled": prov_en,
-        "sync": sync_res,
+        "sync": None,
     }
 
 
@@ -3897,11 +4031,84 @@ def sync_single_source(source_id: str):
         if not src:
             raise HTTPException(status_code=404, detail="source not found")
         kind, sname = src.kind, src.name
-    if kind == "emby_provider":
-        return {"ok": True, "skipped": True, "message": "纯供源池仅在播放与探测时实时提供线路，不会向你的收藏库导入任何影片"}
-    if kind == "emby_favorites":
-        return sync_emby_favorites_source(source_id)
+        sync_on = progress_sync_enabled(src)
+    if kind in ("emby_provider", "emby_favorites"):
+        # v2.5.37 旧「同步」按钮改走新同步：收藏/历史单向进 VL、进度双向；
+        # 开关没开不擅自拉取，提示先开开关。已有轮次在跑则排队补跑。
+        if not sync_on:
+            return {"ok": True, "started": False, "queued": False,
+                    "message": f"「{sname}」同步开关未开启，请先打开最右侧同步开关"}
+        from ...services.progress_sync import trigger_progress_sync_async
+        state = trigger_progress_sync_async(trigger="manual-source")
+        return {"ok": True, "started": state == "started",
+                "queued": state == "queued",
+                "message": "已启动同步" if state == "started" else "同步正在运行，已排队补跑"}
     return start_async_sync(source_name=sname, source_id=source_id, kind=kind)
+
+
+@router.post("/sources/progress-sync/run", dependencies=[Depends(require_admin)])
+def run_progress_sync_now():
+    """标题栏「立即同步」（v2.5.36 哥哥定）：对全部开同步开关的服立即跑一轮
+    ——收藏/历史单向进 VL 不推出、播放进度双向分发。后台运行不阻塞页面；
+    已有轮次在跑时排队补跑不丢弃（v2.5.37）。"""
+    from ...services.progress_sync import (
+        enabled_progress_sources, progress_sync_running,
+        trigger_progress_sync_async)
+    with Session() as s:
+        names = [display_source_name(r) for r in sorted(
+            enabled_progress_sources(s), key=provider_sort_key)]
+    if not names:
+        return {"ok": True, "started": False, "running": False,
+                "enabled_sources": [], "message": "没有开启同步的服务器"}
+    state = trigger_progress_sync_async(trigger="manual")
+    return {"ok": True, "started": state == "started",
+            "queued": state == "queued",
+            "running": True,
+            "enabled_sources": names,
+            "message": "已启动立即同步" if state == "started" else "同步正在运行，已排队补跑"}
+
+
+@router.post("/sources/{source_id}/progress-sync", dependencies=[Depends(require_admin)])
+def toggle_source_progress_sync(source_id: str, body: ProviderToggleReq):
+    """每服同步开关（v2.5.31，v2.5.34 改定）：收藏/历史全部单向进 VL 不推出，进度双向，
+    收藏/历史各服独立不聚合。开启后立即后台对账一次。"""
+    try:
+        sid = uuid.UUID(source_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="bad source_id")
+    with Session() as s:
+        src = s.get(Source, sid)
+        if not src:
+            raise HTTPException(status_code=404, detail="source not found")
+        if src.kind not in ("emby", "emby_favorites", "emby_provider"):
+            raise HTTPException(status_code=400, detail="只有 Emby 服务器可开关进度同步")
+        # v2.5.35 原子 jsonb_set 只改 progress_sync 一键，防整表 config_json
+        # 并发回写（token/测速/同步线程）把开关覆盖丢失；提交后新会话回读校验。
+        if s.bind is not None and s.bind.dialect.name == "postgresql":
+            s.execute(text(
+                "UPDATE sources SET config_json = jsonb_set("
+                "COALESCE(config_json, '{}'::jsonb), '{progress_sync}', "
+                "to_jsonb(CAST(:v AS boolean)), true) WHERE source_id = :sid"),
+                {"v": bool(body.enabled), "sid": str(sid)})
+        else:
+            s.expire(src)
+            cfg = dict(src.config_json or {})
+            cfg["progress_sync"] = bool(body.enabled)
+            src.config_json = cfg
+        s.commit()
+        name = display_source_name(src)
+    with Session() as s:
+        chk = s.get(Source, sid)
+        saved = progress_sync_enabled(chk) if chk else None
+        if saved is not bool(body.enabled):
+            raise HTTPException(status_code=500, detail="同步开关保存后回读不一致，请重试")
+    invalidate_history_cache()  # 开/关同步后历史来源显示立即刷新（v2.5.43）
+    if body.enabled:
+        import threading as _th
+        from ...services.progress_sync import sync_progress_all
+        _th.Thread(target=lambda: sync_progress_all(trigger="enable"),
+                   daemon=True, name="vl-progress-enable").start()
+    return {"ok": True, "name": name, "progress_sync": bool(body.enabled)}
 
 
 @router.get("/base-sources", dependencies=[Depends(require_admin)])
@@ -4654,6 +4861,7 @@ def merge_work_into(work_id: str, body: MergeIntoReq):
         dst.is_played = dst.is_played or src.is_played
         if src.personal_rating is not None and dst.personal_rating is None:
             dst.personal_rating = src.personal_rating
+            dst.personal_rating_updated_at = src.personal_rating_updated_at
         tags = list(dst.personal_tags or [])
         for t in src.personal_tags or []:
             if t not in tags:
@@ -4930,7 +5138,7 @@ def batch_works_action(body: BatchWorksActionReq):
             for wid in wids:
                 w = s.get(Work, wid)
                 if w:
-                    apply_work_favorite(s, w, val, note="批量收藏")
+                    apply_work_favorite(s, w, val, note="批量收藏", loved=True)  # VL 内批量收藏=真收藏（2026-12-22 哥哥定）
                     affected += 1
         elif body.action in ("pin", "unpin"):
             val = body.action == "pin"
@@ -5022,7 +5230,8 @@ def identity_duplicates():
 
 @router.post("/backups/import", dependencies=[Depends(require_admin)])
 async def import_backup(file: UploadFile = File(...), restore: bool = True):
-    """导入备份恢复（v2.4.83）：上传 vl-assets-*.jsonl 快照，校验后存入备份目录并增量恢复。
+    """导入备份恢复：上传 vl-assets-*.jsonl 便携快照或 vl-full-*.jsonl 明文全量，
+    校验后存入备份目录并恢复（全量无需密钥，重装后从 WebDAV 取回导入即可）。
 
     v2.5.11 审计高2：分块落盘（边读边限 200MB，不全量进内存），
     校验/恢复同步重活进线程池，恢复期间不阻塞事件循环。
@@ -5031,11 +5240,12 @@ async def import_backup(file: UploadFile = File(...), restore: bool = True):
     import secrets as _secrets
     name = (file.filename or "").split("/")[-1].split("\\")[-1]
     if not name.lower().endswith(".jsonl"):
-        raise HTTPException(status_code=400, detail="只支持 .jsonl 便携快照文件")
+        raise HTTPException(status_code=400, detail="只支持 .jsonl 备份文件（便携快照或明文全量）")
     config.BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", name)
     ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    dest_name = f"vl-import-{ts}-{_secrets.token_hex(3)}-{safe}"
+    # 明文全量保留原名落盘，列表/恢复口径一致；其余导入加前缀防覆盖
+    dest_name = safe if (safe.startswith("vl-full-") and safe.endswith(".jsonl")) else f"vl-import-{ts}-{_secrets.token_hex(3)}-{safe}"
     dest = config.BACKUP_DIR / dest_name
     size = 0
     try:
@@ -5057,6 +5267,7 @@ async def import_backup(file: UploadFile = File(...), restore: bool = True):
 
     def _validate_and_restore():
         kinds = 0
+        is_full = False
         try:
             with dest.open("r", encoding="utf-8") as fh:
                 for _i, line in enumerate(fh):
@@ -5068,16 +5279,24 @@ async def import_backup(file: UploadFile = File(...), restore: bool = True):
                     try:
                         obj = _json.loads(line)
                     except Exception:
-                        raise HTTPException(status_code=400, detail="不是有效的 JSONL 快照")
+                        raise HTTPException(status_code=400, detail="不是有效的 JSONL 备份")
+                    if _i == 0 and isinstance(obj, dict) and obj.get("kind") == "full_manifest":
+                        is_full = True
+                        break
                     if isinstance(obj, dict) and obj.get("kind") in ("work", "collection", "tombstone", "app_state"):
                         kinds += 1
         except UnicodeDecodeError:
-            raise HTTPException(status_code=400, detail="不是有效的 JSONL 快照（编码须 UTF-8）")
-        if not kinds:
-            raise HTTPException(status_code=400, detail="未识别为 Virtual Library 便携快照")
-        out = {"ok": True, "file": dest_name, "size_bytes": size}
+            raise HTTPException(status_code=400, detail="不是有效的 JSONL 备份（编码须 UTF-8）")
+        if not is_full and not kinds:
+            raise HTTPException(status_code=400, detail="未识别为 Virtual Library 备份（便携快照或明文全量）")
+        out = {"ok": True, "file": dest_name, "size_bytes": size,
+               "kind": "full" if is_full else "portable"}
         if restore:
-            res = restore_portable_backup(dest_name)
+            if is_full:
+                from ...services.full_backup import restore_full_backup
+                res = restore_full_backup(dest_name)  # 校验后单事务原子恢复，无需密钥
+            else:
+                res = restore_portable_backup(dest_name)
             invalidate_all_read_caches(history=True)
             out["restore"] = res
             out["ok"] = bool(res.get("ok"))
@@ -5349,7 +5568,7 @@ def set_work_favorite(work_id: str, body: FlagToggleReq):
         w = s.get(Work, wid)
         if not w:
             raise HTTPException(status_code=404, detail="work not found")
-        intent = apply_work_favorite(s, w, body.value, note="管理台收藏")
+        intent = apply_work_favorite(s, w, body.value, note="管理台收藏", loved=True)  # VL 内点收藏=真收藏（2026-12-22 哥哥定）
         s.commit()
         _wq_ok = refresh_watch_queue_entry(s, wid)
     # 收藏轻操作：快照已由 apply_work_favorite 补丁，只失效轻量键，
@@ -5416,6 +5635,47 @@ def set_work_played(work_id: str, body: FlagToggleReq):
 def read_backup_settings():
     with Session() as s:
         return get_backup_settings(s)
+
+
+def _webdav_creds(body: WebDavBrowseReq):
+    """解析 WebDAV 浏览凭据：前端未保存的新值优先，留空回退已存目的地。"""
+    target, username, password = body.target.strip(), body.username.strip(), body.password
+    if body.dest_id.strip():
+        with Session() as s:
+            cur = get_backup_settings(s, public=False)
+        for d in cur.get("destinations") or []:
+            if d.get("id") == body.dest_id.strip() and d.get("type") == "webdav":
+                target = target or str(d.get("target") or "")
+                username = username or str(d.get("username") or "")
+                if not password and d.get("password_enc"):
+                    from ...services.provider_credentials import decrypt_password
+                    password = decrypt_password(d["password_enc"])
+                break
+    if not target:
+        raise HTTPException(status_code=400, detail="先填 WebDAV 地址再选择目录")
+    return target, username, password
+
+
+@router.post("/settings/backup/webdav/list", dependencies=[Depends(require_admin)])
+def webdav_list_dir(body: WebDavBrowseReq):
+    """列 WebDAV 目录供选择保存目录（只读，旧备份不动）。"""
+    from ...services.webdav_browse import list_webdav_dir
+    target, username, password = _webdav_creds(body)
+    try:
+        return list_webdav_dir(target, username, password)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/settings/backup/webdav/mkdir", dependencies=[Depends(require_admin)])
+def webdav_mkdir(body: WebDavBrowseReq):
+    """在当前 WebDAV 目录下新建文件夹（只新建，不动已有文件）。"""
+    from ...services.webdav_browse import create_webdav_dir
+    target, username, password = _webdav_creds(body)
+    try:
+        return create_webdav_dir(target, username, password, body.name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 _BACKUP_PROBE_TIMEOUT_SECONDS = 60  # 后台监测总超时：并发探测，超时目的地记失败不挂页面

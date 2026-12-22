@@ -179,6 +179,15 @@ class TraktConnector:
     def add_ratings(self, payload: Dict[str, Any]) -> Any:
         return self._post("/sync/ratings", payload)
 
+    def remove_ratings(self, payload: Dict[str, Any]) -> Any:
+        return self._post("/sync/ratings/remove", payload)
+
+    def add_watchlist(self, payload: Dict[str, Any]) -> Any:
+        return self._post("/sync/watchlist", payload)
+
+    def add_collection(self, payload: Dict[str, Any]) -> Any:
+        return self._post("/sync/collection", payload)
+
 
 def parse_trakt_dt(raw: Any) -> Optional[datetime]:
     s = str(raw or "").strip()

@@ -458,6 +458,14 @@ body{
 .bk-dest.collapsed .bk-dest-arrow{transform:rotate(-90deg)}
 .bk-dest.collapsed .bk-dest-body{display:none}
 .bk-dest.collapsed .bk-dest-head{margin-bottom:0}
+.bk-dest-path{font-size:11.5px;color:var(--muted);word-break:break-all}
+.bk-dav-pick{border:1px solid var(--border2);border-radius:10px;padding:10px 11px;margin-top:10px;background:rgba(255,255,255,.02)}
+.bk-dav-cur{font-size:12px;word-break:break-all;margin-bottom:8px}
+.bk-dav-list{max-height:260px;overflow:auto;border:1px solid var(--border2);border-radius:8px}
+.bk-dav-row{display:flex;align-items:center;gap:8px;padding:7px 10px;font-size:12.5px;border-bottom:1px solid var(--border2)}
+.bk-dav-row:last-child{border-bottom:none}
+.bk-dav-row.dir{cursor:pointer}.bk-dav-row.dir:hover{background:rgba(255,255,255,.05)}
+.bk-dav-row.file{color:var(--muted)}
 .bk-field{margin-bottom:10px}.bk-field:last-child{margin-bottom:0}
 .bk-field label{display:block;font-size:12px;font-weight:600;color:var(--text2);margin:0 0 5px 1px}
 .bk-field .hint{font-size:11.5px;color:var(--muted);line-height:1.55;margin-top:4px}
@@ -465,6 +473,9 @@ body{
 .bk-input:focus{border-color:var(--accent);background:var(--card2)}
 .bk-input::placeholder{color:var(--muted);opacity:.75}
 .bk-2col{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.bk-3col{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;gap:10px;align-items:end}
+.bk-3col .bk-field{margin-bottom:0}
+.bk-3col .btn{height:var(--ctrl-h);white-space:nowrap}
 .bk-dest-row{display:flex;gap:10px;flex-wrap:wrap}
 .bk-dest-row .bk-name{flex:0 0 calc(25% - 5px);min-width:90px}
 .bk-dest-row .bk-target{flex:1 1 260px;min-width:220px}
@@ -560,6 +571,18 @@ body{
 .people-row .pchip{margin:0;white-space:nowrap;justify-content:center}
 .row{display:flex;align-items:center;justify-content:space-between;padding:11px 0;border-bottom:1px solid var(--border);gap:10px;flex-wrap:wrap}
 .row:last-child{border-bottom:0}
+/* 每服播放进度同步开关（v2.5.33 哥哥定：「同步」两字写进开关里，不在开关外） */
+.ps-toggle-wrap{position:relative;display:inline-flex;align-items:center;cursor:pointer;white-space:nowrap;user-select:none;-webkit-tap-highlight-color:transparent}
+.ps-toggle-input{position:absolute;opacity:0;width:0;height:0;margin:0;pointer-events:none}
+.ps-toggle{position:relative;flex:none;width:58px;height:25px;border-radius:999px;background:rgba(120,120,128,.34);box-shadow:inset 0 0 0 1px rgba(255,255,255,.08);transition:background .22s ease}
+.ps-toggle::after{content:"";position:absolute;z-index:1;top:2px;left:2px;width:21px;height:21px;border-radius:50%;background:#fff;box-shadow:0 2px 6px rgba(0,0,0,.35),0 0 0 .5px rgba(0,0,0,.08);transition:transform .22s ease}
+.ps-toggle-text{position:absolute;top:50%;right:7px;transform:translateY(-50%);font-size:11px;line-height:1;letter-spacing:1px;color:rgba(255,255,255,.78)}
+.ps-toggle-input:checked+.ps-toggle{background:#30d158}
+.ps-toggle-input:checked+.ps-toggle::after{transform:translateX(33px)}
+.ps-toggle-input:checked+.ps-toggle .ps-toggle-text{right:auto;left:8px;color:#fff;font-weight:600}
+.ps-toggle-input:focus-visible+.ps-toggle{outline:2px solid var(--accent);outline-offset:2px}
+.ps-toggle-input:disabled+.ps-toggle{opacity:.45}
+.ps-toggle-wrap:has(.ps-toggle-input:disabled){cursor:wait}
 .note{font-size:12.5px;color:var(--muted);line-height:1.68}
 a code{cursor:pointer}a:hover code{border-color:var(--accent);color:var(--accent)}
 code{background:var(--card2);padding:2px 6px;border-radius:5px;color:var(--accent);font-size:12px;border:1px solid var(--border)}
@@ -1565,24 +1588,23 @@ button.pvst-loading{opacity:.65;pointer-events:none}
           <div class="note" id="vmsHint" style="margin-top:10px"></div>
         </div>
         <div class="card">
-          <h2>接入外部 Emby 服务器（供源池 / 仅拉收藏）</h2>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+            <h2 style="margin:0">接入外部 Emby 服务器（供源池 / 收藏·历史同步）</h2>
+            <button class="btn sm" id="psSyncNowBtn" onclick="syncProgressNow()" title="对全部开启同步开关的服务器立即跑一轮：收藏/历史单向同步进虚拟库（不推出），播放进度双向同步">立即同步</button>
+          </div>
+          <div class="note" style="margin:6px 0">同步开关：每台服最右侧，开启后<b>收藏与历史观看全部单向同步进虚拟库</b>（新建入库、真收藏、已看/逐集已看），<b>不推出收藏/历史到其他服</b>；播放进度同步进虚拟库并分发给其他开启的服。基本盘默认开，其余默认关。标题右侧「立即同步」可随时对全部开启的服手动跑一轮。</div>
           <div id="srcList" style="margin-bottom:12px"></div>
           <div style="padding-top:12px;border-top:1px solid var(--border)">
-            <div style="font-size:12.5px;font-weight:600;margin-bottom:8px;color:var(--text2)">添加外部 Emby（普通账号密码即可登录，按角色隔离绝不污染收藏库）</div>
+            <div style="font-size:12.5px;font-weight:600;margin-bottom:8px;color:var(--text2)">添加外部 Emby（普通账号密码即可登录，纯供源池绝不污染收藏库）</div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
               <input class="search" id="nsName" placeholder="自定义名称，如：公益服A / 备用服B">
               <input class="search" id="nsUrl" placeholder="服务器地址 https://...">
               <input class="search" id="nsUser" placeholder="用户名">
               <input class="search" id="nsPass" type="password" placeholder="密码（无则留空）">
             </div>
-            <textarea class="search" id="nsLines" rows="2" placeholder="其他线路（可选，每行一条，线路名称用 | 分隔）" style="width:100%;margin-top:8px"></textarea>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px">
-              <select id="nsMode" class="sel" style="flex:1;min-width:210px">
-                <option value="provider_only">纯供源池（仅提供播放线路，0 污染收藏库）</option>
-                <option value="favorites_and_provider">仅拉收藏 + 兼作播放线路</option>
-                <option value="favorites_only">仅拉收藏（不加入播放线路）</option>
-              </select>
-              <button class="btn sm" id="nsAddBtn" onclick="addEmbyFavSource()">登录并接入</button>
+            <div style="display:flex;gap:8px;align-items:stretch;margin-top:8px">
+              <textarea class="search" id="nsLines" rows="2" placeholder="其他线路（可选，每行一条，线路名称用 | 分隔）" style="flex:1;min-width:0"></textarea>
+              <button class="btn sm" id="nsAddBtn" onclick="addEmbyFavSource()" style="align-self:center;white-space:nowrap">登录并接入</button>
             </div>
             <div class="note" id="nsOut" style="margin-top:6px"></div>
           </div>
@@ -1743,7 +1765,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
         <div id="runtimeCfgBody" class="note">加载中…</div>
       </div>
       <div class="card">
-        <h2>防灾自动备份与快照管理（真全量加密 + 便携 JSONL）</h2>
+        <h2>防灾自动备份与快照管理（真全量 + 便携 JSONL）</h2>
         <div class="bk-cols"><div class="bk-mod"><div class="bk-mod-head"><span class="bk-head-l"><svg class="fold-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>快照列表</span><span class="bk-count" id="bkFileCount"></span></div>
         <div id="bkFiles"></div>
         </div><div class="bk-mod"><div class="bk-mod-head"><span class="bk-head-l"><svg class="fold-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>备份设置与目的地</span></div>
@@ -1762,7 +1784,6 @@ button.pvst-loading{opacity:.65;pointer-events:none}
           <label class="btn ghost sm" style="cursor:pointer">导入备份恢复<input type="file" id="bkImportFile" accept=".jsonl" style="display:none" onchange="importBackupFile(this)"></label>
           <span class="note" id="bkStatus"></span>
         </div>
-        <div class="note" style="margin-bottom:8px">备份目的地（可多处同时备份，本地快照始终保留）：本地目录填容器内绝对路径（需在 compose 挂载该目录）；网盘走 WebDAV（CD2/115/123 等网盘的 WebDAV 入口地址+账号密码，密码加密存储不回显）。每轮同时产出两份：真全量备份 vl-full-*.jsonl.enc（全部数据表含多用户状态/观看事件，整文件加密，恢复先校验后单事务原子合并）与便携快照 vl-assets-*.jsonl（人类可读、无密钥、只增不减增量恢复）。恢复：列表里点恢复，或「导入备份恢复」上传以前下载的 .jsonl 便携快照；均不删除现有作品。重装前先下载一份，装好后导入恢复即可；全量备份解密需原密钥文件（secrets 目录），请一并妥善保管。</div>
         <div id="bkDests"></div>
         <div style="display:flex;gap:8px;margin:8px 0">
           <button class="btn ghost sm" onclick="addBkDest('local')">＋本地目录</button>
@@ -1895,7 +1916,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
 
             <rect x="12" y="88" width="278" height="62" rx="10" fill="#131c2c" stroke="#60a5fa" stroke-opacity=".35"/>
             <text x="28" y="112" fill="#f3f6fb" font-size="13.5" font-weight="700">② 其他 Emby 服务器（轻量收藏源）</text>
-            <text x="28" y="133" fill="#8b9bb4" font-size="11.5">普通账号密码登录 · 1 秒仅拉收藏进待观看</text>
+            <text x="28" y="133" fill="#8b9bb4" font-size="11.5">普通账号密码登录 · 同步开关拉收藏/历史</text>
 
             <rect x="12" y="162" width="278" height="62" rx="10" fill="#16162b" stroke="#a78bfa" stroke-opacity=".55"/>
             <text x="28" y="186" fill="#f3f6fb" font-size="13.5" font-weight="700">③ Trakt 全量账号源</text>
@@ -3589,14 +3610,15 @@ async function loadDashboard(){
   }
 
   document.getElementById('srcList').innerHTML=(d.sources||[]).map(s=>{
-    const role=s.kind==='mp'?'订阅中心（置顶）':(s.kind==='emby_provider'?'纯供源池（0污染）':(s.kind==='emby_favorites'?'仅同步收藏':'全量基本盘'));
+    const role=s.kind==='mp'?'订阅中心（置顶）':(s.kind==='emby_provider'?'纯供源池（0污染）':(s.kind==='emby_favorites'?'供源池（旧仅拉收藏）':'全量基本盘'));
     return `<div class="row">
       <div><b>${esc(s.name)}</b> <span class="note">· ${role} · ${s.health}</span></div>
       <div style="display:flex;gap:6px;align-items:center">
-        ${s.kind!=='emby_provider'?`<span class="note">${s.last_success_at?new Date(s.last_success_at).toLocaleDateString('zh-CN'):'未同步'}</span><button class="btn ghost sm" onclick="syncSource('${s.source_id}','${escJs(s.name)}','${s.kind}')">同步</button>`:''}
+        ${s.kind!=='mp'?`<span class="note">${s.last_success_at?new Date(s.last_success_at).toLocaleDateString('zh-CN'):'未同步'}</span><button class="btn ghost sm" onclick="syncSource('${s.source_id}','${escJs(s.name)}','${s.kind}')" title="${s.kind==='emby'?'全量同步基本盘':'新同步：收藏/历史单向进虚拟库、播放进度双向（需开同步开关）'}">同步</button>`:''}
         ${s.username?`<button class="btn ghost sm" data-relogin-sid="${s.source_id}" style="${reloginStyle(s.source_id)}" onclick="openReloginModal('${s.source_id}','${escJs(s.name)}','${escJs(s.username)}',${!!s.has_saved_password})" title="输密码重新登录换 token，密码加密存储，401 时自动重登">${reloginLabel(s.source_id)}</button>`:''}
         <button class="btn ghost sm" onclick="editSourceDisplayName('${s.source_id}','${escJs(s.name)}','${escJs(s.custom_name||'')}')" title="自定义这台 Emby 服的名称，同步到播放器显示">改服名</button>
         ${s.kind!=='emby'&&s.kind!=='mp'?`<button class="btn danger sm" onclick="deleteSource('${s.source_id}','${escJs(s.name)}')">移除</button>`:''}
+        ${s.kind!=='mp'?`<label class="note ps-toggle-wrap" title="开启后收藏/历史全部单向同步进虚拟库（不推出），播放进度双向同步；详情页打开时拉取、每日对账"><input type="checkbox" class="ps-toggle-input" role="switch" aria-label="${escJs(s.name)} 同步" ${s.progress_sync?'checked':''} onchange="toggleProgressSync('${s.source_id}','${escJs(s.name)}',this)"><span class="ps-toggle" aria-hidden="true"><span class="ps-toggle-text">同步</span></span></label>`:''}
       </div>
     </div>`;
   }).join('')||'<div class="note">暂无来源</div>';
@@ -4109,7 +4131,7 @@ async function openDetail(id){
       </div>
       <div id="dt-eps" style="display:none"></div>
       <div id="dt-res" style="display:none">
-        ${w.resources.map(r=>`<div class="row"><div class="note">${esc(r.display_name||r.file_name||'—')}</div><div class="note">${r.height?r.height+'p':''} ${esc(r.dynamic_range||'')} · ${fmtSize(r.size_bytes)} · <b>${r.availability}</b></div></div>`).join('')}
+        ${w.resources.map(r=>`<div class="row"><div class="note">${esc(r.source_name||'未知来源')} · ${esc(r.display_name||r.file_name||'—')}</div><div class="note">${r.height?r.height+'p':''} ${esc(r.dynamic_range||'')} · ${fmtSize(r.size_bytes)} · <b>${r.availability}</b></div></div>`).join('')}
       </div>
     </div>`;
   if(w.episodes.length)renderSeasonEps(w.episodes);
@@ -4838,6 +4860,13 @@ async function loadHistory(){
   };
   _fillFacet('histCategory','全部类别',fc.categories);
   _fillFacet('histGenre','全部题材',fc.genres);
+  // 来源：Emby 逐服写具体服名、按供源排序（后端 facets.sources 已排好）
+  const srcSel=document.getElementById('histSource'),srcCur=srcSel.value;
+  const srcItems=(fc.sources||[]).slice();
+  if(srcCur&&!srcItems.some(x=>x.name===srcCur))srcItems.push({name:srcCur,count:0});
+  const _srcLabel=n=>{const m=/^Emby\((.+)\)$/.exec(n);return m?('Emby · '+m[1]):n;};
+  srcSel.innerHTML='<option value="">全部来源</option>'+srcItems.map(x=>`<option value="${esc(x.name)}">${esc(_srcLabel(x.name))} (${fmt(x.count)})</option>`).join('');
+  srcSel.value=srcCur;
   const _mc={};(fc.media||[]).forEach(x=>_mc[x.name]=x.count);
   const tSel=document.getElementById('histType');
   tSel.options[1].textContent='电影'+(_mc.movie!=null?` (${fmt(_mc.movie)})`:'');
@@ -4892,19 +4921,14 @@ async function restoreTombstone(id){
 async function addEmbyFavSource(){
   const name=document.getElementById('nsName').value.trim(),base_url=document.getElementById('nsUrl').value.trim();
   const username=document.getElementById('nsUser').value.trim(),password=document.getElementById('nsPass').value;
-  const mode=document.getElementById('nsMode').value;
+  const mode='provider_only'; // v2.5.38 供源池下拉已去掉，固定纯供源池
   const btn=document.getElementById('nsAddBtn'),out=document.getElementById('nsOut');
   if(!name||!base_url||!username){out.textContent='请填写名称、服务器地址和用户名';return;}
   btn.disabled=true;out.textContent='验证登录并接入中…';
   try{
     const extraLines=(document.getElementById('mpLines')?.value||'').split(/\n+/).map(x=>x.trim()).filter(Boolean).map(x=>{const[a,b]=x.split('|');return{url:(a||'').trim(),enabled:true,name:(b||'').trim(),note:(b||'').trim()};});
     const r=await api('/api/v1/sources/emby',{method:'POST',body:JSON.stringify({name,base_url,username,password,mode,lines:extraLines})});
-    if(r.kind==='emby_provider'){
-      out.textContent=`接入成功！已作为「纯供源池」加入播放线路，绝不污染你的收藏库。`;
-    }else{
-      const sr=r.sync||{};
-      out.textContent=`接入成功！首次仅拉收藏（${sr.seconds||0}s）：拉取 ${sr.fetched||0}、新增 ${sr.created||0}`;
-    }
+    out.textContent=`接入成功！已作为「纯供源池」加入播放线路；打开最右侧同步开关即可单向同步收藏/历史进虚拟库。`;
     ['nsName','nsUrl','nsUser','nsPass'].forEach(i=>document.getElementById(i).value='');
     toast(`已接入 Emby 服务器：${name}`);
     await loadDashboard();await loadProviders();await loadWorks();
@@ -5647,14 +5671,6 @@ function openAddProviderModal(){
         <div class="note" style="margin-bottom:4px">其他线路（可选，每行一条；线路名称用 | 分隔，如 https://a.example.com|中转）</div>
         <textarea class="search" id="mpLines" rows="3" placeholder="https://line2.example.com|备用线路" style="width:100%"></textarea>
       </div>
-      <div style="margin-top:12px">
-        <div class="note" style="margin-bottom:4px">接入角色</div>
-        <select id="mpMode" class="sel" style="width:100%">
-          <option value="provider_only">纯供源池（仅提供播放线路与备用源，0 污染收藏库 · 推荐）</option>
-          <option value="favorites_and_provider">仅拉收藏 + 兼作播放线路（收藏进待观看，同时可做备用线路）</option>
-          <option value="favorites_only">仅拉收藏（只同步收藏进待观看，不加入播放线路）</option>
-        </select>
-      </div>
       <div class="note" id="mpOut" style="margin-top:10px;min-height:20px"></div>
       <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;flex-wrap:wrap">
         <button class="btn ghost" id="mpAddNextBtn" onclick="submitAddProviderModal(true)">接入并继续添加下一台</button>
@@ -5667,7 +5683,7 @@ function openAddProviderModal(){
 async function submitAddProviderModal(keepOpen){
   const name=document.getElementById('mpName').value.trim(),base_url=document.getElementById('mpUrl').value.trim();
   const username=document.getElementById('mpUser').value.trim(),password=document.getElementById('mpPass').value;
-  const mode=document.getElementById('mpMode').value;
+  const mode='provider_only'; // v2.5.38 供源池下拉已去掉，固定纯供源池
   const b1=document.getElementById('mpAddBtn'),b2=document.getElementById('mpAddNextBtn'),out=document.getElementById('mpOut');
   if(!name||!base_url||!username){out.innerHTML='<span style="color:var(--red)">请填写服务器别名、地址和用户名</span>';return;}
   b1.disabled=true;b2.disabled=true;out.textContent='正在连接并验证 Emby 账号…';
@@ -5912,12 +5928,34 @@ async function delWorkBackup(workId,bid){
   await loadWorkStreams(workId,true);
 }
 async function syncSource(id,name,kind){
-  if(kind==='emby_favorites'){
-    toast(`正在拉取「${name}」收藏…`);
+  if(kind==='emby'){await triggerAsyncSync();return;}
+  // v2.5.37 旧同步按钮改走新同步：收藏/历史单向进虚拟库、进度双向
+  try{
     const r=await api(`/api/v1/sources/${id}/sync`,{method:'POST'});
-    toast(r.ok?`「${name}」完成：新增 ${r.created}、合并 ${r.updated}`:'失败：'+r.error);
-    await loadDashboard();await loadWorks();
-  }else{await triggerAsyncSync();}
+    toast(r.message||(r.started?`已启动「${name}」同步`:'同步已排队'));
+  }catch(e){toast('同步启动失败：'+(e.message||e));}
+}
+async function toggleProgressSync(id,name,el){
+  const enabled=!!el.checked;el.disabled=true;
+  try{
+    const r=await api(`/api/v1/sources/${id}/progress-sync`,{method:'POST',body:JSON.stringify({enabled})});
+    if(!r||r.progress_sync!==enabled)throw new Error('保存后回读不一致');
+    const _src=(state.dash&&state.dash.sources||[]).find(x=>x.source_id===id);if(_src)_src.progress_sync=enabled;
+    toast(enabled?`「${name}」同步已开启，正在后台拉取收藏/历史/进度（收藏历史单向进虚拟库）`:`「${name}」同步已关闭`);
+  }catch(e){el.checked=!enabled;toast('同步开关保存失败：'+(e.message||e));}
+  el.disabled=false;
+}
+async function syncProgressNow(){
+  const btn=document.getElementById('psSyncNowBtn');
+  if(btn){btn.disabled=true;btn.textContent='同步启动中…';}
+  try{
+    const r=await api('/api/v1/sources/progress-sync/run',{method:'POST'});
+    if(r&&r.started)toast(`已启动立即同步（${(r.enabled_sources||[]).length} 台开启的服）：收藏/历史单向进虚拟库、播放进度双向，后台运行不影响浏览`);
+    else if(r&&r.queued)toast('同步正在运行，已排队补跑一轮（新开启的服不会漏）');
+    else if(r&&r.running)toast('同步正在运行中');
+    else toast((r&&r.message)||'没有开启同步的服务器');
+  }catch(e){toast('立即同步启动失败：'+(e.message||e));}
+  if(btn){setTimeout(()=>{btn.disabled=false;btn.textContent='立即同步';},3000);}
 }
 async function deleteSource(id,name){
   if(!confirm(`确认移除外部 Emby 服务器「${name}」？移除后不可恢复（已同步的收藏作品永久保留）。`))return;
@@ -6102,6 +6140,8 @@ function toggleBkDest(el,i){
   const d=(window._bkDests||[])[i];
   if(d&&d.id){if(card.classList.contains('collapsed'))window._bkExpandedIds.delete(d.id);else window._bkExpandedIds.add(d.id);}
 }
+function bkDavDisplayUrl(u){try{return decodeURIComponent(String(u||''));}catch(_){return String(u||'');}}
+function bkDestTargetChange(i,v){const d=(window._bkDests||[])[i];if(!d)return;d.target=(bkDavDisplayUrl(d.target)===v)?d.target:v;}
 function renderBkDests(){
   const el=document.getElementById('bkDests');if(!el)return;
   el.innerHTML=(window._bkDests||[]).map((d,i)=>{
@@ -6110,7 +6150,7 @@ function renderBkDests(){
     return `
     <div class="bk-dest${collapsed?' collapsed':''}">
       <div class="bk-dest-head">
-        <span class="bk-dest-toggle" onclick="toggleBkDest(this,${i})" title="点击折叠/展开"><span class="bk-dest-arrow">▾</span><span class="mt">${isDav?'网盘 WebDAV':'本地目录'}</span><span class="note">${esc(d.name||'')}</span></span>
+        <span class="bk-dest-toggle" onclick="toggleBkDest(this,${i})" title="点击折叠/展开"><span class="bk-dest-arrow">▾</span><span class="mt">${isDav?'网盘 WebDAV':'本地目录'}</span><span class="note">${esc(d.name||'')}</span>${d.target?`<span class="bk-dest-path">${esc(isDav?bkDavDisplayUrl(d.target):d.target)}</span>`:''}</span>
         ${d.last_status?`<span class="note" style="font-size:11.5px;color:${d.last_status.startsWith('连通正常')||d.last_status.startsWith('成功')?'#4ade80':(d.last_status.startsWith('连通失败')||d.last_status.startsWith('失败')?'#f87171':'var(--muted)')}">${esc(d.last_status)}</span>`:''}
         <label class="note" style="display:flex;align-items:center;gap:4px;cursor:pointer"><input type="checkbox" ${d.enabled?'checked':''} onchange="_bkDests[${i}].enabled=this.checked">启用</label>
         <span class="sp"></span>
@@ -6125,21 +6165,21 @@ function renderBkDests(){
       ${isDav?`
         <div class="bk-field bk-target">
           <label>WebDAV 地址</label>
-          <input class="bk-input" placeholder="如：https://example.com/dav/VirtualLibrary/" value="${esc(d.target||'')}" onchange="_bkDests[${i}].target=this.value">
-          <div class="hint">填 CD2 / 115 / 123 等网盘的 WebDAV 入口里备份文件夹的地址，快照会上传到这个文件夹。</div>
+          <input class="bk-input" data-bk-field="target" placeholder="如：https://example.com/dav/VirtualLibrary/" value="${esc(bkDavDisplayUrl(d.target||''))}" onchange="bkDestTargetChange(${i},this.value)">
         </div>
       </div>
-      <div class="bk-2col">
+      <div class="bk-3col">
         <div class="bk-field">
           <label>账号</label>
-          <input class="bk-input" placeholder="网盘登录账号" value="${esc(d.username||'')}" onchange="_bkDests[${i}].username=this.value">
+          <input class="bk-input" data-bk-field="username" placeholder="网盘登录账号" value="${esc(d.username||'')}" onchange="_bkDests[${i}].username=this.value">
         </div>
         <div class="bk-field">
           <label>密码</label>
           <input class="bk-input" type="password" placeholder="${d.has_password?'密码已存，留空不改':'网盘登录密码（或应用密码）'}" onchange="_bkDests[${i}].password=this.value">
         </div>
+        <div class="bk-field"><label>&nbsp;</label><button class="btn ghost sm" onclick="openBkDavPick(${i})">选择目录</button></div>
       </div>
-      <div class="hint" style="font-size:11.5px;color:var(--muted);margin-top:2px">密码加密存储、不回显；改完点下方「保存目的地」生效。</div>
+      <div id="bkDavPick-${i}"></div>
       `:`
         <div class="bk-field bk-target">
           <label>目录路径（容器内绝对路径）</label>
@@ -6151,6 +6191,81 @@ function renderBkDests(){
       ${d.last_status?`<div class="note" style="margin-top:8px;color:${d.last_status.startsWith('连通正常')||d.last_status.startsWith('成功')?'#4ade80':(d.last_status.startsWith('连通失败')||d.last_status.startsWith('失败')?'#f87171':'var(--muted)')}">${esc(d.last_status)}</div>`:''}
       </div>
     </div>`;}).join('')||'<div class="note" style="margin-bottom:8px">暂无额外目的地（只备份到本地快照目录）。点下方按钮添加本地目录或网盘 WebDAV，可多处同时备份。</div>';
+}
+
+// WebDAV 目录选择（v2.5.30）：连上列目录、进子目录、新建文件夹、选定回填 target；
+// 只读+新建，旧备份文件只显示不动。保存仍点「保存目的地」。
+window._bkDavPick=window._bkDavPick||{};
+function syncBkDestFromDom(i){
+  const d=(window._bkDests||[])[i];if(!d)return d;
+  document.querySelectorAll('#bkDests .bk-dest')[i]?.querySelectorAll('[data-bk-field]').forEach(el=>{if(el.dataset.bkField==='target')bkDestTargetChange(i,el.value);else d[el.dataset.bkField]=el.value;});
+  const pw=document.querySelectorAll('#bkDests .bk-dest')[i]?.querySelector('input[type="password"]');
+  if(pw&&pw.value)d.password=pw.value;
+  return d;
+}
+async function bkDavApi(i,path,extra){
+  const d=syncBkDestFromDom(i);
+  return api(path,{method:'POST',body:JSON.stringify({dest_id:d.id||'',target:(window._bkDavPick[i]&&window._bkDavPick[i].url)||d.target||'',username:d.username||'',password:d.password||'',...(extra||{})})});
+}
+async function openBkDavPick(i){
+  const d=syncBkDestFromDom(i);
+  if(!d||!d.target){toast('先填 WebDAV 地址（入口即可），再选择保存目录');return;}
+  window._bkDavPick[i]={url:d.target,entries:null,error:'',loading:true};
+  renderBkDavPick(i);
+  await loadBkDavPick(i,d.target);
+}
+async function loadBkDavPick(i,url){
+  const st=window._bkDavPick[i]||(window._bkDavPick[i]={});
+  st.url=url;st.loading=true;st.error='';renderBkDavPick(i);
+  try{
+    const r=await bkDavApi(i,'/api/v1/settings/backup/webdav/list');
+    st.url=r.url;st.parent_url=r.parent_url;st.entries=r.entries||[];
+  }catch(e){st.error=e.message||String(e);st.entries=null;}
+  st.loading=false;renderBkDavPick(i);
+}
+function bkDavEnter(i,idx){
+  const e=(window._bkDavPick[i].entries||[])[idx];
+  if(e&&e.is_dir)loadBkDavPick(i,e.url);
+}
+async function bkDavMkdir(i){
+  const name=prompt('新建文件夹名（建在当前目录下）：','VirtualLibrary');
+  if(name===null||!name.trim())return;
+  try{
+    const r=await bkDavApi(i,'/api/v1/settings/backup/webdav/mkdir',{name:name.trim()});
+    toast(r.created?'文件夹已新建':'文件夹已存在');
+    await loadBkDavPick(i,r.url);
+  }catch(e){toast('新建失败：'+(e.message||e));}
+}
+function bkDavSelect(i){
+  const st=window._bkDavPick[i];const d=(window._bkDests||[])[i];
+  if(!st||!d)return;
+  d.target=st.url;
+  if(d.id){window._bkExpandedIds=window._bkExpandedIds||new Set();window._bkExpandedIds.add(d.id);}
+  delete window._bkDavPick[i];
+  renderBkDests();
+  toast('保存目录已选定，点下方「保存目的地」生效');
+}
+function renderBkDavPick(i){
+  const el=document.getElementById('bkDavPick-'+i);if(!el)return;
+  const st=window._bkDavPick[i];
+  if(!st){el.innerHTML='';return;}
+  const rows=st.loading?'<div class="bk-dav-row">正在连接 WebDAV…</div>'
+    :st.error?`<div class="bk-dav-row" style="color:#f87171">${esc(st.error)}</div>`
+    :(st.entries||[]).map((e,idx)=>e.is_dir
+      ?`<div class="bk-dav-row dir" onclick="bkDavEnter(${i},${idx})"><span>📁</span><span style="flex:1;word-break:break-all">${esc(e.name)}</span><span class="note">进入 ›</span></div>`
+      :`<div class="bk-dav-row file"><span>📄</span><span style="flex:1;word-break:break-all">${esc(e.name)}</span><span class="note">${e.size_bytes!=null?fmtSize(e.size_bytes):''}</span></div>`).join('')
+      ||'<div class="bk-dav-row note">此目录为空</div>';
+  el.innerHTML=`<div class="bk-dav-pick">
+    <div class="bk-dav-cur">当前目录：<b>${esc(bkDavDisplayUrl(st.url||''))}</b></div>
+    <div class="bk-dav-list">${rows}</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:9px">
+      ${st.parent_url?`<button class="btn ghost sm" onclick="loadBkDavPick(${i},window._bkDavPick[${i}].parent_url)">上一级</button>`:''}
+      <button class="btn ghost sm" onclick="bkDavMkdir(${i})">新建文件夹</button>
+      <button class="btn sm" onclick="bkDavSelect(${i})" ${st.loading||st.error?'disabled':''}>选定此目录</button>
+      <button class="btn ghost sm" onclick="delete window._bkDavPick[${i}];renderBkDavPick(${i})">取消</button>
+    </div>
+    <div class="hint" style="font-size:11.5px;color:var(--muted);margin-top:6px">只列目录与新建文件夹，已有备份文件不动；选定后点「保存目的地」生效。</div>
+  </div>`;
 }
 function addBkDest(type){window._bkDests=window._bkDests||[];_bkDests.push({id:'',name:type==='webdav'?'网盘':'本地',type,enabled:true,target:'',username:'',password:''});renderBkDests();}
 async function saveBkDests(){

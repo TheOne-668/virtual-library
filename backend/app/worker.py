@@ -29,7 +29,8 @@ from .services.app_state import merge_state as _merge_state
 from .services.mp_sync import sync_mp_subscriptions
 from .services.runtime_config import apply_runtime_config
 from .services.stream_resolver import run_targeted_watch_probe, run_today_airing_probe
-from .services.sync_engine import batch_intake_items, sync_emby_favorites_source, sync_emby_source
+from .services.sync_engine import batch_intake_items, sync_emby_source
+from .services.progress_sync import sync_progress_all
 from .services.trakt_sync import effective_trakt_credentials, get_trakt_settings_raw, sync_trakt_account
 
 STOP = False
@@ -61,15 +62,19 @@ def prune_old_backups(max_keep: int = 3) -> int:
 
 
 def _prune_dir(d, max_keep: int) -> int:
+    # 便携与全量（明文+旧加密）分别按保留份数轮换，不互相挤占名额
     from pathlib import Path as _P
-    files = sorted(list(_P(d).glob("vl-assets-*.jsonl")) + list(_P(d).glob("vl-full-*.jsonl.enc")),
-                   key=lambda x: x.stat().st_mtime, reverse=True)  # P1 prune full
+    keep = max(1, int(max_keep or 3))
     removed = 0
-    for old in files[max(1, int(max_keep or 3)):]:
-        try:
-            old.unlink(); removed += 1
-        except Exception:
-            pass
+    for patterns in (("vl-assets-*.jsonl",), ("vl-full-*.jsonl", "vl-full-*.jsonl.enc")):
+        files = sorted(
+            [p for pat in patterns for p in _P(d).glob(pat)],
+            key=lambda x: x.stat().st_mtime, reverse=True)
+        for old in files[keep:]:
+            try:
+                old.unlink(); removed += 1
+            except Exception:
+                pass
     return removed
 
 
@@ -178,9 +183,12 @@ def distribute_backup(fp, destinations, max_keep: int = 3) -> list:
                 # 清理网盘旧快照（PROPFIND 列目录，失败不算备份失败）
                 try:
                     pr = httpx.request("PROPFIND", base + "/", auth=auth, headers={"Depth": "1"}, timeout=30)
-                    names = sorted(set(__import__("re").findall(r"vl-assets-[0-9-]+\.jsonl", pr.text)), reverse=True)
-                    for old in names[max(1, int(max_keep or 3)):]:
-                        httpx.request("DELETE", f"{base}/{old}", auth=auth, timeout=30)
+                    # 便携与全量（明文+旧加密）分别轮换，修全量只增不删
+                    for pat in (r"vl-assets-[0-9-]+\.jsonl",
+                                r"vl-full-[0-9-]+\.jsonl(?:\.enc)?"):
+                        names = sorted(set(__import__("re").findall(pat, pr.text)), reverse=True)
+                        for old in names[max(1, int(max_keep or 3)):]:
+                            httpx.request("DELETE", f"{base}/{old}", auth=auth, timeout=30)
                 except Exception:
                     pass
                 results.append({"id": d.get("id"), "name": name, "ok": True, "detail": "已上传 WebDAV 网盘"})
@@ -348,12 +356,17 @@ def restore_portable_backup(filename: str) -> dict:
                 id_map[old_id] = w.work_id
             # 个人标注只补缺失/取并集，不覆盖现有
             touched = False
-            if obj.get("is_favorite") and not w.is_favorite:
-                w.is_favorite = True; touched = True
+            if obj.get("is_favorite"):
+                if not w.is_favorite:
+                    w.is_favorite = True; touched = True
+                from .services.watch_queue import ensure_loved_intent, favorite_intent_of
+                if not favorite_intent_of(w):
+                    ensure_loved_intent(w); touched = True  # 恢复收藏=真收藏（v2.5.29）
             if obj.get("is_played") and not w.is_played:
                 w.is_played = True; touched = True
             if obj.get("personal_rating") is not None and w.personal_rating is None:
-                w.personal_rating = int(obj["personal_rating"]); touched = True
+                w.personal_rating = int(obj["personal_rating"])
+                w.personal_rating_updated_at = datetime.now(timezone.utc); touched = True
             if obj.get("rewatch_worthy") and not w.rewatch_worthy:
                 w.rewatch_worthy = True; touched = True
             if int(obj.get("rewatch_count") or 0) > int(w.rewatch_count or 0):
@@ -533,12 +546,12 @@ def export_portable_backup() -> str:
                         json.dumps({"kind": "app_state", "key": st_key, "value": st_val}, ensure_ascii=False) + "\n"
                     )
             os.replace(tmp_fp, fp)  # 原子落盘：半截文件不进备份列表、不占保留名额
-            # P1 ARCH-01：真全量加密备份与便携快照同轮产出（失败不拖垮便携快照）
+            # 真全量明文备份（无需密钥）与便携快照同轮产出（失败不拖垮便携快照）
             full_fp = None
             try:
                 from .services.full_backup import export_full_backup, prune_full_backups
 
-                full_fp = export_full_backup(encrypt=True)
+                full_fp = export_full_backup(encrypt=False)
                 prune_full_backups(get_backup_settings(s, public=False).get("max_keep", 3))
             except Exception as _fe:
                 print(f"[backup] 真全量备份失败（便携快照已成）：{type(_fe).__name__}")
@@ -617,6 +630,24 @@ def main() -> None:
               bcfg = get_backup_settings(s)
               s.commit()
 
+          # 全局同步每月一次（v2.5.41 哥哥定，取代每日对账；各服 progress 请求上千太频）：
+          # 开开关服拉收藏/历史/进度 + 分发进度，独立 30 天计时（读上次完成时间，重启不重复刷）
+          try:
+              from .services.app_state import read_state as _read_state
+              with Session() as s:
+                  _ps_last, _ = _read_state(s, "progress_sync_last_run")
+              _ps_ts = 0.0
+              if _ps_last.get("finished_at"):
+                  try:
+                      _ps_ts = datetime.fromisoformat(
+                          str(_ps_last["finished_at"]).replace("Z", "+00:00")).timestamp()
+                  except Exception:
+                      _ps_ts = 0.0
+              if (time.time() - _ps_ts) >= 30 * 24 * 3600:
+                  sync_progress_all(trigger="monthly")
+          except Exception:
+              pass
+
           # 礼貌定时同步：每 N 小时跑一次；若 Emby 有人播放则推迟 10 分钟让路
           if config.EMBY_NEW_APIKEY and (time.time() - last_sync) >= interval_sec:
               busy = 0
@@ -637,25 +668,8 @@ def main() -> None:
                       backfill_all_episode_metadata(limit=120)
                   except Exception:
                       pass
-                  # 顺便静默拉取所有启用的外部 Emby 收藏源（每个约 1 秒）
-                  with Session() as s:
-                      fav_srcs = s.scalars(
-                          select(Source).where(Source.kind == "emby_favorites", Source.enabled.is_(True))
-                      ).all()
-                  for fs in fav_srcs:
-                      try:
-                          sync_emby_favorites_source(str(fs.source_id))
-                      except Exception:
-                          pass
-                  # 若已配置 Trakt（含内置应用）且开启自动同步，顺便增量拉取 Trakt 观看历史/想看/收藏/片单
-                  with Session() as s:
-                      tcfg = get_trakt_settings_raw(s)
-                  tcid, _, _ = effective_trakt_credentials(tcfg)
-                  if tcfg.get("auto_sync", True) and tcid and (tcfg.get("access_token") or tcfg.get("username")):
-                      try:
-                          sync_trakt_account()
-                      except Exception:
-                          pass
+                  # v2.5.41 哥哥定：Trakt 月度手动双向，worker 不再自动同步
+                  # （手动点 Trakt 同步时拉取+历史/收藏/评分差集推出）
                   # v2.4.47：失败/被跳过不当成功——10 分钟后重试，不吞掉整个同步周期
                   if isinstance(sync_res, dict) and (sync_res.get("error") or sync_res.get("status") == "skipped"):
                       last_sync = time.time() - interval_sec + 600

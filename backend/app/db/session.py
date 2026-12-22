@@ -842,6 +842,10 @@ def _ensure_columns() -> None:
         "ALTER TABLE works ADD COLUMN IF NOT EXISTS playback_position_ticks BIGINT DEFAULT 0",
         "ALTER TABLE works ADD COLUMN IF NOT EXISTS last_played_at TIMESTAMPTZ NULL",
         "ALTER TABLE works ADD COLUMN IF NOT EXISTS personal_rating INTEGER NULL",
+        "ALTER TABLE works ADD COLUMN IF NOT EXISTS personal_rating_updated_at TIMESTAMPTZ NULL",
+        "ALTER TABLE user_work_state ADD COLUMN IF NOT EXISTS personal_rating_updated_at TIMESTAMPTZ NULL",
+        # v2.5.26 存量评分无时间戳：以升级时刻为基准，旧 Trakt 分不覆盖存量本地分
+        "UPDATE works SET personal_rating_updated_at = NOW() WHERE personal_rating IS NOT NULL AND personal_rating_updated_at IS NULL",
         "ALTER TABLE works ADD COLUMN IF NOT EXISTS rewatch_worthy BOOLEAN DEFAULT FALSE",
         "ALTER TABLE works ADD COLUMN IF NOT EXISTS rewatch_count INTEGER DEFAULT 0",
         "ALTER TABLE works ADD COLUMN IF NOT EXISTS personal_tags JSONB DEFAULT '[]'::jsonb",

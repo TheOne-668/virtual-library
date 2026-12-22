@@ -29,6 +29,18 @@ async def _lifespan(_app):
             sweep_plaintext_secrets(_s)
     except Exception:
         pass
+    try:  # 存量空 intent 收藏回填真收藏 loved（v2.5.29，幂等）
+        from .services.watch_queue import backfill_empty_favorite_intent
+        with Session() as _s:
+            backfill_empty_favorite_intent(_s)
+    except Exception:
+        pass
+    try:  # 存量 want 收藏升级真收藏 loved（v2.5.30 虚拟服收藏=真收藏，幂等）
+        from .services.watch_queue import upgrade_want_favorite_to_loved
+        with Session() as _s:
+            upgrade_want_favorite_to_loved(_s)
+    except Exception:
+        pass
     apply_runtime_config()  # 页面覆盖（服务器名称/用户名等）启动即生效，重启不回落环境变量
     try:  # 基本盘补登记：向导/设置填的 Emby 在覆盖生效后登记为基本盘源（v2.4.34）
         from .services.base_sources import ensure_base_sources

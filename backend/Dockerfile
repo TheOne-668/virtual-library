@@ -10,5 +10,8 @@ RUN rm -rf /app/app /app/alembic /app/alembic.ini
 COPY alembic.ini .
 COPY alembic ./alembic
 COPY app ./app
+COPY check_frontend.py ./check_frontend.py
+# 前端完整性门禁（v2.5.30）：index.html 截断/写坏直接构建失败，不许出坏镜像
+RUN python check_frontend.py app/static/index.html
 EXPOSE 8000
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

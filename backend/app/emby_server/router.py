@@ -85,10 +85,12 @@ from ..services.watch_queue import (
     bucket_ids,
     clear_want_favorite_on_finished,
     compute_watch_queue,
+    maybe_rating_auto_favorite,
     queue_counts,
     refresh_watch_queue_entry,
 )
-from ..services.trakt_sync import push_trakt_watched_async
+from ..services.trakt_sync import push_trakt_rating_async, push_trakt_rating_remove_async, push_trakt_watched_async
+from ..services.progress_sync import trigger_progress_pull_async
 from ..services.cover_generator import cover_signature, get_or_render_collection_cover
 from ..services.cover_levels import (cover_aspect_ratio_for_key,
                                      cover_level_for_key, cover_level_from_tag,
@@ -1306,6 +1308,7 @@ def _virtual_media_sources(item_id: str, title: str, quality: str = "", runtime_
     return [ms]
 
 
+
 def _local_media_sources(session, work: Work, ep: Optional[Episode] = None,
                          runtime_ticks: int = 0) -> List[Dict[str, Any]]:
     """本地归档的全部资源版本（不只一条）：每条带服名/画质/体积/资源名。"""
@@ -1529,6 +1532,8 @@ def _work_dto(
     }
     if work.last_played_at:
         user_data["LastPlayedDate"] = _fmt_emby_dt(work.last_played_at)
+    if getattr(work, "personal_rating", None):
+        user_data["Rating"] = float(work.personal_rating)
     if emby_type == "Series":
         ep_total = int(work.episode_count or 0)
         unp = unplayed_count if unplayed_count is not None else (0 if work.is_played else ep_total)
@@ -4471,6 +4476,8 @@ def get_item_detail(item_id: str, user_id: str = EMBY_USER_ID):
                 except Exception:
                     ms = None
                 ms = ms or _local_media_sources(s, w, ep)
+            if _users.is_admin():  # v2.5.31 详情触发拉该作品进度（异步节流不阻塞）
+                trigger_progress_pull_async(w.work_id)
             return _episode_dto(w, ep, sid, include_virtual_ms=vms, media_sources=ms)
         wid = _parse_uuid_hex(item_id)
         w = s.get(Work, wid) if wid else None
@@ -4494,6 +4501,8 @@ def get_item_detail(item_id: str, user_id: str = EMBY_USER_ID):
             except Exception:
                 ms = None
             ms = ms or _local_media_sources(s, w)
+        if _users.is_admin():  # v2.5.31 详情触发拉该作品进度（异步节流不阻塞）
+            trigger_progress_pull_async(w.work_id)
         return _work_dto(w, sid, include_virtual_ms=vms, unplayed_count=unp, media_sources=ms or None, watch_bucket=(_watch_queue(s, [w.work_id]).get(w.work_id) or {}).get('bucket'))
 
 
@@ -5035,7 +5044,7 @@ def _set_favorite(item_id: str, fav: bool) -> Dict[str, Any]:
         w = s.get(Work, wid)
         if not w:
             raise HTTPException(status_code=404, detail="work not found")
-        intent = apply_work_favorite(s, w, fav, note="Vidora/Emby 收藏")
+        intent = apply_work_favorite(s, w, fav, note="Vidora/Emby 收藏", loved=True)  # 播放器点收藏=真收藏（v2.5.30，未看完也 loved）
         if not _users.is_admin():
             s.commit()
             _wq_ok = refresh_watch_queue_entry(s, wid)
@@ -5303,6 +5312,50 @@ def unmark_played(user_id: str, item_id: str):
     return _set_played(item_id, False)
 
 
+
+def _set_rating(item_id: str, rating) -> Dict[str, Any]:
+    """播放器 UserData Rating 入站（v2.5.24 一期）：映射 personal_rating，
+    复用 Web 联动（>=8 自动收藏 optout 不强加、10 分值得重刷、Trakt 回写）。
+    Rating 0/null 清分不动收藏。"""
+    with Session() as s:
+        _assert_mode_allows_item(s, item_id)
+        wid = _resolve_work_id_from_item(s, item_id)
+        if not wid:
+            raise HTTPException(status_code=404, detail="item not found")
+        w = s.get(Work, wid)
+        if not w:
+            raise HTTPException(status_code=404, detail="work not found")
+        t = w if _users.is_admin() else _users.get_work_state(s, wid)
+        if rating is None:
+            val = None
+        else:
+            try:
+                fv = float(rating)
+            except Exception:
+                raise HTTPException(status_code=400, detail="bad rating")
+            val = None if fv <= 0 else max(1, min(10, int(round(fv))))
+        t.personal_rating = val
+        t.personal_rating_updated_at = utcnow()
+        if val == 10:
+            t.rewatch_worthy = True
+        maybe_rating_auto_favorite(s, w)
+        s.commit()
+        if _users.is_admin():
+            if val:
+                push_trakt_rating_async(wid, int(val), rated_at=t.personal_rating_updated_at)
+            else:
+                push_trakt_rating_remove_async(wid)
+        _fields = {"personal_rating": val, "is_favorite": bool(t.is_favorite)} if _users.is_admin() else {}
+        _wq_ok = refresh_watch_queue_entry(s, wid)
+        invalidate_light_caches(wid, _fields, watch_queue=not _wq_ok)
+        out = {"PlaybackPositionTicks": int(getattr(t, "playback_position_ticks", 0) or 0),
+               "PlayCount": 1 if getattr(t, "is_played", False) else 0,
+               "IsFavorite": bool(t.is_favorite), "Played": bool(getattr(t, "is_played", False)),
+               "Key": item_id}
+        if val:
+            out["Rating"] = float(val)
+        return out
+
 @router.post("/Users/{user_id}/Items/{item_id}/UserData", dependencies=[Depends(require_emby_auth)])
 @router.post("/emby/Users/{user_id}/Items/{item_id}/UserData", dependencies=[Depends(require_emby_auth)])
 async def update_item_userdata(user_id: str, item_id: str, request: Request):
@@ -5318,6 +5371,8 @@ async def update_item_userdata(user_id: str, item_id: str, request: Request):
             res = _set_favorite(item_id, bool(body["IsFavorite"]))
         if "Played" in body:
             res = _set_played(item_id, bool(body["Played"]))
+        if "Rating" in body:
+            res = _set_rating(item_id, body.get("Rating"))
         if not res:
             res = {"PlaybackPositionTicks": 0, "PlayCount": 0, "IsFavorite": False, "Played": False, "Key": item_id}
         return res
@@ -5569,6 +5624,10 @@ async def playback_info(request: Request, item_id: str, user_id: str = EMBY_USER
         jobs: Dict[str, Optional[Dict[str, Any]]] = {}
         with Session() as s:
             _assert_mode_allows_item(s, item_id)
+            if _users.is_admin():  # v2.5.31 PlaybackInfo 触发拉该作品进度（异步节流）
+                _pw, _pep = _resolve_work_and_ep(s, item_id)
+                if _pw:
+                    trigger_progress_pull_async(_pw.work_id)
             vms = get_virtual_media_source_enabled(s)
             ps = get_provider_settings(s)
             resolved: List[Dict[str, Any]] = []
@@ -5585,8 +5644,10 @@ async def playback_info(request: Request, item_id: str, user_id: str = EMBY_USER
                         resolved = []
                     if resolved:
                         media_sources = build_emby_media_sources(item_id, resolved)
-                        for st in resolved[:5]:
-                            jobs[str(st.get("stream_key"))] = prepare_transcode_job(s, st)
+                        _ms_ids = {str(m.get("Id") or "") for m in media_sources}
+                        for st in resolved:
+                            if str(st.get("stream_key")) in _ms_ids:
+                                jobs[str(st.get("stream_key"))] = prepare_transcode_job(s, st)
             if not media_sources and vms:
                 w2, ep2 = _resolve_work_and_ep(s, item_id)
                 if w2 and ep2:

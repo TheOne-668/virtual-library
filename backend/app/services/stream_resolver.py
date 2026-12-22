@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
+import os
 import math
 import re
 import threading
@@ -729,7 +730,7 @@ def list_provider_sources(session) -> List[Dict[str, Any]]:
         role_label = {
             "emby": "全量主源",
             "emby_provider": "纯供源池",
-            "emby_favorites": "仅拉收藏",
+            "emby_favorites": "供源池（旧仅拉收藏）",
         }.get(r.kind, r.kind)
         out.append(
             {
@@ -763,6 +764,8 @@ def list_provider_sources(session) -> List[Dict[str, Any]]:
                 "username": str(cfg.get("username") or ""),
                 "has_saved_password": bool(str(cfg.get("password_enc") or "").strip()),
                 "remote_server_name": str(cfg.get("remote_server_name") or ""),
+                # v2.5.31 每服播放进度同步开关（与接入列表同口径）
+                "progress_sync": bool(cfg["progress_sync"]) if isinstance(cfg.get("progress_sync"), bool) else (r.name == config.SOURCE_NAME),
             }
         )
     return out
@@ -2358,12 +2361,15 @@ def _default_stream_indexes(streams: List[Dict[str, Any]]) -> Tuple[int, int]:
     return audio, subtitle
 
 
+
 def build_emby_media_sources(item_id: str, resolved_streams: List[Dict[str, Any]], limit: int = 5) -> List[Dict[str, Any]]:
-    """把排序后的多服供源线路封装为标准 Emby MediaSources（推荐 5 条口径不变）。
+    """把排序后的多服供源线路封装为标准 Emby MediaSources（推荐 5 条聚合，
+    v2.5.30 删除按服资源卡：Vidora 聚合后用不到）。
     DirectStreamUrl 指向虚拟服代理（不再 302 暴露供源）；转码能力按供源真实字段，
     TranscodingUrl 在 PlaybackInfo 阶段透传供源后补齐。"""
+    selected = list(resolved_streams or [])[: max(1, limit) if limit else None]
     out: List[Dict[str, Any]] = []
-    for st in list(resolved_streams)[: max(1, limit) if limit else None]:
+    for st in selected:
         skey = st["stream_key"]
         container = st.get("container") or "mkv"
         raw_streams = sanitize_media_streams(
@@ -2382,11 +2388,12 @@ def build_emby_media_sources(item_id: str, resolved_streams: List[Dict[str, Any]
         ms: Dict[str, Any] = {
             "Protocol": "File",
             "Id": skey,
-            "Path": media_source_display_path(st.get("display_name") or st.get("source_name") or "线路", container),
+            "Path": media_source_display_path(
+                (st.get("display_name") or st.get("source_name") or "线路"), container),
             "Type": "Default",
             "Container": container,
             "Size": int(st.get("size_bytes") or 4_294_967_296),
-            "Name": st.get("display_name") or st.get("source_name") or "线路",
+            "Name": (st.get("display_name") or st.get("source_name") or "线路"),
             "IsRemote": False,
             "IsInfiniteStream": False,
             "RequiresOpening": False,

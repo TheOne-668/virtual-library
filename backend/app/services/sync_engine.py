@@ -396,6 +396,8 @@ def _apply_emby_userdata(session, work: Work, ud: Dict[str, Any]) -> None:
         return
     if ud.get("IsFavorite"):
         work.is_favorite = True
+        from .watch_queue import ensure_loved_intent
+        ensure_loved_intent(work)  # Emby 点收藏=真收藏（v2.5.29），空与旧 want 都升级
         if not session.get(Favorite, work.work_id):
             session.add(Favorite(work_id=work.work_id, note="同步自源 Emby 收藏"))
     if ud.get("Played"):
@@ -1006,6 +1008,8 @@ def batch_intake_items(
             if add_to_watchlist or raw.get("mark_favorite"):
                 if not w.is_favorite:
                     w.is_favorite = True
+                from .watch_queue import ensure_loved_intent
+                ensure_loved_intent(w)  # 导入/恢复收藏=真收藏（v2.5.29），空与旧 want 都升级
                 if not s.get(Favorite, w.work_id):
                     s.add(Favorite(work_id=w.work_id, note=f"{intake_label} 收藏"))
             if raw.get("mark_played") and not w.is_played:
@@ -1067,150 +1071,6 @@ def batch_intake_items(
         "collection": col_name_out or None,
         "collection_id": col_id_out or None,
     }
-
-
-@without_base_filter
-def sync_emby_favorites_source(source_id: str) -> Dict[str, Any]:
-    """仅拉取外部 Emby 源的收藏列表（1 秒完成、不扫外服全库），自动入库并标记收藏进「待观看」。"""
-    t0 = time.monotonic()
-    try:
-        sid = uuid.UUID(source_id)
-    except ValueError:
-        return {"ok": False, "error": "bad source_id"}
-
-    with Session() as s:
-        src = s.get(Source, sid)
-        if not src:
-            return {"ok": False, "error": "source not found"}
-        cfg = dict(src.config_json or {})
-        host = (src.base_url or "").strip()
-        from .stream_resolver import line_mode_for_base, line_route_key
-        _route_mode = line_mode_for_base(src, host)
-        _route_key = line_route_key(str(sid), host)
-        token = str(cfg.get("access_token") or "").strip()
-        uid = str(cfg.get("user_id") or "").strip()
-        sname = src.name
-
-    if not host or not token or not uid:
-        return {"ok": False, "error": "外部 Emby 源缺少连接凭据"}
-
-    conn = EmbyConnector(host=host, apikey=token, timeout=30.0, route_mode=_route_mode, route_key=_route_key)
-    created = 0
-    updated = 0
-    skipped = 0
-    try:
-        _fav_fields = "ProviderIds,Overview,Genres,ProductionLocations,CommunityRating,CriticRating,OfficialRating,RunTimeTicks,PremiereDate,ProductionYear,EndDate,Status,OriginalTitle,Studios,People,Taglines"
-        try:
-            items = conn.fetch_user_favorites(uid, fields=_fav_fields)
-        except Exception as _exc:
-            _code = getattr(getattr(_exc, "response", None), "status_code", None)
-            if _code not in (401, 403):
-                raise
-            # v2.4.54 已存密码自动重登一次，成功换新 token 重拉收藏
-            from .provider_credentials import auto_relogin_on_auth
-
-            _res = auto_relogin_on_auth(str(sid), failed_token=token)
-            if not (_res and _res.get("token")):
-                raise
-            conn.close()
-            conn = EmbyConnector(host=host, apikey=str(_res["token"]), timeout=30.0, route_mode=_route_mode, route_key=_route_key)
-            uid = str(_res.get("user_id") or uid)
-            items = conn.fetch_user_favorites(uid, fields=_fav_fields)
-        with Session() as s:
-            src = s.get(Source, sid)
-            dead_works = set(
-                s.scalars(
-                    select(Tombstone.work_id).where(
-                        Tombstone.active.is_(True), Tombstone.scope == "work", Tombstone.work_id.is_not(None)
-                    )
-                ).all()
-            )
-            for it in items:
-                itype = str(it.get("Type") or "")
-                if itype not in ("Movie", "Series"):
-                    continue
-                mt = "movie" if itype == "Movie" else "tv"
-                pids = it.get("ProviderIds") or {}
-                w, is_new = _find_or_create_work(
-                    s,
-                    media_type=mt,
-                    title=str(it.get("Name") or "").strip(),
-                    original_title=str(it.get("OriginalTitle") or "").strip(),
-                    year=int(it["ProductionYear"]) if it.get("ProductionYear") else None,
-                    overview=str(it.get("Overview") or ""),
-                    rating=float(it["CommunityRating"]) if it.get("CommunityRating") is not None else None,
-                    genres=list(it.get("Genres") or []),
-                    origin_country=list(it.get("ProductionLocations") or []),
-                    tmdb_id=str(pids.get("Tmdb") or pids.get("tmdb") or "").strip(),
-                    imdb_id=str(pids.get("Imdb") or pids.get("imdb") or "").strip(),
-                    douban_id=str(pids.get("Douban") or pids.get("douban") or "").strip(),
-                    emby_item_id=str(it.get("Id") or ""),
-                    source_key=f"embyfav:{sid.hex}",
-                    intake_kind="emby_favorite",
-                    intake_label=f"{sname} 收藏",
-                    asset_status="intent",
-                    dead_work_ids=dead_works,
-                    meta_json=_extract_rich_meta(it),  # SYNC-01 v2.5.21
-                )
-                if w is None:
-                    skipped += 1
-                    continue
-                # 合并收藏与观看状态（只增不减）
-                if not w.is_favorite:
-                    w.is_favorite = True
-                if not s.get(Favorite, w.work_id):
-                    s.add(Favorite(work_id=w.work_id, note=f"{sname} 收藏同步"))
-                ud = it.get("UserData") or {}
-                if ud.get("Played") and not w.is_played:
-                    w.is_played = True
-                # 顺手把外服海报与背景横幅缓存到本地离线目录，外服挂了图片也不丢
-                emby_iid = str(it.get("Id") or "")
-                if emby_iid:
-                    for img_kind, emby_img_type, mw in (("primary", "Primary", 400), ("backdrop", "Backdrop", 1000)):
-                        dest = config.POSTER_DIR / f"{w.work_id.hex}_{img_kind}.jpg"
-                        if not dest.exists():
-                            try:
-                                img = conn.fetch_image(emby_iid, emby_img_type, max_width=mw)
-                                if img and img[0]:
-                                    config.POSTER_DIR.mkdir(parents=True, exist_ok=True)
-                                    dest.write_bytes(img[0])
-                            except Exception:
-                                pass
-                if is_new:
-                    created += 1
-                else:
-                    updated += 1
-
-            if src:
-                src.health_status = "ok"
-                src.last_success_at = utcnow()
-                src.last_error = ""
-            s.commit()
-        try:
-            from .perf_cache import invalidate_all_read_caches, warm_startup_caches
-            invalidate_all_read_caches()
-            warm_startup_caches()
-        except Exception:
-            pass
-        return {
-            "ok": True,
-            "source": sname,
-            "fetched": len(items),
-            "created": created,
-            "updated": updated,
-            "skipped_tombstone": skipped,
-            "seconds": round(time.monotonic() - t0, 2),
-        }
-    except Exception as exc:
-        with Session() as s:
-            src = s.get(Source, sid)
-            if src:
-                src.health_status = "error"
-                src.last_error = str(exc)[:500]
-                s.commit()
-        return {"ok": False, "source": sname, "error": str(exc)}
-    finally:
-        conn.close()
 
 
 # ---------------- 后台异步同步状态管理 ----------------
@@ -1283,11 +1143,8 @@ def start_async_sync(source_name: str = config.SOURCE_NAME, source_id: Optional[
 
     def _runner():
         try:
-            if kind == "emby_favorites" and source_id:
-                res = sync_emby_favorites_source(source_id)
-            else:
-                res = sync_emby_source(source_name=source_name, trigger="manual",
-                                       source_id=source_id)
+            res = sync_emby_source(source_name=source_name, trigger="manual",
+                                   source_id=source_id)
             _ASYNC_SYNC_STATE["last_result"] = res
         except Exception as exc:
             _ASYNC_SYNC_STATE["last_result"] = {"ok": False, "error": str(exc)}

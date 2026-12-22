@@ -230,8 +230,10 @@ def push_trakt_watched_async(work_id: uuid.UUID, episode_id: Optional[uuid.UUID]
     threading.Thread(target=_run, daemon=True, name="vl-trakt-wb-watch").start()
 
 
-def push_trakt_rating_async(work_id: uuid.UUID, rating: int) -> None:
-    """后台静默回写 1~10 个人评分到 Trakt（失败静默不阻塞）。"""
+def push_trakt_rating_async(work_id: uuid.UUID, rating: int, rated_at=None) -> None:
+    """后台静默回写 1~10 个人评分到 Trakt（失败静默不阻塞）。
+
+    rated_at 传本地评分修改时刻（v2.5.26 最新为准），不传则用当前时刻。"""
     if not (1 <= int(rating or 0) <= 10):
         return
     def _run():
@@ -247,7 +249,8 @@ def push_trakt_rating_async(work_id: uuid.UUID, rating: int) -> None:
                     ids = _trakt_ids_payload(w)
                     if not ids:
                         return
-                    now_s = utcnow().isoformat().replace("+00:00", "Z")
+                    _ra = rated_at or w.personal_rating_updated_at or utcnow()
+                    now_s = _ra.isoformat().replace("+00:00", "Z")
                     key = "movies" if w.media_type == "movie" else "shows"
                     conn.add_ratings({key: [{"rating": int(rating), "rated_at": now_s, "ids": ids}]})
             finally:
@@ -255,6 +258,30 @@ def push_trakt_rating_async(work_id: uuid.UUID, rating: int) -> None:
         except Exception:
             pass
     threading.Thread(target=_run, daemon=True, name="vl-trakt-wb-rate").start()
+
+
+def push_trakt_rating_remove_async(work_id: uuid.UUID) -> None:
+    """后台静默删除 Trakt 个人评分（本地清分同步，防下次拉取复活；失败静默）。"""
+    def _run():
+        try:
+            conn = _open_writeback_connector()
+            if not conn:
+                return
+            try:
+                with Session() as s:
+                    w = s.get(Work, work_id)
+                    if not w:
+                        return
+                    ids = _trakt_ids_payload(w)
+                    if not ids:
+                        return
+                    key = "movies" if w.media_type == "movie" else "shows"
+                    conn.remove_ratings({key: [{"ids": ids}]})
+            finally:
+                conn.close()
+        except Exception:
+            pass
+    threading.Thread(target=_run, daemon=True, name="vl-trakt-wb-rate-rm").start()
 
 
 def _extract_trakt_meta(obj: Dict[str, Any], media_type: str) -> Tuple[str, Optional[int], str, str]:
@@ -292,6 +319,9 @@ def import_trakt_snapshot(
         "history_events_synced": 0,
         "skipped_tombstone": 0,
         "enriched": 0,
+        "ratings_from_trakt": 0,
+        "ratings_local_newer": 0,
+        "_rating_pushbacks": [],
     }
     new_work_ids: List[uuid.UUID] = []
 
@@ -341,6 +371,8 @@ def import_trakt_snapshot(
         def _mark_fav(w: Work, note: str) -> None:
             if not w.is_favorite:
                 w.is_favorite = True
+            from .watch_queue import ensure_loved_intent
+            ensure_loved_intent(w)  # Trakt 收藏/高分=真收藏（v2.5.29），空与旧 want 都升级
             if not s.get(Favorite, w.work_id):
                 s.add(Favorite(work_id=w.work_id, note=note))
 
@@ -468,7 +500,9 @@ def import_trakt_snapshot(
                     _mark_fav(w, "Trakt 收藏")
                     stats["collection_synced"] += 1
 
-        # 5. Ratings（直接承接 Trakt 1~10 整数评分；>=8 分自动收藏，10 分自动入百看不厌）
+        # 5. Ratings（v2.5.26 最新修改为准：Trakt rated_at vs 本地
+        #    personal_rating_updated_at，谁新用谁；本地更新（含已清分）则
+        #    收集 pushback 由 sync 层反推 Trakt 收敛，不再只填空缺）
         for mt, rows in (("movie", rated_movies), ("tv", rated_shows)):
             key = "movie" if mt == "movie" else "show"
             for row in rows or []:
@@ -477,13 +511,34 @@ def import_trakt_snapshot(
                     continue
                 score = int(row.get("rating") or 0)
                 w = _upsert(mt, obj, "Trakt 评分")
-                if w and 1 <= score <= 10:
-                    if w.personal_rating is None:
-                        w.personal_rating = score
-                    if score >= 8:
-                        _mark_fav(w, f"Trakt 高分 ({score}/10)")
-                    if score == 10:
-                        w.rewatch_worthy = True
+                if not (w and 1 <= score <= 10):
+                    continue
+                rated_at = parse_trakt_dt(row.get("rated_at"))
+                local_ts = w.personal_rating_updated_at
+                if local_ts is not None and local_ts.tzinfo is None:
+                    local_ts = local_ts.replace(tzinfo=timezone.utc)
+                if w.personal_rating == score:
+                    # 分数一致：时间戳取新收敛，不重复触发收藏联动
+                    if rated_at and (local_ts is None or rated_at > local_ts):
+                        w.personal_rating_updated_at = rated_at
+                    continue
+                if local_ts is not None and (rated_at is None or local_ts >= rated_at):
+                    # 本地更新（含清分为 None）：保留本地，反推 Trakt
+                    stats["ratings_local_newer"] += 1
+                    stats["_rating_pushbacks"].append({
+                        "work_id": str(w.work_id),
+                        "rating": w.personal_rating,
+                        "rated_at": local_ts.isoformat(),
+                    })
+                    continue
+                # Trakt 更新（或本地无时间戳）：承接 Trakt 分
+                w.personal_rating = score
+                w.personal_rating_updated_at = rated_at or utcnow()
+                stats["ratings_from_trakt"] += 1
+                if score >= 8:
+                    _mark_fav(w, f"Trakt 高分 ({score}/10)")
+                if score == 10:
+                    w.rewatch_worthy = True
 
         # 6. Custom Lists（同步为自定义片单 -> Emby BoxSet）
         for cl in custom_lists or []:
@@ -615,6 +670,123 @@ def import_trakt_snapshot(
 
 
 @without_base_filter
+def _trakt_id_keys(rows, obj_key):
+    keys = set()
+    for row in rows or []:
+        obj = row.get(obj_key) if isinstance(row, dict) else None
+        if not isinstance(obj, dict):
+            continue
+        ids = obj.get("ids") or {}
+        if ids.get("tmdb"):
+            keys.add(("tmdb", str(ids["tmdb"])))
+        if ids.get("imdb"):
+            keys.add(("imdb", str(ids["imdb"]).lower()))
+    return keys
+
+
+def _work_id_keys(work):
+    keys = set()
+    if work.tmdb_id:
+        keys.add(("tmdb", str(work.tmdb_id).strip()))
+    if work.imdb_id:
+        keys.add(("imdb", str(work.imdb_id).strip().lower()))
+    return keys
+
+
+def _push_trakt_diff(conn, wm, ws, wlm, wls, cm, cs) -> Dict[str, Any]:
+    """月度手动双向的推出侧（v2.5.41 哥哥批准）：VL 已看/收藏差集推 Trakt。
+    电影历史、逐集历史、真收藏->collection、想看->watchlist；无 TMDB/IMDb
+    过滤；只增不删，取消/未看不传播。分批 100，失败计数不静默吞。"""
+    out = {"history_movies_pushed": 0, "history_episodes_pushed": 0,
+           "collection_pushed": 0, "watchlist_pushed": 0, "push_errors": 0}
+    watched_movie_keys = _trakt_id_keys(wm, "movie")
+    watched_ep_keys = set()
+    for row in ws or []:
+        show = row.get("show") if isinstance(row, dict) else None
+        if not isinstance(show, dict):
+            continue
+        ids = show.get("ids") or {}
+        idk = [("tmdb", str(ids["tmdb"]))] if ids.get("tmdb") else []
+        if ids.get("imdb"):
+            idk.append(("imdb", str(ids["imdb"]).lower()))
+        for sea in row.get("seasons") or []:
+            for ep in (sea.get("episodes") or []) if isinstance(sea, dict) else []:
+                for k in idk:
+                    watched_ep_keys.add((k, int(sea.get("number") or 0),
+                                         int(ep.get("number") or 0)))
+    collection_keys = _trakt_id_keys(cm, "movie") | _trakt_id_keys(cs, "show")
+    watchlist_keys = _trakt_id_keys(wlm, "movie") | _trakt_id_keys(wls, "show")
+    from .watch_queue import favorite_intent_of
+    now_s = utcnow().isoformat().replace("+00:00", "Z")
+
+    def _ts(dt):
+        return dt.isoformat().replace("+00:00", "Z") if dt else now_s
+
+    def _post_batches(fn, key, items, counter):
+        for i in range(0, len(items), 100):
+            batch = items[i:i + 100]
+            try:
+                fn({key: batch})
+                out[counter] += len(batch)
+            except Exception:
+                out["push_errors"] += len(batch)
+
+    with Session() as s:
+        works = s.scalars(select(Work).where(
+            Work.merged_into_work_id.is_(None))).all()
+        played_eps = s.execute(select(Episode, Work).join(
+            Work, Work.work_id == Episode.work_id).where(
+            Episode.is_played.is_(True),
+            Work.merged_into_work_id.is_(None))).all()
+    movie_hist, coll_m, coll_s, watch_m, watch_s = [], [], [], [], []
+    for w in works:
+        ids = _trakt_ids_payload(w)
+        if not ids:
+            continue  # 无 TMDB/IMDb 直接过滤
+        keys = _work_id_keys(w)
+        if w.media_type == "movie" and w.is_played and not (keys & watched_movie_keys):
+            movie_hist.append({"ids": ids, "watched_at": _ts(w.last_played_at)})
+        if w.is_favorite:
+            if favorite_intent_of(w) == "want":
+                if not (keys & watchlist_keys):
+                    (watch_m if w.media_type == "movie" else watch_s).append({"ids": ids})
+            elif not (keys & collection_keys):
+                (coll_m if w.media_type == "movie" else coll_s).append({"ids": ids})
+    shows_hist: Dict[str, Dict[str, Any]] = {}
+    ep_count = 0
+    for ep, w in played_eps:
+        ids = _trakt_ids_payload(w)
+        if not ids or int(ep.season_number or 0) < 1 or int(ep.episode_number or 0) < 1:
+            continue
+        if any((k, int(ep.season_number), int(ep.episode_number)) in watched_ep_keys
+               for k in _work_id_keys(w)):
+            continue
+        key = str(w.work_id)
+        rec = shows_hist.setdefault(key, {"ids": ids, "seasons": {}})
+        sea = rec["seasons"].setdefault(int(ep.season_number),
+                                        {"number": int(ep.season_number), "episodes": []})
+        sea["episodes"].append({"number": int(ep.episode_number),
+                                "watched_at": _ts(ep.last_played_at)})
+        ep_count += 1
+    show_items = [{"ids": r["ids"], "seasons": list(r["seasons"].values())}
+                  for r in shows_hist.values()]
+    _post_batches(conn.add_history, "movies", movie_hist, "history_movies_pushed")
+    for i in range(0, len(show_items), 20):
+        batch = show_items[i:i + 20]
+        try:
+            conn.add_history({"shows": batch})
+            out["history_episodes_pushed"] += sum(
+                len(sea["episodes"]) for r in batch for sea in r["seasons"])
+        except Exception:
+            out["push_errors"] += sum(
+                len(sea["episodes"]) for r in batch for sea in r["seasons"])
+    _post_batches(conn.add_collection, "movies", coll_m, "collection_pushed")
+    _post_batches(conn.add_collection, "shows", coll_s, "collection_pushed")
+    _post_batches(conn.add_watchlist, "movies", watch_m, "watchlist_pushed")
+    _post_batches(conn.add_watchlist, "shows", watch_s, "watchlist_pushed")
+    return out
+
+
 def sync_trakt_account() -> Dict[str, Any]:
     """连接 Trakt API v2，自动刷新过期 Token，拉取观看历史/想看/收藏/评分/自定义片单并只增不减入库。"""
     if not _TRAKT_SYNC_LOCK.acquire(blocking=False):
@@ -701,6 +873,52 @@ def sync_trakt_account() -> Dict[str, Any]:
             custom_lists=custom_lists,
             history_events=hist,
         )
+        # v2.5.26 本地评分更新的反推收敛（需授权 token；公开用户名模式只读跳过）
+        pushbacks = res.pop("_rating_pushbacks", []) if isinstance(res, dict) else []
+        pushed = 0
+        if pushbacks and tok:
+            try:
+                conn2 = TraktConnector(client_id=cid, access_token=tok, client_secret=csec)
+                try:
+                    with Session() as s:
+                        for pb in pushbacks:
+                            try:
+                                w = s.get(Work, uuid.UUID(str(pb.get("work_id"))))
+                                if not w:
+                                    continue
+                                ids = _trakt_ids_payload(w)
+                                if not ids:
+                                    continue
+                                key = "movies" if w.media_type == "movie" else "shows"
+                                if pb.get("rating"):
+                                    conn2.add_ratings({key: [{
+                                        "rating": int(pb["rating"]),
+                                        "rated_at": str(pb.get("rated_at") or "").replace("+00:00", "Z"),
+                                        "ids": ids,
+                                    }]})
+                                else:
+                                    conn2.remove_ratings({key: [{"ids": ids}]})
+                                pushed += 1
+                            except Exception:
+                                continue
+                finally:
+                    conn2.close()
+            except Exception:
+                pass
+        if isinstance(res, dict):
+            res["ratings_pushed_back"] = pushed
+            # v2.5.41 月度手动双向：历史/收藏差集推出（需授权+回写开）
+            if tok and cfg.get("writeback_enabled", True):
+                try:
+                    conn3 = TraktConnector(client_id=cid, access_token=tok,
+                                           client_secret=csec)
+                    try:
+                        res.update(_push_trakt_diff(conn3, wm, ws, wlm, wls, cm, cs))
+                    finally:
+                        conn3.close()
+                except Exception as exc:
+                    res["push_errors"] = res.get("push_errors", 0) + 1
+                    res["push_error"] = str(exc)[:200]
         cfg["last_sync_at"] = datetime.now(timezone.utc).isoformat()
         cfg["last_result"] = res
         with Session() as s:

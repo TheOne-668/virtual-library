@@ -460,6 +460,7 @@ def personalize_works(session, works: Iterable[Any]) -> List[Any]:
             cp.playback_position_ticks = int(st.playback_position_ticks or 0)
             cp.last_played_at = st.last_played_at
             cp.personal_rating = st.personal_rating
+            cp.personal_rating_updated_at = st.personal_rating_updated_at
             cp.rewatch_worthy = bool(st.rewatch_worthy)
             cp.rewatch_count = int(st.rewatch_count or 0)
             cp.personal_tags = list(st.personal_tags or [])

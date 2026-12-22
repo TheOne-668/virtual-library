@@ -84,6 +84,8 @@ class Work(Base):
     last_played_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     # 个人评分与重刷体系（1~10 整数分 + 独立重刷标记 + 重刷次数 + 情景短签 + 一句话短评）
     personal_rating: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    # 个人评分最后修改时刻（v2.5.26）：与 Trakt rated_at 比新旧，最新修改为准；清分也更新
+    personal_rating_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     rewatch_worthy: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     rewatch_count: Mapped[int] = mapped_column(Integer, default=0)
     personal_tags: Mapped[list] = mapped_column(JSONB_, default=list)
@@ -469,6 +471,7 @@ class UserWorkState(Base):
     playback_position_ticks: Mapped[int] = mapped_column(BigInteger, default=0)
     last_played_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     personal_rating: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    personal_rating_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     rewatch_worthy: Mapped[bool] = mapped_column(Boolean, default=False)
     rewatch_count: Mapped[int] = mapped_column(Integer, default=0)
     personal_tags: Mapped[list] = mapped_column(JSONB_, default=list)

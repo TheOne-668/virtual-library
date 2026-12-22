@@ -190,6 +190,22 @@ def line_source_name(source: Source | None) -> str:
     return plain_line_source_name(name)
 
 
+def provider_sort_key(source: Source | None) -> tuple[int, int, str]:
+    """供源排序键（与供源池列表/线路排序同口径）：provider_priority 小的在前，
+    同优先级基本盘 kind=emby 在前，再按源名。历史来源写具体服名时按此排序取首位。"""
+    if source is None:
+        return (9999, 9, "")
+    cfg = source.config_json if isinstance(source.config_json, dict) else {}
+    prio = cfg.get("provider_priority")
+    if prio is None:
+        prio = 1 if source.kind == "emby" else (20 if source.kind == "emby_provider" else 50)
+    try:
+        prio_i = int(prio)
+    except Exception:
+        prio_i = 50
+    return (prio_i, 0 if source.kind == "emby" else 1, str(source.name or ""))
+
+
 def emby_base_status(session: Session) -> tuple[bool, str]:
     """基本盘 Emby 是否已配置 + 真实服名称（未配置名称为空，显示层写「未配置」）。"""
     base = _get(session, BASE_KEY)
