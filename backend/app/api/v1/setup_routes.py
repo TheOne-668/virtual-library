@@ -5,12 +5,26 @@
 填了 Emby 即自动登记为基本盘源并补成员资格、显示真实服名称。
 代理步排在 TMDB/Trakt 前：填了先测试连通并立即保存生效，后续步骤直接走代理。
 密钥只收不回显；填错当场返回中文原因，不落库。
+
+首次安装防抢占（后续项 2）：向导窗口开启期间，写/探测接口须带一次性
+安装 token（请求头 X-Setup-Token）。token 首次需要时生成，只以哈希存
+AppState、明文仅打印到容器日志并写入 SECRET_DIR/setup-token.txt（0600），
+72 小时过期、向导完成即销毁；过期后重启容器自动换发新 token。已登录的
+管理员/API Token 请求免填；内网免登（trusted-super）不算已登录，仍须
+token，防同网段他人在主人完成向导前抢先配置。已完成向导/已有自有作品
+的存量实例窗口不开，行为与旧版一致、不受影响。也可预置环境变量
+VL_SETUP_TOKEN（≥16 字符）供脚本化安装，此时不生成随机 token、不落文件。
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
+import logging
 import os
+import secrets
+import time
 import urllib.parse
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -18,7 +32,7 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 
 from ...core import config
-from ...core.security import is_trusted_request, require_admin
+from ...core.security import require_admin
 from ...db.session import Session
 from ...models.schema import AppState, Work
 from ...services.runtime_config import apply_runtime_config, save_runtime_config
@@ -26,6 +40,13 @@ from ...services.sync_engine import get_async_sync_state, start_async_sync
 
 router = APIRouter(prefix="/api/v1/setup", tags=["setup"])
 STATE_KEY = "setup_wizard"
+TOKEN_KEY = "setup_install_token"
+TOKEN_TTL_SECONDS = 72 * 3600
+_TOKEN_FAIL_LIMIT = 10
+_TOKEN_FAIL_WINDOW = 600
+_PROCESS_STARTED_AT = time.time()
+_token_failures: Dict[str, list] = {}
+_log = logging.getLogger(__name__)
 
 
 class TestReq(BaseModel):
@@ -84,13 +105,26 @@ def _state() -> Dict[str, Any]:
         tmdb_row = s.get(AppState, "tmdb_settings")
         tmdb_ok = bool(tmdb_row and isinstance(tmdb_row.value, dict) and str(tmdb_row.value.get("api_key") or "").strip())
     apply_runtime_config()
-    emby_ok = bool(str(config.EMBY_NEW_HOST or "").strip() and str(config.EMBY_NEW_APIKEY or "").strip()
-                   and "host.docker.internal" not in str(config.EMBY_NEW_HOST))
+    # v2.5.48：host.docker.internal 是绿联/Docker 合法配置，不再误判未配置；
+    # 已有自有作品（向导窗口已关）的存量实例视为已完成，不再报 needs_setup。
+    emby_ok = bool(str(config.EMBY_NEW_HOST or "").strip()
+                   and str(config.EMBY_NEW_APIKEY or "").strip())
+    if not done and works > 0 and not _wizard_window_open():
+        done = True
     # v2.4.30 裁剪：/status 登录前也要能判断向导状态，只回布尔/必要
     # 状态，不透服务器名/用户名/间隔等配置详情（向导页只用这些字段）。
+    # 向导窗口开着就确保 token 已生成（明文进日志/文件），状态只报
+    # 是否需要填、是否已过期，绝不回显 token 本身。
+    token_required = bool(not done and _wizard_window_open())
+    token_expired = False
+    if token_required and not _env_setup_token():
+        record = _setup_token_record() or {}
+        token_expired = float(record.get("expires_at") or 0) <= time.time()
     return {
         "completed": done,
         "needs_setup": not done,
+        "setup_token_required": token_required,
+        "setup_token_expired": token_expired,
         "version": config.VERSION,
         "works": works,
         "initial_works": initial_works,
@@ -132,22 +166,125 @@ def _wizard_window_open() -> bool:
         return works <= members
 
 
+def _env_setup_token() -> str:
+    tok = str(os.environ.get("VL_SETUP_TOKEN") or "").strip()
+    return tok if len(tok) >= 16 else ""
+
+
+def _token_file():
+    return config.SECRET_DIR / "setup-token.txt"
+
+
+def _issue_setup_token() -> Dict[str, Any]:
+    """生成一次性安装 token：库里只存哈希，明文只进日志与 0600 文件。"""
+    token = secrets.token_urlsafe(24)
+    now = time.time()
+    record = {
+        "hash": hashlib.sha256(token.encode()).hexdigest(),
+        "created_at": now,
+        "expires_at": now + TOKEN_TTL_SECONDS,
+    }
+    with Session() as s:
+        s.merge(AppState(key=TOKEN_KEY, value=record))
+        s.commit()
+    try:
+        config.SECRET_DIR.mkdir(parents=True, exist_ok=True)
+        f = _token_file()
+        f.write_text(token + "\n", encoding="utf-8")
+        os.chmod(f, 0o600)
+    except OSError:
+        pass  # 文件写不了不阻断安装，日志里还有明文
+    _log.warning(
+        "首次安装向导 token（72 小时内有效、完成向导后销毁）：%s "
+        "在向导第一步填入；也可看 %s", token, _token_file())
+    print(f"[Virtual Library] 首次安装向导 token：{token}"
+          f"（72 小时内有效，完成向导后销毁；文件 {_token_file()}）", flush=True)
+    return record
+
+
+def _setup_token_record() -> Optional[Dict[str, Any]]:
+    """取当前 token 记录；无记录或（过期且本进程刚重启）时换发。
+
+    过期但进程没重启不自动换发：防同网段他人靠反复请求刷掉主人手里的
+    token；主人重启容器即换发，日志/文件同步更新。"""
+    with Session() as s:
+        row = s.get(AppState, TOKEN_KEY)
+        record = dict(row.value) if row and isinstance(row.value, dict) else None
+    now = time.time()
+    if record and float(record.get("expires_at") or 0) > now:
+        return record
+    if record and float(record.get("created_at") or 0) >= _PROCESS_STARTED_AT:
+        return record  # 本进程内已过期：等重启换发，不被请求刷掉
+    return _issue_setup_token()
+
+
+def _destroy_setup_token() -> None:
+    with Session() as s:
+        row = s.get(AppState, TOKEN_KEY)
+        if row is not None:
+            s.delete(row)
+            s.commit()
+    try:
+        _token_file().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _verify_setup_token(request: Request) -> None:
+    ip = request.client.host if request.client else ""
+    now = time.time()
+    fails = [t for t in _token_failures.get(ip, []) if now - t < _TOKEN_FAIL_WINDOW]
+    if len(fails) >= _TOKEN_FAIL_LIMIT:
+        raise HTTPException(status_code=429,
+                            detail="安装 token 尝试次数过多，请 10 分钟后再试")
+    supplied = str(request.headers.get("x-setup-token") or "").strip()
+    env_tok = _env_setup_token()
+    if env_tok:
+        ok = bool(supplied) and hmac.compare_digest(supplied, env_tok)
+        expired = False
+    else:
+        record = _setup_token_record() or {}
+        expired = float(record.get("expires_at") or 0) <= now
+        ok = bool(supplied) and not expired and hmac.compare_digest(
+            hashlib.sha256(supplied.encode()).hexdigest(),
+            str(record.get("hash") or ""))
+    if ok:
+        _token_failures.pop(ip, None)
+        return
+    fails.append(now)
+    _token_failures[ip] = fails
+    if expired:
+        raise HTTPException(
+            status_code=401,
+            detail="安装 token 已过期：请重启 Virtual Library 容器换发新 token，"
+                   "在容器日志或 secrets/setup-token.txt 查看后填入向导第一步")
+    raise HTTPException(
+        status_code=401,
+        detail="需要首次安装 token：请在容器日志（docker logs vl-app）或 "
+               "secrets/setup-token.txt 查看，填入向导第一步后再操作")
+
+
 def require_setup_admin(request: Request) -> None:
     """初始化/探测/授权接口权限（v2.4.30 收紧）。
 
-    - 首次向导窗口（未完成且空库）：按既定引导规则放行内网请求（首次安装无账号
-      可登、向导页未登录调用），但已登录的普通用户明确 403，防多
-      用户模式下普通用户借向导窗口探测/改配置；非内网仍须管理员。
-    - 向导完成后：一律 require_admin（超级管理员/管理员/API token），
-      普通用户 403、未登录 401。映射设置等个人配置不在此列，仍按
-      普通用户各自独立的 require_api_auth 口径。"""
+    - 首次向导窗口（未完成且无自有作品）：须一次性安装 token
+      （X-Setup-Token，见模块头），防同网段他人抢占首次配置；已登录
+      管理员/API Token（vl_auth_ok）免填。内网免登 trusted-super 不是
+      真登录（vl_auth_ok 为假），仍须 token。已登录普通用户明确 403。
+    - 向导完成后/存量实例：一律 require_admin（超级管理员/管理员/API
+      token），与旧版一致，token 不再参与。映射设置等个人配置不在此
+      列，仍按普通用户各自独立的 require_api_auth 口径。"""
     from ...services.users import current_user
 
     u = current_user()
     if u is not None and request.scope.get("vl_auth_ok") \
             and u.get("role") not in ("super_admin", "admin"):
         raise HTTPException(status_code=403, detail="仅管理员可操作")
-    if _wizard_window_open() and is_trusted_request(request):
+    if _wizard_window_open():
+        if request.scope.get("vl_auth_ok") and u is not None \
+                and u.get("role") in ("super_admin", "admin"):
+            return
+        _verify_setup_token(request)
         return
     require_admin(request)
 
@@ -312,6 +449,7 @@ def complete(body: CompleteReq):
             "emby_configured": emby_configured, "proxy_configured": proxy_filled,
         }))
         s.commit()
+    _destroy_setup_token()  # 一次性 token：向导完成即销毁，防复用
     if emby_configured and body.start_sync:
         sync = start_async_sync(source_name=config.SOURCE_NAME, kind="emby")
     else:

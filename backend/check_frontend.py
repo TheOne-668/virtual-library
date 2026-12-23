@@ -6,6 +6,9 @@ Dockerfile 在 COPY app 后 RUN 本脚本；本地也可手动跑：
     python3 backend/check_frontend.py [path]
 校验：UTF-8 无 NUL、体积下限、头尾完整、script/style 标签配平、
 关键功能标记齐全（含文件尾部标记，截断必缺）。
+另拦截危险手写转义（审计 P0-1）：onclick 参数一律走 escJs()，
+禁止再写 replace(/'/g…)/replace(/\\\\/g…) 手工转义（漏双引号可击穿属性）；
+href/src 插值须走 safeUrl() 白名单。escJs/safeUrl 定义行本身豁免。
 """
 import pathlib
 import re
@@ -22,6 +25,28 @@ MARKERS = [
     "</body>",
     "</html>",
 ]
+
+
+# 危险手写转义：只转单引号/反斜杠、漏双引号与 &<>，进 onclick="…'…'" 可击穿
+_DANGEROUS = [
+    (re.compile(r"replace\(/'/g"), "手写单引号转义 replace(/'/g…)，请改用 escJs()"),
+    (re.compile(r"replace\(/\\\\/g"), "手写反斜杠转义 replace(/\\\\/g…)，请改用 escJs()"),
+    (re.compile(r"""(?:href|src)="\$\{(?!safeUrl\(|esc\()"""),
+     "href/src 裸插值未走 safeUrl() 协议白名单"),
+    (re.compile(r"""(?:href|src)="'\+(?!\s*(?:safeUrl|esc)\()"""),
+     "href/src 拼接未走 safeUrl() 协议白名单"),
+]
+
+
+def dangerous_errors(text: str) -> list:
+    errors = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if "const escJs=" in line or "const safeUrl=" in line:
+            continue  # 转义函数定义本身
+        for pattern, hint in _DANGEROUS:
+            if pattern.search(line):
+                errors.append(f"第 {lineno} 行危险写法：{hint}：{line.strip()[:120]}")
+    return errors
 
 
 def check(path: pathlib.Path) -> list:
@@ -48,6 +73,16 @@ def check(path: pathlib.Path) -> list:
     for marker in MARKERS:
         if marker not in text:
             errors.append(f"缺关键标记 {marker}，疑似截断或误删")
+    errors.extend(dangerous_errors(text))
+    # 同目录 setup.html 一并扫危险写法（体积/标记门禁只管 index）
+    setup = path.parent / "setup.html"
+    if path.name == "index.html" and setup.exists():
+        try:
+            errors.extend(
+                f"setup.html {e}"
+                for e in dangerous_errors(setup.read_text(encoding="utf-8")))
+        except (OSError, UnicodeDecodeError) as e:
+            errors.append(f"setup.html 读取失败：{e}")
     return errors
 
 

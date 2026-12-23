@@ -8,6 +8,7 @@
 """
 import uuid
 from datetime import datetime, timezone
+from enum import StrEnum
 
 from sqlalchemy import (
     BigInteger,
@@ -68,6 +69,12 @@ class Work(Base):
     primary_category: Mapped[str] = mapped_column(String(64), default="未分类", index=True)
     category_source: Mapped[str] = mapped_column(String(16), default="auto")  # auto | library | manual
     category_locked: Mapped[bool] = mapped_column(Boolean, default=False)
+    # v2.5.77 两轴分类：内容状态与审核状态分离，REVIEW 不进 primary_category
+    classification_state: Mapped[str] = mapped_column(String(16), default="normal", index=True)  # normal | midnight
+    review_status: Mapped[str] = mapped_column(String(16), default="confirmed", index=True)  # confirmed | pending
+    classification_evidence: Mapped[dict] = mapped_column(JSONB_, default=dict)
+    # v2.5.77 观看时间出处：emby | trakt | manual | vidora | import | derived | unknown
+    last_played_source: Mapped[str] = mapped_column(String(32), default="")
     # 手动锁定二级地区（韩国/日本/港台/大陆/东南亚/欧美/其他）；空=按自动地区判定
     sub_category: Mapped[str] = mapped_column(String(64), default="")
 
@@ -133,6 +140,7 @@ class Episode(Base):
     is_played: Mapped[bool] = mapped_column(Boolean, default=False)
     playback_position_ticks: Mapped[int] = mapped_column(BigInteger, default=0)
     last_played_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_played_source: Mapped[str] = mapped_column(String(32), default="")
     identity_status: Mapped[str] = mapped_column(String(16), default="provisional")
     first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -238,11 +246,25 @@ class Tombstone(Base):
     media_type: Mapped[str] = mapped_column(String(16), default="")
     title_snapshot: Mapped[str] = mapped_column(String(512), default="")
     year_snapshot: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # v2.5.77 墓碑身份指纹：换服/无 TMDB 新身份重导入也拦截
+    tmdb_snapshot: Mapped[str] = mapped_column(String(64), default="", index=True)
+    imdb_snapshot: Mapped[str] = mapped_column(String(64), default="", index=True)
+    identity_fingerprint: Mapped[str] = mapped_column(String(256), default="", index=True)
     actor: Mapped[str] = mapped_column(String(64), default="owner")
     active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     restored_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     restored_by: Mapped[str] = mapped_column(String(64), default="")
+
+
+class SyncRunStatus(StrEnum):
+    """sync_runs.status 唯一枚举（v2.5.47 统一：旧 mp_sync 写 success、
+    sync_engine 写 succeeded，同表两口径；存量 success 行保留可读，
+    新写入一律走本枚举）。"""
+
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
 
 
 class SyncRun(Base):
@@ -252,7 +274,7 @@ class SyncRun(Base):
     source_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("sources.source_id"), nullable=True)
     trigger: Mapped[str] = mapped_column(String(32), default="manual")
     dry_run: Mapped[bool] = mapped_column(Boolean, default=False)
-    status: Mapped[str] = mapped_column(String(32), default="running")
+    status: Mapped[str] = mapped_column(String(32), default=SyncRunStatus.RUNNING.value)
     complete: Mapped[bool] = mapped_column(Boolean, default=False)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

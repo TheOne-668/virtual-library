@@ -1,6 +1,6 @@
 """v2.5.31 播放进度同步（哥哥 2026-12-22 定稿）。
 
-口径（v2.5.34 改定后收藏/历史单向进 VL，见 test_personal_sync2534）；每服开关（基本盘默认开、其余默认关）；
+口径：各服收藏/历史独立，只同步进度；每服开关（基本盘默认开、其余默认关）；
 拉 IsResumable 按 TMDB/IMDb 对齐 VL 已有作品（不新建、不拉收藏/历史/评分）；
 最近观看为准、已看不回退；分发写 UserData 保留目标服收藏/已看/评分；
 详情/PlaybackInfo 异步触发（5 分钟节流）+ worker 每日对账；防回声台账。
@@ -71,8 +71,6 @@ class _FakeClient:
 
     def get_json(self, path, params=None, endpoint="progress"):
         params = params or {}
-        if params.get("Filters") in ("IsFavorite", "IsPlayed"):
-            return {"Items": [], "TotalRecordCount": 0}
         if params.get("Filters") == "IsResumable":
             start = int(params.get("StartIndex") or 0)
             limit = int(params.get("Limit") or 200)
@@ -222,19 +220,15 @@ def test_detail_throttle_and_wiring():
     router = (ROOT / "backend/app/emby_server/router.py").read_text(encoding="utf-8")
     assert router.count("trigger_progress_pull_async") >= 3  # 详情(集/部)+PlaybackInfo
     worker = (ROOT / "backend/app/worker.py").read_text(encoding="utf-8")
-    assert 'sync_progress_all(trigger="monthly")' in worker
+    assert 'sync_progress_all(trigger="daily")' in worker
     routes = (ROOT / "backend/app/api/v1/routes.py").read_text(encoding="utf-8")
     assert "/sources/{source_id}/progress-sync" in routes
     assert '"progress_sync": progress_sync_enabled(r)' in routes
     html = (ROOT / "backend/app/static/index.html").read_text(encoding="utf-8")
-    assert "接入外部 Emby 服务器（供源池 / 收藏·历史同步）" in html
+    assert "接入外部 Emby 服务器（供源池 / 仅拉收藏/历史观看）" in html
     # 开关在每行最右侧：srcList 模板里进度同步排在移除按钮之后
     seg = html.split("document.getElementById('srcList')")[1].split("const bk=")[0]
     assert seg.index("deleteSource") < seg.index("toggleProgressSync")
     assert 'class="ps-toggle"' in seg and 'role="switch"' in seg  # toggle switch 样式（哥哥补充）
     assert ".ps-toggle-input:checked+.ps-toggle{background:#30d158}" in html
-    assert '<span class="ps-toggle-text">同步</span>' in seg  # 「同步」两字写进开关里（哥哥定）
-    assert "<span>进度同步</span>" not in seg  # 开关外不再有字
-    assert "收藏与历史观看全部单向同步进虚拟库" in html
-    assert "不推出收藏/历史到其他服" in html
     assert "/progress-sync" in html

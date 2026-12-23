@@ -46,7 +46,9 @@ def test_async_heavy_in_threadpool():
     for fn in ("_auth_sync", "_upload_sync", "_userdata_sync", "_playing_sync",
                "_prepare_sync", "_candidates_sync", "_fresh_sync", "_subtitle_sync"):
         assert f"run_in_threadpool({fn})" in router, fn
-    seg = routes.split("async def import_backup", 1)[1].split('@router.post("/settings/tmdb"', 1)[0]
+    # 阶段3拆分：import_backup 已迁 backup_routes.py，断言改读新模块（内容不变）
+    backup_routes = (root/"backend/app/api/v1/backup_routes.py").read_text()
+    seg = backup_routes.split("async def import_backup", 1)[1]
     assert "await file.read(1024 * 1024)" in seg
     assert "await file.read()" not in seg
     assert "run_in_threadpool(_validate_and_restore)" in seg

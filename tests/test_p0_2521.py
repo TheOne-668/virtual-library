@@ -154,10 +154,41 @@ def test_sync02_external_connector_no_fallback(monkeypatch):
     assert conn.apikey == "ext-token"
 
 
-# SYNC-01 仅拉收藏已下线（v2.5.37）：旧函数删除，收藏统一走同步开关
-def test_sync01_favorites_only_removed():
+# SYNC-01 外部收藏同步可跑通（未定义函数已修）
+def test_sync01_external_favorites_runs(monkeypatch):
+    from app.db.session import Session as AppSession, init_db
     from app.services import sync_engine
-    assert not hasattr(sync_engine, "sync_emby_favorites_source")
+    init_db()
+    with AppSession() as s:
+        src = Source(kind="emby_favorites", name="外部收藏P0",
+                     base_url="http://ext.example:8096", enabled=True,
+                     config_json={"access_token": "t", "user_id": "u1"})
+        s.add(src)
+        s.commit()
+        sid = str(src.source_id)
+
+    class FakeConn:
+        def __init__(self, *a, **k):
+            pass
+
+        def fetch_user_favorites(self, uid, fields=""):
+            return [{"Id": "m1", "Type": "Movie", "Name": "收藏片P0",
+                     "ProductionYear": 2024,
+                     "ProviderIds": {"Tmdb": "999001"},
+                     "Genres": ["剧情"], "UserData": {}}]
+
+        def fetch_image(self, *a, **k):
+            return None
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(sync_engine, "EmbyConnector", FakeConn)
+    res = sync_engine.sync_emby_favorites_source(sid)
+    assert res["ok"] is True and res["fetched"] == 1
+    with AppSession() as s:
+        w = s.scalar(select(Work).where(Work.tmdb_id == "999001"))
+        assert w is not None and w.is_favorite
 
 
 # SYNC-03 禁用库资源不推进 stale

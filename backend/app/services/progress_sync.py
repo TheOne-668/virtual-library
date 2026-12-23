@@ -21,12 +21,15 @@
   异步拉该作品收藏/历史/进度（1 小时节流、不阻塞），worker 每月全局同步一次
   （收藏/历史/进度，v2.5.41 哥哥定，取代每日对账）+ 进度分发补漏。
 - 进度低频（v2.5.41）：拉取 IsResumable 上限 500/服、分发上限 100/服且只推
-  近 90 天有观看的进度；日常靠详情触发单作品 + 手动立即同步，不刷各服请求。同一时刻只跑一轮；轮次在跑时新触发
+  近 90 天有观看的进度；日常靠详情触发单作品 + 手动立即同步，不刷各服请求。全量严格逐服一个一个跑（哥哥 2026-12-23 定），绝不并行多服；
+  只有详情页单作品提取播放进度可并行多服拉取（落库仍串行防竞态）。
+  同一时刻只跑一轮；轮次在跑时新触发
   不丢弃——记待跑标记合并排队，本轮结束后自动补跑一轮（新快照名单，
   逐台开启不漏服，v2.5.37 哥哥定）。
 """
 from __future__ import annotations
 
+import re
 import threading
 import time
 import uuid
@@ -50,12 +53,14 @@ from ..models.schema import (
     utcnow,
 )
 from .base_filter import without_base_filter
+from .time_provenance import record_last_played
 
 EMBY_KINDS = ("emby", "emby_favorites", "emby_provider")
 LEDGER_KEY = "progress_sync_ledger"
 LAST_RUN_KEY = "progress_sync_last_run"
 _DETAIL_THROTTLE_SECONDS = 3600
 _PUSH_CAP_PER_SOURCE = 100
+_PARTIAL_RETRY_SECONDS = 6 * 3600  # 月度同步 partial 短退避（P1-6）
 _PULL_PAGE = 200
 _PULL_CAP = 500
 
@@ -63,10 +68,115 @@ _SYNC_LOCK = threading.Lock()
 # 待跑队列（v2.5.37）：全量触发合并为一轮补跑；详情作品逐个补跑，
 # 有全量待跑时详情被全量覆盖直接丢弃。
 _PENDING_LOCK = threading.Lock()
-_PENDING_FULL: list = []          # trigger 名列表，非空=补跑一轮全量
+_PENDING_FULL: list = []          # [(trigger, only_source_id|None)] 待跑轮次；None=全部服
 _PENDING_WORKS: Dict[str, str] = {}  # work_id -> trigger
 _detail_last: Dict[str, float] = {}
 _detail_lock = threading.Lock()
+
+# v2.5.49 同步进度状态（外部 Emby 页轮询）：阶段步数为真实进度
+# （每服 收藏/历史拉取→进度拉取→进度分发 共 3 步），无步数时
+# percent=None，前端只显转圈+已用时，不假报百分比。状态落
+# AppState 跨进程可见（worker 月度轮次也能在页面看到）。
+STATE_KEY = "progress_sync_state"
+_SYNC_STATE: Dict[str, Any] = {"running": False, "queued": False}
+_SYNC_STATE_LOCK = threading.Lock()
+_STAGE_LABELS = {"personal_pull": "拉取收藏/历史", "pull": "拉取播放进度",
+                 "push": "分发播放进度", "starting": "准备中", "done": "已完成"}
+
+
+def _err_detail(counts, label, exc=None, extra=""):
+    """v2.5.82 错误明细落 counts.error_details（脱敏、限 5 条）+ 日志，
+    此前只计数不记原文，UHD/守候各剩 1 条错误无从定位。"""
+    import logging
+    msg = f"{label}: {type(exc).__name__}: {exc}" if exc is not None else f"{label}: {extra}"
+    msg = re.sub(r"(?i)(token|api_key|password|secret)[^ &\"']*",
+                 r"\1=<redacted>", str(msg))[:300]
+    details = counts.setdefault("error_details", [])
+    if len(details) < 5 and msg not in details:
+        details.append(msg)
+    logging.getLogger(__name__).warning("progress_sync %s", msg)
+
+
+def _set_sync_state(**kw) -> Dict[str, Any]:
+    kw = {**_pending_snapshot(), **kw}  # v2.5.64 排队名单随状态落盘
+    with _SYNC_STATE_LOCK:
+        kw.setdefault("updated_at", fmt_dt(utcnow()))
+        _SYNC_STATE.update(kw)
+        snap = dict(_SYNC_STATE)
+        if isinstance(snap.get("sources"), dict):
+            snap["sources"] = {k: dict(v) for k, v in snap["sources"].items()}
+    total = snap.get("total_steps")
+    done = snap.get("done_steps")
+    snap["percent"] = (round(100.0 * done / total, 1)
+                       if total and done is not None else None)
+    snap["stage_label"] = _STAGE_LABELS.get(str(snap.get("stage") or ""), snap.get("stage") or "")
+    try:
+        from .app_state import merge_state
+        with Session() as s:
+            merge_state(s, STATE_KEY, snap)
+            s.commit()
+    except Exception:
+        pass
+    return snap
+
+
+def _pending_snapshot() -> Dict[str, Any]:
+    """v2.5.64：排队名单（哥哥定排队与正在同步区分显示）。
+
+    queued_source_ids 按排队顺序；queued_all=True 表示排了一轮
+    全部开启服（立即同步/月度），前端对开启服显排队等待。
+    """
+    with _PENDING_LOCK:
+        pending = list(_PENDING_FULL)
+    return {
+        "queued": bool(pending),
+        "queued_all": any(s is None for _t, s in pending),
+        "queued_source_ids": [s for _t, s in pending if s],
+        "queued_count": len(pending),
+    }
+
+
+def progress_sync_status() -> Dict[str, Any]:
+    """轮询状态接口数据：优先 DB 落盘状态（跨进程），无则内存/上次结果。"""
+    snap: Dict[str, Any] = {}
+    try:
+        from .app_state import read_state
+        with Session() as s:
+            snap, _ = read_state(s, STATE_KEY)
+    except Exception:
+        snap = {}
+    if not snap:
+        with _SYNC_STATE_LOCK:
+            snap = dict(_SYNC_STATE)
+    snap = dict(snap or {})
+    snap.setdefault("running", False)
+    # v2.5.64：排队名单以本进程内存队列为准实时覆盖（落盘状态
+    # 只记 queued 布尔，区分不出哪台在排队、哪台真在跑）。
+    snap.update(_pending_snapshot())
+    if _SYNC_LOCK.locked():
+        snap["running"] = True
+    elif snap.get("running"):
+        # v2.5.50 僵尸状态自愈：进程重启后旧轮次状态残留 running，
+        # 心跳（updated_at，旧状态用 started_at）超 3 分钟判中断，
+        # 不再 7 台一起假同步。worker 轮次每阶段都会更新心跳。
+        _hb = parse_dt(snap.get("updated_at") or snap.get("started_at"))
+        if _hb and (utcnow() - _hb).total_seconds() > 180:
+            snap["running"] = False
+            snap["stale"] = True
+            snap["error"] = "上次同步已中断（进程重启），请重新点同步"
+            for _one in (snap.get("sources") or {}).values():
+                if isinstance(_one, dict) and _one.get("state") in ("running", "pending"):
+                    _one["state"] = "error"
+                    _one["error"] = snap["error"]
+    total, done = snap.get("total_steps"), snap.get("done_steps")
+    snap["percent"] = (round(100.0 * done / total, 1)
+                       if total and done is not None else None)
+    snap["stage_label"] = _STAGE_LABELS.get(str(snap.get("stage") or ""), snap.get("stage") or "")
+    # 已用时由后端 started_at 算，前端也可本地 tick；这里给秒数兜底
+    st = parse_dt(snap.get("started_at"))
+    if snap.get("running") and st:
+        snap["elapsed_seconds"] = max(0, int((utcnow() - st).total_seconds()))
+    return snap
 
 
 # ---------------------------------------------------------------- 开关
@@ -83,8 +193,22 @@ def progress_sync_enabled(src: Source) -> bool:
 
 
 def enabled_progress_sources(session) -> List[Source]:
+    """开同步开关的服，按接入列表优先级从上往下（v2.5.65 哥哥定：
+    一键立即同步按列表顺序，基本盘在前、其余按 provider_priority）。
+    此前无排序、数据库任意顺序，会从列表最后的服开始跑。"""
     rows = session.scalars(select(Source).where(Source.kind.in_(EMBY_KINDS))).all()
-    return [r for r in rows if progress_sync_enabled(r)]
+    enabled = [r for r in rows if progress_sync_enabled(r)]
+    def _key(r):
+        cfg = r.config_json if isinstance(r.config_json, dict) else {}
+        prio = cfg.get("provider_priority")
+        if prio is None:
+            prio = 1 if r.kind == "emby" else 50
+        try:
+            prio_i = int(prio)
+        except Exception:
+            prio_i = 50
+        return (1 if r.kind == "emby" else 2, prio_i, str(r.name or ""))
+    return sorted(enabled, key=_key)
 
 
 # ---------------------------------------------------------------- 时间
@@ -132,7 +256,7 @@ def apply_progress_candidate(obj, ticks: Any, last_played: Optional[datetime]) -
         return "zero"
     cur_ticks = int(getattr(obj, "playback_position_ticks", 0) or 0)
     cur_last = _aware(getattr(obj, "last_played_at", None))
-    cand_last = _aware(last_played)
+    cand_last = None if _is_blocked_fake_last(obj, last_played) else _aware(last_played)
     if cand_last is None:
         # 无时间无法判新旧：VL 还没有任何进度时才收（不编造时间），否则跳过
         if cur_ticks > 0 or cur_last is not None:
@@ -143,20 +267,18 @@ def apply_progress_candidate(obj, ticks: Any, last_played: Optional[datetime]) -
         return "same" if ticks_i == cur_ticks else "stale"
     if ticks_i == cur_ticks and cur_last is not None:
         # 同进度、时间更新：只刷新最近观看（真重看到同一位置也成立）
-        obj.last_played_at = cand_last
+        record_last_played(obj, cand_last, "emby")
         return "updated"
     obj.playback_position_ticks = ticks_i
-    obj.last_played_at = cand_last
+    record_last_played(obj, cand_last, "emby")
     return "updated"
 
 
 def _touch_parent_work(session, work: Work, last_played: Optional[datetime]) -> None:
     """单集进度更新时，父剧最近观看跟随（只前进、不改整剧 ticks/is_played）。"""
-    if not last_played:
+    if not last_played or _is_blocked_fake_last(work, last_played):
         return
-    cur = _aware(work.last_played_at)
-    if cur is None or _aware(last_played) > cur:
-        work.last_played_at = _aware(last_played)
+    record_last_played(work, _aware(last_played), "emby")
 
 
 def _after_progress_updated(session, work: Work, obj, is_episode: bool) -> None:
@@ -274,7 +396,7 @@ class _ProgressClient:
     def request(self, method: str, path: str, params=None, json_body=None,
                 endpoint: str = "progress", _retried: bool = False):
         from . import provider_stats as _pstats
-        from . import route_policy as _route
+        from ..core import http_routing as _route
         headers = {"X-Emby-Token": self.token, "Accept": "application/json",
                    "Content-Type": "application/json"}
         t0 = time.monotonic()
@@ -405,18 +527,21 @@ def _find_episode(session, work_id, season: Any, number: Any) -> Optional[Episod
         snum, enum = int(season), int(number)
     except Exception:
         return None
-    return session.scalar(select(Episode).where(
+    # scalars().first()：存量重复集不抛 MultipleResultsFound（v2.5.46 审计 P0-3）
+    return session.scalars(select(Episode).where(
         Episode.work_id == work_id,
         Episode.season_number == snum,
-        Episode.episode_number == enum))
+        Episode.episode_number == enum)).first()
 
 
 # ---------------------------------------------------------------- 拉取
 def _pull_source(session, src: Source, client: _ProgressClient,
-                 ledger: Dict[str, Any], only_work_id=None) -> Dict[str, Any]:
+                 ledger: Dict[str, Any], only_work_id=None,
+                 apply_lock=None) -> Dict[str, Any]:
     counts = {"fetched": 0, "updated": 0, "stale": 0, "same": 0,
               "unmatched": 0, "skipped": 0, "echo": 0, "errors": 0}
     index = _AlignIndex(session, src.source_id)
+    session.rollback()  # v2.5.82 结束事务再走网络，防 idle 超时杀连接
     items: List[Dict[str, Any]] = []
     if only_work_id is not None:
         work = session.get(Work, only_work_id)
@@ -426,14 +551,26 @@ def _pull_source(session, src: Source, client: _ProgressClient,
     else:
         start = 0
         while len(items) < _PULL_CAP:
-            data = client.get_json(
-                f"/Users/{client.user_id}/Items",
-                params={"Recursive": "true", "Filters": "IsResumable",
+            _pp = {"Recursive": "true", "Filters": "IsResumable",
                         "IncludeItemTypes": "Movie,Episode",
                         "EnableUserData": "true",
                         "Fields": "ProviderIds,SeriesId",
                         "SortBy": "DatePlayed", "SortOrder": "Descending",
-                        "StartIndex": start, "Limit": _PULL_PAGE})
+                        "StartIndex": start, "Limit": _PULL_PAGE}
+            try:
+                data = client.get_json(f"/Users/{client.user_id}/Items", params=_pp)
+            except Exception:
+                # v2.5.81 守候实测：Filters=IsResumable 与 /Items/Resume 均回
+                # HTTP 400（该服不支持），SortBy 不是根因。兜底按 DatePlayed
+                # 倒序拉近期 500 条，客户端筛 PlaybackPositionTicks>0。
+                _pp.pop("Filters", None)
+                data = client.get_json(f"/Users/{client.user_id}/Items", params=_pp)
+                if isinstance(data, dict):
+                    data = dict(data)
+                    data["Items"] = [b for b in (data.get("Items") or [])
+                                     if int((b.get("UserData") or {}).get(
+                                         "PlaybackPositionTicks") or 0) > 0]
+                    data["TotalRecordCount"] = len(data["Items"])
             batch = list(data.get("Items") or []) if isinstance(data, dict) else []
             total = int(data.get("TotalRecordCount") or 0) if isinstance(data, dict) else 0
             items.extend(batch)
@@ -441,12 +578,24 @@ def _pull_source(session, src: Source, client: _ProgressClient,
             if not batch or start >= total:
                 break
     counts["fetched"] = len(items)
+    # v2.5.82 网络拉取期间不占 DB 事务（60s idle-in-transaction 会杀连接）
+    # 详情并行提取：网络拉取已并行完成，落库串行（apply_lock）防同作品竞态
+    if apply_lock is not None:
+        with apply_lock:
+            return _apply_pulled_items(session, src, client, index, ledger, items, counts)
+    return _apply_pulled_items(session, src, client, index, ledger, items, counts)
+
+
+def _apply_pulled_items(session, src, client, index, ledger, items, counts):
     updated_works = set()
     for it in items:
         try:
             outcome, wid = _apply_remote_item(session, src, client, index, ledger, it)
-        except Exception:
+            session.commit()  # v2.5.82 逐条提交：单集拉剧网络慢不拖长事务
+        except Exception as exc:
+            session.rollback()
             counts["errors"] += 1
+            _err_detail(counts, f"pull {it.get('Name') or it.get('Id') or ''}", exc)
             continue
         if outcome == "updated":
             counts["updated"] += 1
@@ -519,6 +668,10 @@ def _apply_remote_item(session, src, client, index, ledger, it):
         if episode is not None:
             _touch_parent_work(session, work, last)
         _after_progress_updated(session, work, obj, episode is not None)
+        # v2.5.75 治本：拉播放进度（在看中）也要记来源服。此前只在
+        # 收藏/已看历史阶段记 personal_sync_sources，只有断点证据的
+        # 作品（如菊豆/UHD 在看中）历史卡来源为空。
+        _record_personal_source(work, src, played=True)
         return "updated", work.work_id
     return outcome, work.work_id
 
@@ -668,11 +821,17 @@ def _fetch_work_items(client, session, src, work: Work, counts) -> List[Dict[str
 
 
 # ---------------------------------------------------------------- 收藏/历史单向拉取
-_PERSONAL_FIELDS = ("ProviderIds,Overview,Genres,ProductionLocations,CommunityRating,"
-                    "CriticRating,OfficialRating,RunTimeTicks,PremiereDate,ProductionYear,"
-                    "EndDate,Status,OriginalTitle,Studios,People,Taglines,SeriesId")
-_PERSONAL_PAGE = 500
+# v2.5.81 轻字段：原含 People/Studios/Overview 等重字段，UHD 忽略 Filters
+# 返回全库 3 万条时逐页极慢（>6 分钟未完）；收藏/历史对齐只需 ID/年份/
+# 体裁/分级/标签，简介演职员由 TMDB 补全与基本盘同步补。
+_PERSONAL_FIELDS = ("ProviderIds,Genres,ProductionLocations,CommunityRating,"
+                    "OfficialRating,ProductionYear,OriginalTitle,SeriesId,Tags")
+_PERSONAL_PAGE = 1000
 _PERSONAL_CAP = 50000
+# v2.5.44 防污染守卫：单服单轮收藏+历史 distinct 作品超此数直接中止该服
+# 个人同步（不新建任何作品）并在 counts 告警。正常服历史量级数百部；
+# UHD 曾因忽略 Filters 返回全库 29975 条误建 2.7 万部意向作品。
+_PERSONAL_WORK_GUARD = 3000
 
 
 def _fetch_filtered_items(client: _ProgressClient, filter_name: str,
@@ -685,14 +844,34 @@ def _fetch_filtered_items(client: _ProgressClient, filter_name: str,
     start = 0
     total = 0
     fetched_raw = 0
+    _page_limit = [_PERSONAL_PAGE]
     while fetched_raw < _PERSONAL_CAP:
-        data = client.get_json(
-            f"/Users/{client.user_id}/Items",
-            params={"Recursive": "true", "Filters": filter_name,
+        _params = {"Recursive": "true", "Filters": filter_name,
                     "IncludeItemTypes": item_types,
                     "EnableUserData": "true", "Fields": _PERSONAL_FIELDS,
                     "SortBy": "DatePlayed", "SortOrder": "Descending",
-                    "StartIndex": start, "Limit": _PERSONAL_PAGE})
+                    "StartIndex": start, "Limit": _page_limit[0]}
+        # v2.5.81 部分 Emby 分支忽略 Filters（UHD 返回全库），
+        # 同时带布尔参数 IsFavorite/IsPlayed 提高命中；逐条 UserData 校验仍保留。
+        if filter_name in ("IsFavorite", "IsPlayed"):
+            _params[filter_name] = "true"
+        # v2.5.82 守候实测 Limit=1000 回 400 invalid_request（500 正常），
+        # v2.5.81 为 UHD 提速把分页升到 1000 后守候 personal 整阶段失败。
+        # 自适应降页：1000→500→200，并去掉排序重试，降后的页大小后续沿用。
+        while True:
+            try:
+                data = client.get_json(f"/Users/{client.user_id}/Items",
+                                       params=_params)
+                break
+            except Exception:
+                if int(_params.get("Limit") or 0) > 200:
+                    _params["Limit"] = max(200, int(_params["Limit"]) // 2)
+                    continue
+                if "SortBy" in _params:
+                    _params.pop("SortBy", None); _params.pop("SortOrder", None)
+                    continue
+                raise
+        _page_limit[0] = int(_params.get("Limit") or _PERSONAL_PAGE)
         batch = list(data.get("Items") or []) if isinstance(data, dict) else []
         total = int(data.get("TotalRecordCount") or 0) if isinstance(data, dict) else 0
         raw_len = len(batch)
@@ -752,6 +931,10 @@ def _ensure_remote_work(session, src: Source, item: Dict[str, Any],
         source_key=f"embypersonal:{src.source_id.hex}",
         intake_kind=intake_kind,
         intake_label=f"{src.name} 收藏/历史",
+        # v2.5.76：服名不是分类信号。Porn 服里也有普通资源，
+        # 只按作品自身情色体裁/露点标签/成人分级自动判断午夜。
+        library_name="",
+        source_name=src.name,  # v2.5.77 服名仅弱信号 pending，不一刀切午夜
         asset_status="intent",
         dead_work_ids=dead_work_ids,
         meta_json=_extract_rich_meta(item),
@@ -770,21 +953,58 @@ def _record_personal_source(work: Work, src: Source, fav: bool = False,
     rec["fav"] = bool(rec.get("fav")) or bool(fav)
     rec["played"] = bool(rec.get("played")) or bool(played)
     rec["at"] = fmt_dt(utcnow())
+    rec["source_id"] = str(src.source_id)  # v2.5.83 来源按 ID 认，不只靠服名防同名串台
     per[src.name] = rec
     meta["personal_sync_sources"] = per
     work.meta_json = meta
 
+def _fav_optout(work: Work) -> bool:
+    """用户在 VL 手动取消过收藏（rating_fav_optout）：同步不得强行加回（P1-4）。"""
+    meta = work.meta_json if isinstance(work.meta_json, dict) else {}
+    return bool(meta.get("rating_fav_optout"))
+
+
+
+def _is_blocked_fake_last(work, dt) -> bool:
+    """v2.5.74：已扫修的同步冒充假观看时间防回流（源服被污染后拉回）。"""
+    if dt is None or work is None:
+        return False
+    meta = getattr(work, "meta_json", None)
+    if not isinstance(meta, dict):
+        return False
+    for raw in meta.get("blocked_fake_last_played") or []:
+        try:
+            from datetime import datetime as _dt
+            b = _dt.fromisoformat(str(raw).replace("Z", "+00:00"))
+            if abs((_aware(dt) - _aware(b)).total_seconds()) < 2:
+                return True
+        except Exception:
+            continue
+    return False
+
+def _played_clear_allowed(remote_last, vl_last) -> bool:
+    """Played 且 ticks=0 清断点门控（P0-2）：仅当远程 LastPlayedDate
+    >= VL last_played_at 才清；远程无时间无法证明更新，不清（防旧已看
+    清掉 VL 更新的重看断点）。VL 无时间视为最旧，远程有时间即可清。"""
+    remote_last = _aware(remote_last)
+    if remote_last is None:
+        return False
+    vl_last = _aware(vl_last)
+    return vl_last is None or remote_last >= vl_last
+
+
 def _apply_favorite(session, src: Source, work: Work) -> bool:
-    """外服收藏单向进 VL 真收藏（只增不减，取消不传播）。"""
-    changed = not work.is_favorite
+    """外服收藏单向进 VL 想看 want（v2.5.90，只增不减，取消不传播）。
+    VL 手动取消过（optout）且当前未收藏时不强行加回，返回 False（P1-4）。"""
+    if _fav_optout(work) and not work.is_favorite:
+        return False
     work.is_favorite = True
-    from .watch_queue import ensure_loved_intent
-    ensure_loved_intent(work)
+    from .watch_queue import ensure_want_intent
+    ensure_want_intent(work)  # 播放器收藏=want，VL 再点升级真收藏
     if not session.get(Favorite, work.work_id):
         session.add(Favorite(work_id=work.work_id,
                              note=f"{src.name} 收藏同步（单向进虚拟库）"))
-        changed = True
-    return changed
+    return True
 
 
 def _apply_played_work(session, work: Work, ud: Dict[str, Any]) -> bool:
@@ -794,15 +1014,20 @@ def _apply_played_work(session, work: Work, ud: Dict[str, Any]) -> bool:
     changed = not work.is_played
     work.is_played = True
     last = parse_dt(ud.get("LastPlayedDate"))
+    if _is_blocked_fake_last(work, last):
+        last = None
+    vl_last_before = _aware(work.last_played_at)
     if last:
         _touch_parent_work(session, work, last)
     ticks = int(ud.get("PlaybackPositionTicks") or 0)
     if ticks <= 0:
-        if int(work.playback_position_ticks or 0) != 0:
-            changed = True
-        work.playback_position_ticks = 0
-        session.merge(WatchState(work_id=work.work_id, status="watched",
-                                 progress_seconds=0))
+        # P0-2：远程已看时间不新于 VL 断点时间时不清断点、不覆盖观看状态
+        if _played_clear_allowed(last, vl_last_before):
+            if int(work.playback_position_ticks or 0) != 0:
+                changed = True
+            work.playback_position_ticks = 0
+            session.merge(WatchState(work_id=work.work_id, status="watched",
+                                     progress_seconds=0))
     else:
         # 已看完又重看中：进度按最近观看合并，不清断点
         if apply_progress_candidate(work, ticks, last) == "updated":
@@ -817,17 +1042,19 @@ def _apply_played_episode(session, work: Work, episode: Episode,
     changed = not episode.is_played
     episode.is_played = True
     last = parse_dt(ud.get("LastPlayedDate"))
+    if _is_blocked_fake_last(work, last):
+        last = None
+    vl_last_before = _aware(episode.last_played_at)
     if last:
-        cur = _aware(episode.last_played_at)
-        if cur is None or last > cur:
-            episode.last_played_at = last
+        if record_last_played(episode, last, "emby"):
             changed = True
         _touch_parent_work(session, work, last)
     ticks = int(ud.get("PlaybackPositionTicks") or 0)
     if ticks <= 0:
-        if int(episode.playback_position_ticks or 0) != 0:
-            changed = True
-        episode.playback_position_ticks = 0
+        if _played_clear_allowed(last, vl_last_before):  # P0-2 同作品口径
+            if int(episode.playback_position_ticks or 0) != 0:
+                changed = True
+            episode.playback_position_ticks = 0
     elif apply_progress_candidate(episode, ticks, last) == "updated":
         changed = True
     return changed
@@ -843,9 +1070,13 @@ def _pull_personal_source(session, src: Source, client: _ProgressClient,
         "created_episodes": 0, "favorites_applied": 0,
         "played_works_applied": 0, "played_episodes_applied": 0,
         "tombstone_skipped": 0, "unmatched": 0, "errors": 0, "truncated": 0,
-        "filtered_no_id": 0,
+        "filtered_no_id": 0, "guard_aborted": 0, "favorites_optout_skipped": 0,
     }
     dead = _dead_work_ids(session)
+    # v2.5.82 UHD 根因：收藏/历史分页拉取可达数分钟，事务 idle 超 60s
+    # 被 PG 杀连接，拉完第一条落库必报 OperationalError（errors=1）。
+    # 网络拉取前先结束事务，落库阶段再开新事务。
+    session.rollback()
     work_flags: Dict[str, Dict[str, Any]] = {}
     episode_items: List[Dict[str, Any]] = []
 
@@ -890,9 +1121,49 @@ def _pull_personal_source(session, src: Source, client: _ProgressClient,
         for it in hist_items:
             _flag(it, fav=bool((it.get("UserData") or {}).get("IsFavorite")),
                   played=True)
-        episode_items, _t, trunc = _fetch_filtered_items(client, "IsPlayed", "Episode")
+        # v2.5.81 逐集历史按已看剧逐部拉：原全局 Episode+IsPlayed 扫描，
+        # UHD 等忽略 Filters 的服会返回全库所有集（数万条）极慢且报错，
+        # 导致该服永远写不上 last_success_at。已看剧通常数十部，逐部拉快得多。
+        episode_items = []
+        _played_series = [it for it in hist_items if str(it.get("Type") or "") == "Series"]
+        if not _played_series:
+            # v2.5.82 守候类服：Series 本身 Played=false、只有单集已看，
+            # 已看剧列表为空时逐部拉无从下手，退回全局 Episode 已看分页
+            # （逐条 UserData 校验在 _fetch_filtered_items 内，防忽略筛选服
+            # 灌库；守卫 distinct 上限仍兜底）。
+            episode_items, _t, trunc = _fetch_filtered_items(
+                client, "IsPlayed", "Episode")
+            counts["truncated"] += 1 if trunc else 0
+        elif len(_played_series) <= 300:
+            for _sit in _played_series:
+                _sid = str(_sit.get("Id") or "")
+                if not _sid:
+                    continue
+                for _ep in _remote_episodes(client, _sid):
+                    if (_ep.get("UserData") or {}).get("Played"):
+                        _ep = dict(_ep); _ep.setdefault("SeriesId", _sid)
+                        episode_items.append(_ep)
+        else:
+            episode_items, _t, trunc = _fetch_filtered_items(client, "IsPlayed", "Episode")
+            counts["truncated"] += 1 if trunc else 0
         counts["history_episodes_fetched"] = len(episode_items)
-        counts["truncated"] += 1 if trunc else 0
+
+    # v2.5.44 防污染守卫（v2.5.46 P0-1 补口径）：distinct 作品须含逐集
+    # 历史的 SeriesId——逐集阶段同样会按 Series 新建作品，只数收藏/历史
+    # 作品列表会被逐集灌库绕过。超限整服中止，不新建不应用（UHD 教训）。
+    distinct_work_ids = set(work_flags)
+    for _ep_it in episode_items:
+        _sid = str(_ep_it.get("SeriesId") or "").strip()
+        if _sid:
+            distinct_work_ids.add(_sid)
+    if only_work_id is None and len(distinct_work_ids) > _PERSONAL_WORK_GUARD:
+        counts["guard_aborted"] = 1
+        counts["guard_distinct_works"] = len(distinct_work_ids)
+        counts["guard_reason"] = (
+            f"{src.name} 单轮收藏/历史（含逐集所属剧）{len(distinct_work_ids)} 部"
+            f"超过守卫上限 {_PERSONAL_WORK_GUARD}，已中止该服个人同步，未新建作品；"
+            "请核查该服筛选是否失效后再手动同步")
+        return counts
 
     touched = set()
     processed = 0
@@ -910,24 +1181,28 @@ def _pull_personal_source(session, src: Source, client: _ProgressClient,
                 counts["created_works"] += 1
             ud = item.get("UserData") or {}
             if rec["fav"]:
-                _apply_favorite(session, src, work)
-                counts["favorites_applied"] += 1
+                if _apply_favorite(session, src, work):
+                    counts["favorites_applied"] += 1
+                else:
+                    counts["favorites_optout_skipped"] += 1
             if rec["played"]:
                 _apply_played_work(session, work, ud)
                 counts["played_works_applied"] += 1
             _record_personal_source(work, src, fav=rec["fav"],
                                     played=rec["played"])
             touched.add(work.work_id)
-        except Exception:
+        except Exception as exc:
             session.rollback()
             dead = _dead_work_ids(session)
             counts["errors"] += 1
+            _err_detail(counts, f"personal {item.get('Name') or ''}", exc)
         processed += 1
-        if processed % 200 == 0:
+        if processed % 50 == 0:
             session.commit()
     session.commit()
 
     index = _AlignIndex(session, src.source_id)
+    session.rollback()  # v2.5.82 逐集阶段含网络拉剧，先结束事务
     touched_tv = set()
     processed = 0
     for it in episode_items:
@@ -941,6 +1216,7 @@ def _pull_personal_source(session, src: Source, client: _ProgressClient,
                     episode = session.get(Episode, known[1])
             if work is None:
                 series_id = str(it.get("SeriesId") or "")
+                session.commit()  # v2.5.82 拉剧走网络前结束事务防 idle 杀连接
                 series = _fetch_series(client, series_id, str(it.get("SeriesName") or ""))
                 if series:
                     # _fetch_series 只带 ProviderIds 时补拉全字段建作品
@@ -999,13 +1275,16 @@ def _pull_personal_source(session, src: Source, client: _ProgressClient,
             _record_personal_source(work, src, played=True)
             touched.add(work.work_id)
             touched_tv.add(work.work_id)
-        except Exception:
+        except Exception as exc:
             session.rollback()
             dead = _dead_work_ids(session)
             index = _AlignIndex(session, src.source_id)
+            session.rollback()
             counts["errors"] += 1
+            _err_detail(counts, f"personal_ep {it.get('SeriesName') or ''} "
+                                f"S{it.get('ParentIndexNumber')}E{it.get('IndexNumber')}", exc)
         processed += 1
-        if processed % 200 == 0:
+        if processed % 50 == 0:
             session.commit()
     # 刷新触达剧集的季/集派生汇总（新建单集后计数才对）
     for wid in touched_tv:
@@ -1085,23 +1364,36 @@ def _push_source(session, src: Source, client: _ProgressClient,
               "missing": 0, "ledger_skip": 0, "errors": 0, "truncated": 0}
     entries = _vl_progress_entries(session, only_work_id=only_work_id)
     counts["candidates"] = len(entries)
-    if len(entries) > _PUSH_CAP_PER_SOURCE:
-        counts["truncated"] = len(entries) - _PUSH_CAP_PER_SOURCE
-        entries = entries[:_PUSH_CAP_PER_SOURCE]
+    # P1-2：先过滤台账已分发条目再截 100，否则台账命中占满名额，
+    # 排在后面的真新进度永远推不出去。
+    pending = []
+    for _w, _ep in entries:
+        _obj = _ep if _ep is not None else _w
+        if _ledger_hit(ledger, src.source_id, _entry_key(_w, _ep),
+                       int(_obj.playback_position_ticks or 0),
+                       _aware(_obj.last_played_at)):
+            counts["ledger_skip"] += 1
+        else:
+            pending.append((_w, _ep))
+    if len(pending) > _PUSH_CAP_PER_SOURCE:
+        counts["truncated"] = len(pending) - _PUSH_CAP_PER_SOURCE
+        pending = pending[:_PUSH_CAP_PER_SOURCE]
+    entries = pending
+    session.rollback()  # v2.5.82 定位/推送走网络，不占 DB 事务防 idle 杀连接
     per_ledger = ledger.setdefault(str(src.source_id), {})
     for work, episode in entries:
         obj = episode if episode is not None else work
         vl_ticks = int(obj.playback_position_ticks or 0)
         vl_last = _aware(obj.last_played_at)
         key = _entry_key(work, episode)
-        if _ledger_hit(ledger, src.source_id, key, vl_ticks, vl_last):
-            counts["ledger_skip"] += 1
-            continue
         try:
             remote = _locate_remote(client, session, src, work, episode)
-        except Exception:
+        except Exception as exc:
+            session.rollback()
             counts["errors"] += 1
+            _err_detail(counts, f"push_locate {work.canonical_title}", exc)
             continue
+        session.rollback()  # 定位查询的事务到此结束，POST 前不占连接
         if not remote or not remote.get("Id"):
             counts["missing"] += 1  # 缺片跳过，不记台账（片到了下轮再推）
             continue
@@ -1139,8 +1431,9 @@ def _push_source(session, src: Source, client: _ProgressClient,
             r = client.request(
                 "POST", f"/Users/{client.user_id}/Items/{remote['Id']}/UserData",
                 json_body=payload, endpoint="progress")
-        except Exception:
+        except Exception as exc:
             counts["errors"] += 1
+            _err_detail(counts, f"push {work.canonical_title}", exc)
             continue
         if r.status_code in (200, 204):
             per_ledger[key] = {"ticks": vl_ticks, "vl_last": fmt_dt(vl_last),
@@ -1148,17 +1441,31 @@ def _push_source(session, src: Source, client: _ProgressClient,
             counts["pushed"] += 1
         else:
             counts["errors"] += 1
+            _err_detail(counts, f"push {work.canonical_title}",
+                        extra=f"HTTP {r.status_code} {str(getattr(r, 'text', ''))[:160]}")
     return counts
 
 
 # ---------------------------------------------------------------- 入口
-def _acquire_or_queue_full(trigger: str) -> bool:
-    """抢锁或排队（与持锁方收尾同临界区，防排队后无人补跑的竞态）。"""
+def _acquire_or_queue_full(trigger: str, only_source_id=None) -> bool:
+    """抢锁或排队（与持锁方收尾同临界区，防排队后无人补跑的竞态）。
+
+    v2.5.50：only_source_id 非空=只同步该服（单服按钮/开启对账），
+    排队按服去重；None=全部开启服（立即同步/月度），覆盖已排队
+    的单服/详情轮次。"""
+    only = str(only_source_id) if only_source_id else None
     with _PENDING_LOCK:
         if _SYNC_LOCK.acquire(blocking=False):
             return True
-        _PENDING_FULL.append(trigger)
-        _PENDING_WORKS.clear()  # 全量补跑覆盖详情待跑
+        if only is None:
+            # v2.5.83：全量排队不再吞掉已排队的单服轮次（只点 UHD 却
+            # 被随后全量覆盖、守候跟着跑的串台观感）；单服先跑、全量后跑，
+            # 已有全量待跑则不重复排。
+            if not any(s is None for _t, s in _PENDING_FULL):
+                _PENDING_FULL.append((trigger, None))
+            _PENDING_WORKS.clear()  # 全量补跑覆盖详情待跑
+        elif not any(s is None or s == only for _t, s in _PENDING_FULL):
+            _PENDING_FULL.append((trigger, only))
         return False
 
 
@@ -1166,36 +1473,38 @@ def _acquire_or_queue_work(work_id, trigger: str) -> bool:
     with _PENDING_LOCK:
         if _SYNC_LOCK.acquire(blocking=False):
             return True
-        if not _PENDING_FULL:
+        if not any(s is None for _t, s in _PENDING_FULL):
             _PENDING_WORKS[str(work_id)] = trigger
         return False
 
 
 def _next_or_release():
-    """取下一个待跑轮次（全量优先合并触发，其次详情作品）；
-    无待跑则在同临界区释放同步锁并返回 None。"""
+    """取下一个待跑轮次（全量/单服优先，其次详情作品）；
+    无待跑则在同临界区释放同步锁并返回 None。
+    返回 (trigger, only_work_id, only_source_id)。"""
     with _PENDING_LOCK:
         if _PENDING_FULL:
-            trig = _PENDING_FULL[-1]
-            _PENDING_FULL.clear()
-            _PENDING_WORKS.clear()
-            return trig, None
+            trig, only_src = _PENDING_FULL.pop(0)
+            if only_src is None:
+                _PENDING_WORKS.clear()
+            return trig, None, only_src
         if _PENDING_WORKS:
             wid, trig = next(iter(_PENDING_WORKS.items()))
             del _PENDING_WORKS[wid]
-            return trig, uuid.UUID(wid)
+            return trig, uuid.UUID(wid), None
         _SYNC_LOCK.release()
     return None
 
 
-def _run_rounds(trigger: str, only_work_id) -> Dict[str, Any]:
+def _run_rounds(trigger: str, only_work_id, only_source_id=None) -> Dict[str, Any]:
     """持锁跑轮次并排空待跑队列，收尾释放锁；返回首轮结果。
     调用方须已持 _SYNC_LOCK，且不要再自行释放。"""
     first = None
-    cur_trigger, cur_work = trigger, only_work_id
+    cur_trigger, cur_work, cur_src = trigger, only_work_id, only_source_id
     while True:
         try:
-            res = _sync_progress(trigger=cur_trigger, only_work_id=cur_work)
+            res = _sync_progress(trigger=cur_trigger, only_work_id=cur_work,
+                                 only_source_id=cur_src)
         except Exception:
             import logging
             logging.getLogger(__name__).exception("同步轮次失败 trigger=%s", cur_trigger)
@@ -1205,7 +1514,7 @@ def _run_rounds(trigger: str, only_work_id) -> Dict[str, Any]:
         nxt = _next_or_release()
         if nxt is None:
             return first
-        cur_trigger, cur_work = nxt
+        cur_trigger, cur_work, cur_src = nxt
 
 
 @without_base_filter
@@ -1216,6 +1525,18 @@ def sync_progress_all(trigger: str = "monthly") -> Dict[str, Any]:
         return {"ok": True, "queued": True, "trigger": trigger,
                 "reason": "progress sync already running, queued for rerun"}
     return _run_rounds(trigger, None)
+
+
+@without_base_filter
+def sync_progress_source(source_id, trigger: str = "manual-source") -> Dict[str, Any]:
+    """只同步一台服（v2.5.50 单服按钮/开启对账）：不牵连其他服；
+    已有轮次在跑时按服排队补跑。"""
+    only = str(source_id)
+    if not _acquire_or_queue_full(trigger, only_source_id=only):
+        return {"ok": True, "queued": True, "trigger": trigger,
+                "source_id": only,
+                "reason": "progress sync already running, queued for rerun"}
+    return _run_rounds(trigger, None, only_source_id=only)
 
 
 @without_base_filter
@@ -1232,64 +1553,220 @@ def sync_progress_for_work(work_id, trigger: str = "detail") -> Dict[str, Any]:
     return _run_rounds(trigger, wid)
 
 
-def _sync_progress(trigger: str, only_work_id) -> Dict[str, Any]:
+def _sync_progress(trigger: str, only_work_id, only_source_id=None) -> Dict[str, Any]:
     started = utcnow()
+    _only_src = str(only_source_id) if only_source_id else None
+    _set_sync_state(running=True, **_pending_snapshot(), trigger=trigger,
+                    scope="detail" if only_work_id is not None else ("single" if _only_src else "all"),
+                    ok=None, partial=False, note=None,
+                    scope_source_id=_only_src,
+                    started_at=fmt_dt(started), finished_at=None, error=None,
+                    stage="starting", current_source_id=None,
+                    current_source_name=None, done_steps=0, total_steps=None,
+                    sources={})
     result: Dict[str, Any] = {"ok": True, "trigger": trigger,
                               "started_at": fmt_dt(started), "sources": {}}
     with Session() as s:
         sources = enabled_progress_sources(s)
+        if _only_src:
+            sources = [src for src in sources
+                       if str(src.source_id) == _only_src]
         ledger = _load_ledger(s)
         source_rows = [(src.source_id, src.name) for src in sources]
     if not source_rows:
         result["note"] = "无开启同步的服务器"
+        _set_sync_state(running=False, stage="done", finished_at=fmt_dt(utcnow()),
+                        error=None, note=result["note"])
         return result
+    # v2.5.64 哥哥定：全量/单服同步只做 2 阶段（拉收藏/历史→拉进度），
+    # 不再分发；分发只在点进详情页时针对这部作品做（only_work_id 轮次 3 阶段）。
+    _steps = 3 if only_work_id is not None else 2
+    _total_steps = len(source_rows) * _steps
+    _done_steps = [0]
+    _src_state = {str(sid): {"source_id": str(sid), "name": name,
+                             "state": "pending", "stage": None,
+                             "done_steps": 0, "total_steps": _steps,
+                             "started_at": None, "finished_at": None,
+                             "error": None}
+                  for sid, name in source_rows}
+    _set_sync_state(total_steps=_total_steps, done_steps=0, sources=_src_state)
+
+    _state_lock = threading.Lock()
+    def _phase(sid, name, stage, fn):
+        with _state_lock:
+            _src_state[str(sid)].update(state="running", stage=stage,
+                                        stage_label=_STAGE_LABELS.get(stage, stage),
+                                        started_at=_src_state[str(sid)].get("started_at") or fmt_dt(utcnow()))
+            _set_sync_state(stage=stage, current_source_id=str(sid),
+                            current_source_name=name, done_steps=_done_steps[0],
+                            sources=_src_state)
+        try:
+            return fn()
+        finally:
+            with _state_lock:
+                _done_steps[0] += 1
+                _src_state[str(sid)]["done_steps"] = min(
+                    _steps, int(_src_state[str(sid)].get("done_steps") or 0) + 1)
+                if _src_state[str(sid)]["done_steps"] < _steps:
+                    _src_state[str(sid)]["state"] = "pending"  # 阶段间等待，不假装在跑
+                _set_sync_state(done_steps=_done_steps[0], sources=_src_state)
+    def _finish_source(sid, name):
+        """该服全部阶段跑完即刻收尾（v2.5.73）：finished_at 写该服完成
+        时刻，全量/单服成功同时写 last_success_at 并落库；不再等整轮
+        跑完统一盖同一时间。详情单作品轮次不写 last_success_at。"""
+        entry = result["sources"].get(str(sid)) or result["sources"].get(name) or {}
+        errs = []
+        for ph in ("personal_pull", "pull", "push"):
+            r = entry.get(ph) or {}
+            if r.get("error"):
+                errs.append(str(r["error"]))
+            elif int(r.get("errors") or 0) > 0:
+                _d = (r.get("error_details") or [""])[0]
+                errs.append(f"{_STAGE_LABELS.get(ph, ph)} {int(r['errors'])} 条错误"
+                            + (f"（{_d}）" if _d else ""))
+            if r.get("guard_aborted"):
+                errs.append(str(r.get("guard_reason") or "守卫中止"))
+        finished = utcnow()
+        if only_work_id is None:
+            _bad = any((entry.get(ph) or {}).get("error")
+                       or int((entry.get(ph) or {}).get("errors") or 0) > 0
+                       for ph in ("personal_pull", "pull", "push"))
+            if not _bad:
+                try:
+                    with Session() as s:
+                        src = s.get(Source, sid)
+                        if src is not None:
+                            src.last_success_at = finished
+                            s.commit()
+                except Exception:
+                    pass
+        with _state_lock:
+            _src_state[str(sid)].update(
+                state="error" if errs else "done", stage="done",
+                done_steps=_steps, finished_at=fmt_dt(finished),
+                error="；".join(errs)[:300] if errs else None)
+            _set_sync_state(done_steps=_done_steps[0], sources=_src_state)
     clients: Dict[str, Optional[_ProgressClient]] = {}
     for sid, _name in source_rows:
         with Session() as s:
             src = s.get(Source, sid)
             clients[str(sid)] = _client_for(src) if src else None
-    # 1) 拉取
-    for sid, name in source_rows:
+        result["sources"].setdefault(str(sid), {"name": _name, "source_id": str(sid)})
+    def _run_personal(sid, name):
         client = clients.get(str(sid))
-        entry = result["sources"].setdefault(name, {})
-        if client is None:
-            entry["pull"] = {"error": "未配置凭据/熔断冷却/无用户，已跳过"}
-            continue
-        try:
+        entry = result["sources"][str(sid)]
+        def _do_personal(sid=sid):
             with Session() as s:
                 src = s.get(Source, sid)
-                entry["personal_pull"] = _pull_personal_source(
-                    s, src, client, only_work_id=only_work_id)
+                return _pull_personal_source(s, src, client, only_work_id=only_work_id)
+        try:
+            entry["personal_pull"] = _phase(sid, name, "personal_pull", _do_personal)
         except Exception as exc:
             entry["personal_pull"] = {"error": f"{type(exc).__name__}: {exc}"[:300]}
-        try:
+    def _run_pull(sid, name, apply_lock=None):
+        client = clients.get(str(sid))
+        entry = result["sources"][str(sid)]
+        def _do_pull(sid=sid):
             with Session() as s:
                 src = s.get(Source, sid)
-                entry["pull"] = _pull_source(s, src, client, ledger,
-                                             only_work_id=only_work_id)
-                entry["pull"].pop("_updated_work_ids", None)
+                r = _pull_source(s, src, client, ledger,
+                                 only_work_id=only_work_id, apply_lock=apply_lock)
+                r.pop("_updated_work_ids", None)
+                return r
+        try:
+            entry["pull"] = _phase(sid, name, "pull", _do_pull)
         except Exception as exc:
             entry["pull"] = {"error": f"{type(exc).__name__}: {exc}"[:300]}
-    # 2) 分发
-    for sid, name in source_rows:
-        client = clients.get(str(sid))
-        entry = result["sources"].setdefault(name, {})
-        if client is None:
-            entry["push"] = {"error": "未配置凭据/熔断冷却/无用户，已跳过"}
-            continue
-        try:
-            with Session() as s:
-                src = s.get(Source, sid)
-                entry["push"] = _push_source(s, src, client, ledger,
-                                             only_work_id=only_work_id)
-        except Exception as exc:
-            entry["push"] = {"error": f"{type(exc).__name__}: {exc}"[:300]}
-    result["finished_at"] = fmt_dt(utcnow())
+    if only_work_id is None:
+        # 全量/单服：严格逐服一个一个（哥哥定），一台两阶段全跑完、
+        # 写完该服完成时间，才轮到下一台，绝不并行。
+        for sid, name in source_rows:
+            entry = result["sources"][str(sid)]
+            if clients.get(str(sid)) is None:
+                entry["pull"] = {"error": "未配置凭据/熔断冷却/无用户，已跳过"}
+                with _state_lock:
+                    _done_steps[0] += 2
+                    _src_state[str(sid)]["done_steps"] = 2
+                _finish_source(sid, name)
+                continue
+            _run_personal(sid, name)
+            _run_pull(sid, name)
+            _finish_source(sid, name)
+    else:
+        # 详情单作品：收藏/历史逐服串行；提取播放进度可并行多服
+        # （哥哥定），网络拉取并行、落库串行防同作品竞态。
+        for sid, name in source_rows:
+            if clients.get(str(sid)) is None:
+                result["sources"][str(sid)]["pull"] = {"error": "未配置凭据/熔断冷却/无用户，已跳过"}
+                with _state_lock:
+                    _done_steps[0] += 2
+                    _src_state[str(sid)]["done_steps"] = 2
+            else:
+                _run_personal(sid, name)
+        _apply_lock = threading.Lock()
+        _pull_rows = [(sid, name) for sid, name in source_rows
+                      if clients.get(str(sid)) is not None]
+        if len(_pull_rows) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(4, len(_pull_rows)),
+                                    thread_name_prefix="vl-detail-pull") as _ex:
+                list(_ex.map(lambda rn: _run_pull(rn[0], rn[1], _apply_lock),
+                             _pull_rows))
+        elif _pull_rows:
+            _run_pull(_pull_rows[0][0], _pull_rows[0][1], _apply_lock)
+        # 分发：仅详情单作品轮次，逐服串行推（全量不分发，哥哥定）
+        for sid, name in source_rows:
+            client = clients.get(str(sid))
+            entry = result["sources"][str(sid)]
+            if client is None:
+                entry["push"] = {"error": "未配置凭据/熔断冷却/无用户，已跳过"}
+                with _state_lock:
+                    _done_steps[0] += 1
+                _finish_source(sid, name)
+                continue
+            def _do_push(sid=sid):
+                with Session() as s:
+                    src = s.get(Source, sid)
+                    return _push_source(s, src, client, ledger, only_work_id=only_work_id)
+            try:
+                entry["push"] = _phase(sid, name, "push", _do_push)
+            except Exception as exc:
+                entry["push"] = {"error": f"{type(exc).__name__}: {exc}"[:300]}
+            _finish_source(sid, name)
+    # P1-6：任一服失败/守卫中止/条目错误即 partial——不写 finished_at
+    # （worker 月度计时只认 finished_at，写了失败也要等 30 天），改记
+    # partial_at + 短退避，worker 到期自动重试。
+    _partial = False
+    for _entry in result["sources"].values():
+        for _phase in ("personal_pull", "pull", "push"):
+            _r = _entry.get(_phase) or {}
+            if _r.get("error") or _r.get("guard_aborted") or int(_r.get("errors") or 0) > 0:
+                _partial = True
+            if _phase == "personal_pull" and int(_r.get("truncated") or 0) > 0:
+                _partial = True  # 收藏/历史没拉全不算月度完成
+    if _partial:
+        result["ok"] = False
+        result["partial"] = True
+        result["partial_at"] = fmt_dt(utcnow())
+        result["retry_after_seconds"] = _PARTIAL_RETRY_SECONDS
+    else:
+        result["finished_at"] = fmt_dt(utcnow())
+    # v2.5.73：每服 last_success_at/finished_at 已在该服跑完时即刻写入
+    # （_finish_source），整轮结束不再批量统一盖时间。
+    _set_sync_state(running=False, **_pending_snapshot(), stage="done",
+                    current_source_id=None, current_source_name=None,
+                    done_steps=_total_steps, finished_at=fmt_dt(utcnow()),
+                    ok=bool(result.get("ok")), partial=bool(result.get("partial")),
+                    error=("部分失败，详见各服状态" if result.get("partial") else None),
+                    sources=_src_state)
     try:
         with Session() as s:
             _save_ledger(s, ledger)
-            from .app_state import merge_state
-            merge_state(s, LAST_RUN_KEY, result)
+            if only_work_id is None and not _only_src:
+                # 月度计时只认全量轮次：详情单作品轮次不得刷新/清掉
+                # finished_at 或 partial 退避（P1-6）
+                from .app_state import merge_state
+                merge_state(s, LAST_RUN_KEY, result)
             s.commit()
     except Exception:
         pass
@@ -1301,19 +1778,21 @@ def progress_sync_running() -> bool:
     return _SYNC_LOCK.locked()
 
 
-def trigger_progress_sync_async(trigger: str = "manual") -> str:
-    """标题栏「立即同步」/单服同步按钮：后台跑一轮全部开开关服
-    （收藏/历史单向进 VL 不推出、进度双向分发）。
+def trigger_progress_sync_async(trigger: str = "manual",
+                                only_source_id=None) -> str:
+    """后台跑一轮同步：only_source_id 非空只跑该服（单服按钮，
+    v2.5.50），为空跑全部开开关服（标题栏「立即同步」）。
     返回 "started"（已启动）或 "queued"（已有轮次在跑，已排队补跑，
     不丢弃、不叠加并发，v2.5.37）。"""
-    if not _acquire_or_queue_full(trigger):
+    if not _acquire_or_queue_full(trigger, only_source_id=only_source_id):
+        _set_sync_state(**_pending_snapshot())
         return "queued"
 
     def _run():
         try:
             from .base_filter import disable_base_filter
             with disable_base_filter():
-                _run_rounds(trigger, None)  # 收尾自行释放锁
+                _run_rounds(trigger, None, only_source_id=only_source_id)  # 收尾自行释放锁
         except Exception:
             import logging
             logging.getLogger(__name__).exception("立即同步后台轮次失败")

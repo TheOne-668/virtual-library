@@ -25,6 +25,7 @@ from typing import Optional, Tuple
 from PIL import Image, ImageOps
 
 from ..core import config
+from ..core.ttl_cache import TtlCache
 from .cover_levels import (cover_level_for_key, cover_orientation_for_key,
                            cover_size_for_key, cover_tag_with_level,
                            normalize_cover_level)
@@ -36,6 +37,12 @@ _FORMATS = {"JPEG": ("jpg", "image/jpeg"), "PNG": ("png", "image/png"),
 _lock = threading.Lock()
 _tag_cache = {}
 _oriented_cache = {}
+# v2.5.47 性能：封面查找结果（含未命中）10 秒缓存。旧实现每个 DTO
+# 都对 scope×类型×层级×扩展名逐个 stat（海报墙 60 张近两千次），
+# 是 Views/海报墙热路径大头。上传/删除走 save/delete 时同步失效，
+# 外部直接落盘最迟 10 秒可见。
+_find_cache = TtlCache(ttl=10, maxsize=4096)
+_FIND_MISS = object()
 _ORIENTED_IMAGE_TYPES = {"primary", "backdrop", "thumb"}
 
 
@@ -145,6 +152,7 @@ def save_custom_cover(scope: str, item_id: str, image_type: str, data: bytes, le
         meta_tmp.unlink(missing_ok=True)
         _tag_cache.clear()
         _oriented_cache.clear()
+        _find_cache.clear()
     return custom_cover_tag(scope, item_id, image_type, level=lv or "") or tag
 
 
@@ -161,6 +169,16 @@ def _meta(scope: str, item_id: str, image_type: str, level: str = "") -> dict:
 def _find_custom(mode: str, item_id: str, image_type: str, level: str = ""):
     """按模式专属 > shared 查找；每档内当前层级文件 > 旧版共用图；
     宽幅 Backdrop 无上传图时兜底手动上传的 Primary。"""
+    _ckey = (mode, item_id, str(image_type).lower(), level)
+    _hit = _find_cache.get(_ckey, _FIND_MISS)
+    if _hit is not _FIND_MISS:
+        return _hit
+    found = _find_custom_uncached(mode, item_id, image_type, level)
+    _find_cache.set(_ckey, found)
+    return found
+
+
+def _find_custom_uncached(mode: str, item_id: str, image_type: str, level: str = ""):
     types = (image_type, "Primary") if str(image_type).lower() == "backdrop" else (image_type,)
     # 多用户：用户模式专属 > 用户共用 > 管理员模式专属 > 管理员共用
     m = re.match(r"^(u[0-9a-f]{8})_(shared|living_room|normal|midnight_only)$", mode or "")
@@ -234,6 +252,9 @@ def load_custom_cover(mode: str, item_id: str,
     if not found:
         return None
     scope, actual_type, fp = found
+    if not fp.is_file():
+        _find_cache.invalidate((mode, item_id, str(image_type).lower(), level))
+        return None
     oriented = _oriented_cover_bytes(fp, item_id, image_type, level)
     if oriented is not None:
         return oriented, "image/jpeg", custom_cover_tag(mode, item_id, image_type, level=level)
@@ -264,4 +285,5 @@ def delete_custom_cover(scope: str, item_id: str, image_type: str = "Primary",
         stem.with_suffix(".meta.json").unlink(missing_ok=True)
         _tag_cache.clear()
         _oriented_cache.clear()
+        _find_cache.clear()
     return removed

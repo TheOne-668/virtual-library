@@ -28,7 +28,7 @@ def test_enable_triggers_coalesce_into_one_rerun(monkeypatch):
     calls = []
     gate = threading.Event()
 
-    def fake_sync(trigger, only_work_id):
+    def fake_sync(trigger, only_work_id, only_source_id=None):
         calls.append(trigger)
         gate.wait(5)
         return {"ok": True}
@@ -55,8 +55,8 @@ def test_detail_queued_and_covered_by_full(monkeypatch):
     calls = []
     gate = threading.Event()
 
-    def fake_sync(trigger, only_work_id):
-        calls.append((trigger, only_work_id))
+    def fake_sync(trigger, only_work_id, only_source_id=None):
+        calls.append((trigger, only_work_id, only_source_id))
         gate.wait(5)
         return {"ok": True}
 
@@ -71,7 +71,7 @@ def test_detail_queued_and_covered_by_full(monkeypatch):
     assert ps.sync_progress_all(trigger="enable")["queued"] is True
     gate.set()
     _wait_idle(ps)
-    assert calls == [("manual", None), ("enable", None)]
+    assert calls == [("manual", None, None), ("enable", None, None)]
 
 
 def test_favorites_only_removed_everywhere():

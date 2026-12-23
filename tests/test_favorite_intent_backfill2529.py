@@ -81,7 +81,7 @@ def test_empty_intent_backfill_and_no_recurrence():
 
     # 接线静态断言：同步入口补 loved、启动回填
     sync = (root / "backend/app/services/sync_engine.py").read_text(encoding="utf-8")
-    assert sync.count("ensure_loved_intent(") >= 2  # v2.5.37 仅拉收藏入口删除后剩全量/批量两处
+    assert sync.count("ensure_loved_intent(") >= 3
     trakt = (root / "backend/app/services/trakt_sync.py").read_text(encoding="utf-8")
     assert "ensure_loved_intent(w)" in trakt
     main = (root / "backend/app/main.py").read_text(encoding="utf-8")

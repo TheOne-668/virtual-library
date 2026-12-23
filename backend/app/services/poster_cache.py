@@ -55,51 +55,6 @@ def atomic_write_bytes(fp: Path, content: bytes) -> None:
             pass
 
 
-def render_missing_dot_poster(raw_bytes: bytes) -> bytes:
-    """在海报右上角绘制精致、无损抗锯齿的橙色小圆点（标识聚合后仍无可用片源）。"""
-    try:
-        img = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
-    except Exception:
-        return raw_bytes
-    W, H = img.size
-    if W < 40 or H < 40:
-        return raw_bytes
-
-    # 3x 超采样抗锯齿绘制右上角橙色状态点 + 柔和光晕 + 深色细描边
-    scale = 3
-    r = max(8, int(round(W * 0.036)))
-    margin = max(12, int(round(W * 0.048)))
-    cx = W - margin - r
-    cy = margin + r
-
-    # 柔和橙色光晕层
-    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    gdraw = ImageDraw.Draw(glow)
-    gr = int(r * 1.9)
-    gdraw.ellipse((cx - gr, cy - gr, cx + gr, cy + gr), fill=(249, 115, 22, 130))
-    glow = glow.filter(ImageFilter.GaussianBlur(radius=max(4, r // 2)))
-    out = Image.alpha_composite(img, glow)
-
-    # 超采样小圆点本体（深色外环 + 亮橙色实心 + 微高光）
-    box = int((r * 2 + 12) * scale)
-    dot = Image.new("RGBA", (box, box), (0, 0, 0, 0))
-    dd = ImageDraw.Draw(dot)
-    bc = box // 2
-    rs = r * scale
-    ring = max(2, int(round(r * 0.24))) * scale
-    dd.ellipse((bc - rs - ring, bc - rs - ring, bc + rs + ring, bc + rs + ring), fill=(10, 14, 22, 225))
-    dd.ellipse((bc - rs, bc - rs, bc + rs, bc + rs), fill=(249, 115, 22, 255))
-    # 左上微亮高光点增加宝石质感
-    hr = max(2, int(rs * 0.42))
-    dd.ellipse((bc - int(rs * 0.55), bc - int(rs * 0.55), bc - int(rs * 0.55) + hr, bc - int(rs * 0.55) + hr), fill=(253, 186, 116, 175))
-    dot_sm = dot.resize((box // scale, box // scale), Image.Resampling.LANCZOS)
-    dw, dh = dot_sm.size
-    out.alpha_composite(dot_sm, (cx - dw // 2, cy - dh // 2))
-
-    buf = io.BytesIO()
-    out.convert("RGB").save(buf, format="JPEG", quality=90, optimize=True)
-    return buf.getvalue()
-
 
 def _poster_file(work_id: str, img_type: str) -> Path:
     kind = "backdrop" if img_type.lower() == "backdrop" else "primary"

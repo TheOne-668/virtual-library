@@ -28,6 +28,7 @@ _METADATA_HOSTS = {"metadata.google.internal", "metadata", "instance-data"}
 _METADATA_IPS = {"169.254.169.254", "169.254.170.2", "fd00:ec2::254"}
 _FETCH_SEMAPHORE = threading.BoundedSemaphore(8)  # 出站并发治理：固定服务抓取上限
 _CREDENTIAL_HEADERS = {"authorization", "x-emby-token", "x-mediabrowser-token",
+                       "x-emby-authorization", "proxy-authorization",
                        "cookie", "x-api-key"}
 
 
@@ -51,14 +52,23 @@ def validate_user_service_url(url: str, *, allow_http: bool = True) -> str:
     return u.geturl().rstrip("/")
 
 
-def strip_cross_host_credentials(headers: dict, from_url: str, to_url: str) -> dict:
-    """跨主机重定向时剥离凭据头，同主机保留。"""
-    a = urllib.parse.urlparse(from_url).hostname or ""
-    b = urllib.parse.urlparse(to_url).hostname or ""
-    if a.lower() == b.lower():
-        return dict(headers or {})
-    return {k: v for k, v in (headers or {}).items()
-            if k.lower() not in _CREDENTIAL_HEADERS}
+def validate_stream_upstream_url(url: str) -> str:
+    """流代理上游校验（P1-1）：登记与实际请求前共用。
+
+    供源在 LAN/Tailscale 是正常形态，故允许 http/私网/回环；但拒绝
+    云元数据主机/IP、链路本地/组播/未指定地址与 URL 内嵌账号密码
+    （userinfo）。api_key 查询参数是供源取流凭据的正常形态，不在此
+    拒绝（靠不透明代理键不外露）。校验通过原样返回 URL（不做
+    rstrip 等改写，免动取流地址）。注：不做 DNS 解析校验，域名
+    rebinding 到元数据 IP 不在此拦截（与 validate_user_service_url
+    同口径）。
+    """
+    raw = str(url or "").strip()
+    validate_user_service_url(raw)
+    return raw
+
+
+from ..core.http_routing import strip_cross_host_credentials  # noqa: F401  下沉 core 复用
 
 
 def fetch_fixed_service(url: str, *, allowed_hosts: Iterable[str],

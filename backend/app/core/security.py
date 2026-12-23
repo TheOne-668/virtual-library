@@ -111,5 +111,9 @@ def require_admin(request: Request) -> None:
     from ..services.users import current_user
 
     u = current_user()
-    if u is not None and u.get("role") not in ("super_admin", "admin"):
+    # P2-1 fail-closed：基础鉴权过了却没有当前用户（中间件未注入/
+    # 会话解析异常等）绝不默认放行管理员接口，按未登录 401。
+    if u is None:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    if u.get("role") not in ("super_admin", "admin"):
         raise HTTPException(status_code=403, detail="仅管理员可操作")

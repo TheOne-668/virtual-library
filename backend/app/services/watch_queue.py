@@ -278,6 +278,10 @@ def resolve_bucket(
         "last_watched_episode": ep_out(last_watched_ep),
         "progress_pct": pct,
         "has_new": bool(group == "new"),
+        # v2.5.97 哥哥定：有新集不标已看、没看完不标。is_finished 只给真看完
+        # 且无未播集/订阅追更待更（caught_up 等待更新不算看完）。
+        "is_finished": bool(finished and not (
+            work.media_type != "movie" and (unaired_eps or sub.get("status") == "active"))),
         "last_played_at": last_played.isoformat() if last_played else None,
         "override": override or "",
     }
@@ -454,6 +458,7 @@ def _compute_watch_queue_uncached(session, work_ids: Optional[Iterable[uuid.UUID
     # 复用作品快照（已含墓碑过滤与普通用户 overlay），不再全表查 works；
     # 写操作同时失效快照与追看缓存，口径与原 60s SWR 一致。
     from .perf_cache import get_alive_works_snapshot
+    from ..db.session import id_in
 
     alive, _by_id, _dead = get_alive_works_snapshot()
     if wanted is not None:
@@ -473,7 +478,7 @@ def _compute_watch_queue_uncached(session, work_ids: Optional[Iterable[uuid.UUID
                 Episode.episode_number, Episode.is_played,
                 Episode.playback_position_ticks, Episode.last_played_at,
                 Episode.meta_json,
-            )).where(Episode.work_id.in_(ids))).all())
+            )).where(id_in(Episode.work_id, ids, session))).all())
     for e in _eps:
         eps_by_work[e.work_id].append(e)
 
@@ -483,14 +488,14 @@ def _compute_watch_queue_uncached(session, work_ids: Optional[Iterable[uuid.UUID
             .join(ResourceVersion, ResourceVersion.resource_id == ResourceEpisodeLink.resource_id)
             .join(Episode, Episode.episode_id == ResourceEpisodeLink.episode_id)
             .where(ResourceVersion.availability == "current",
-                   Episode.work_id.in_(ids))
+                   id_in(Episode.work_id, ids, session))
         ).all()
     )
     playable_works = set(
         session.scalars(
             select(ResourceVersion.work_id).where(
                 ResourceVersion.availability == "current",
-                ResourceVersion.work_id.in_(ids),
+                id_in(ResourceVersion.work_id, ids, session),
             )
         ).all()
     )
@@ -500,7 +505,7 @@ def _compute_watch_queue_uncached(session, work_ids: Optional[Iterable[uuid.UUID
         select(SubscriptionIntent).options(load_only(
             SubscriptionIntent.work_id, SubscriptionIntent.status,
             SubscriptionIntent.detail)).where(
-            SubscriptionIntent.work_id.in_(ids),
+            id_in(SubscriptionIntent.work_id, ids, session),
             SubscriptionIntent.status.in_(("active", "paused")),
         )
     ).all()):
@@ -514,7 +519,7 @@ def _compute_watch_queue_uncached(session, work_ids: Optional[Iterable[uuid.UUID
                 IntakeRecord.work_id, IntakeRecord.intake_kind,
                 IntakeRecord.intake_key, IntakeRecord.label,
             )).where(
-                IntakeRecord.work_id.in_(ids),
+                id_in(IntakeRecord.work_id, ids, session),
                 or_(
                     IntakeRecord.intake_kind.in_((
                         "watch_queue", "emby_favorite", "vidora_favorite",
@@ -550,7 +555,7 @@ def _compute_watch_queue_uncached(session, work_ids: Optional[Iterable[uuid.UUID
                 UserWorkState.queue_override, UserWorkState.is_favorite,
                 UserWorkState.favorite_intent)).where(
                 UserWorkState.user_id == current_user_id(),
-                UserWorkState.work_id.in_(ids))).all():
+                id_in(UserWorkState.work_id, ids, session))).all():
             if st.queue_manual:
                 _add_source(sources_by_work[st.work_id], "manual")
             if st.queue_override in ("dismissed", "snoozed"):
@@ -687,6 +692,16 @@ def is_want_favorite(work) -> bool:
     return bool(getattr(work, "is_favorite", False)) and favorite_intent_of(work) == "want"
 
 
+def ensure_want_intent(work) -> None:
+    """播放器/外服收藏=想看 want（v2.5.90 哥哥定）：未开看进待观看、
+    有进度进观看中；不降级已有真收藏 loved，VL 内再点才升级真收藏。"""
+    if favorite_intent_of(work) in ("loved", "want"):
+        return
+    meta = dict(work.meta_json or {}) if isinstance(work.meta_json, dict) else {}
+    meta["favorite_intent"] = "want"
+    work.meta_json = meta
+
+
 def ensure_loved_intent(work) -> None:
     """同步/恢复路径补写真收藏标记（v2.5.29 定、v2.5.30 补强）：
     Trakt 收藏/高分、Emby 收藏同步进来的，一律算真收藏 loved，
@@ -745,12 +760,13 @@ def upgrade_want_favorite_to_loved(session) -> int:
 
 
 def apply_work_favorite(session, work: Work, fav: bool, note: str = "", auto: bool = False, loved: bool = False) -> str:
-    """收藏口径（2026-12-22 哥哥定版，v2.5.30）：
-    - 任何入口点收藏都是真收藏 loved：VL 管理台、批量、虚拟服/Vidora
-      播放器（未看完也 loved）、评分≥8 自动收藏，看完不自动取消；
-    - 想看只来自 Trakt watchlist，进待观看、不点收藏（不走这里）；
-    - 取消收藏 => 同步清除 is_favorite 与 favorite_intent。
-    loved 参数保留兼容旧调用，现恒为真收藏。返回 'loved' | ''。
+    """收藏口径（v2.5.90 哥哥定）：
+    - 播放器（虚拟服/Vidora/外服 Emby）点收藏 = 想看 want：未开看进
+      待观看，有进度进观看中，不算真收藏、不进影视收藏计数；
+    - VL 内再点收藏（loved=True）升级真收藏 loved；VL 管理台/批量/
+      人物页/评分≥8 自动收藏直接 loved，看完不自动取消；
+    - want 不降级已有 loved；取消收藏清除 is_favorite 与 intent。
+    返回 'loved' | 'want' | ''。
     """
     from ..models.schema import Favorite
     from .users import current_user, get_work_state
@@ -760,7 +776,7 @@ def apply_work_favorite(session, work: Work, fav: bool, note: str = "", auto: bo
         st = get_work_state(session, work.work_id)
         if fav:
             st.is_favorite = True
-            st.favorite_intent = "loved"
+            st.favorite_intent = "loved" if (loved or st.favorite_intent == "loved") else "want"
             if not auto:
                 st.favorite_suppressed = False
             session.flush()
@@ -774,7 +790,7 @@ def apply_work_favorite(session, work: Work, fav: bool, note: str = "", auto: bo
     meta = dict(work.meta_json or {}) if isinstance(work.meta_json, dict) else {}
     if fav:
         work.is_favorite = True
-        intent = "loved"
+        intent = "loved" if (loved or favorite_intent_of(work) == "loved") else "want"
         meta["favorite_intent"] = intent
         if not auto:
             # 手动收藏清除评分自动收藏的 optout，之后评分规则恢复生效
@@ -809,16 +825,16 @@ def maybe_rating_auto_favorite(session, work: Work) -> bool:
     _u = current_user()
     if _u is not None and _u.get("role") != "super_admin":
         st = get_work_state(session, work.work_id)
-        if int(st.personal_rating or 0) < 8 or st.is_favorite or st.favorite_suppressed:
+        if int(st.personal_rating or 0) < 8 or (st.is_favorite and st.favorite_intent != "want") or st.favorite_suppressed:
             return False
-        apply_work_favorite(session, work, True, note="评分8分以上自动收藏", auto=True)
+        apply_work_favorite(session, work, True, note="评分8分以上自动收藏", auto=True, loved=True)
         return True
-    if int(work.personal_rating or 0) < 8 or work.is_favorite:
+    if int(work.personal_rating or 0) < 8 or is_loved_favorite(work):
         return False
     meta = work.meta_json if isinstance(work.meta_json, dict) else {}
     if meta.get("rating_fav_optout"):
         return False
-    apply_work_favorite(session, work, True, note="评分8分以上自动收藏", auto=True)
+    apply_work_favorite(session, work, True, note="评分8分以上自动收藏", auto=True, loved=True)
     return True
 
 

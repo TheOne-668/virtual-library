@@ -29,7 +29,7 @@ class EmbyConnector:
         pass
 
     def _request(self, path: str, params: Any = None, timeout: Optional[float] = None):
-        from ..services import route_policy as _route
+        from ..core import http_routing as _route
 
         resp, _used = _route.routed_request(
             "GET", self.base + path, route_mode=self.route_mode,
@@ -43,7 +43,7 @@ class EmbyConnector:
                              route_mode: str = "direct", route_key: str = "") -> Tuple[str, str, str]:
         """使用普通 Emby 账号密码登录外部 Emby 服，返回 (access_token, user_id, server_name)。无需管理员 API Key。
         按该线 route_mode 走直连/代理（v2.4.69，默认直连）；transport 失败按规则切路。"""
-        from ..services import route_policy as _route
+        from ..core import http_routing as _route
 
         base = host.rstrip("/") + "/emby"
         headers = {

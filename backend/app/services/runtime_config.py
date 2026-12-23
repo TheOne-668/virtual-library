@@ -311,12 +311,12 @@ def public_runtime_config() -> Dict[str, Any]:
     groups = [
         {"title": _emby_title, "items": [
             _item(overrides, "emby_new_host", "Emby 地址", "全量归档同步与播放线路的基本盘"),
-            _item(overrides, "sync_interval_hours", "全量同步间隔（小时）", "24h 全量兜底；新入库走 Emby webhook 即时增量，有人播放自动让路"),
+            _item(overrides, "sync_interval_hours", "全量同步间隔（小时）", "默认/推荐 24 小时；前端改多少代码按多少跑；新入库走 Emby webhook 即时增量，有人播放自动让路"),
             _item(overrides, "emby_new_apikey", "Emby API Key", "留空不改"),
         ]},
         {"title": "MoviePilot 订阅中心", "items": [
             _item(overrides, "mp_base_url", "MP 地址", "订阅同步与 MpTtdLink 快照都走这个地址"),
-            _item(overrides, "mp_sync_interval_minutes", "订阅同步间隔（分钟）", "事件触发及时同步不受此间隔影响"),
+            _item(overrides, "mp_sync_interval_minutes", "订阅同步间隔（分钟）", "默认/推荐 60 分钟；前端改多少代码按多少跑；事件触发及时同步不受此间隔影响"),
             _item(overrides, "mp_api_token", "MP API Token", "只读拉订阅用；留空不改"),
         ]},
         {"title": "外部服务", "items": [
@@ -336,7 +336,7 @@ def public_runtime_config() -> Dict[str, Any]:
             _item(overrides, "mount_lan_host", "挂载地址 · 局域网主机", "挂载指南六个地址的数据源：改这里，指南三模式局域网地址全更新（主机:端口）", "192.168.1.10:18097"),
             _item(overrides, "mount_tailscale_host", "挂载地址 · Tailscale 主机", "改这里，指南三模式 Tailscale 地址全更新；留空则指南不显示 Tailscale 行", "100.64.0.10:18097"),
             _item(overrides, "emby_password", "登录密码", "留空不改；当前内网免密时可不设"),
-            {"key": "virtual_media_source", "label": "虚拟 MediaSource", "secret": False,
+            {"key": "virtual_media_source", "label": "虚拟播放源", "secret": False,
              "editable": True, "kind": "toggle", "value": bool(vms), "configured": True,
              "source": "页面设置", "note": "点按钮直接切换：开启为虚拟条目提供占位流信息，便于播放器触发聚合；关闭仅输出纯元数据与 TMDB ID",
              "placeholder": ""},

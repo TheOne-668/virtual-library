@@ -179,7 +179,8 @@ def restore_full_backup(filename: str) -> dict:
                 if not rows:
                     continue
                 pk = [c.name for c in table.primary_key.columns]
-                for data in rows:
+
+                def _upsert(data):
                     existing = None
                     if pk:
                         where = [table.c[k] == data.get(k) for k in pk]
@@ -192,6 +193,21 @@ def restore_full_backup(filename: str) -> dict:
                                   .where(*[table.c[k] == data.get(k) for k in pk])
                                   .values(**{k: v for k, v in data.items()
                                              if k not in pk}))
+
+                if table.name == "works" and "merged_into_work_id" in table.c:
+                    # P0-4 自引用外键两遍恢复：第一遍 merged_into 先置空
+                    # upsert 全部作品（子行排在目标行前也不撞 FK），第二遍
+                    # 再回填 merged_into_work_id。仍在同一事务内，原子不变。
+                    for data in rows:
+                        _upsert({**data, "merged_into_work_id": None})
+                    for data in rows:
+                        if data.get("merged_into_work_id") is not None and pk:
+                            s.execute(table.update()
+                                      .where(*[table.c[k] == data.get(k) for k in pk])
+                                      .values(merged_into_work_id=data["merged_into_work_id"]))
+                else:
+                    for data in rows:
+                        _upsert(data)
                 applied[table.name] = len(rows)
             s.commit()
         except Exception as exc:

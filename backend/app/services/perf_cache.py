@@ -21,6 +21,30 @@ from sqlalchemy import select
 
 from ..models.schema import Tombstone, Work
 
+# v2.5.48 阶段 2：逆向依赖斩断——perf_cache 不再反向 import
+# 上层 routes/router；上层模块 import 时注册回调，
+# 本模块只调注册表。worker 进程未注册时为 no-op（app 侧靠
+# cache_epoch 感知 worker 写入后清缓存）。
+_cache_invalidators: Dict[str, Callable[[], None]] = {}
+_warm_hooks: Dict[str, Callable[[], None]] = {}
+
+
+def register_cache_invalidator(name: str, fn: Callable[[], None]) -> None:
+    _cache_invalidators[name] = fn
+
+
+def register_warm_hook(name: str, fn: Callable[[], None]) -> None:
+    _warm_hooks[name] = fn
+
+
+def _run_invalidator(name: str) -> None:
+    fn = _cache_invalidators.get(name)
+    if fn is not None:
+        try:
+            fn()
+        except Exception:
+            pass
+
 SNAPSHOT_TTL_SECONDS = 60.0
 
 _works_lock = threading.RLock()  # 冷载持锁内会调 _personalize_snapshot 再取锁，须可重入（普通用户首访防死锁）
@@ -419,11 +443,7 @@ def invalidate_all_read_caches(include_watch_queue: bool = True, include_boxsets
         except Exception:
             pass
     if include_boxsets:
-        try:
-            from ..emby_server.router import clear_root_boxsets_cache
-            clear_root_boxsets_cache()
-        except Exception:
-            pass
+        _run_invalidator("root_boxsets")
 
 
 class _WarmRequest:
@@ -471,31 +491,14 @@ def warm_startup_caches() -> None:
                 compute_watch_queue(s, adult_mode="all")
             from .mp_sync import get_mp_subscriptions
             get_mp_subscriptions()
-            # v2.3.84：预热观看历史归并（冷构建 ~4s），首开历史页不再等
-            from ..api.v1.routes import _build_watch_history_entries
-            get_history_entries_cached(_build_watch_history_entries)
-            # v2.4.30：补预热 dashboard 常规/全库、emby-views、mapping/sublists，
-            # 重启/同步后首个用户不再吃冷重算（此前 dashboard 冷态 ~5.9s）。
-            # dashboard 键含 trusted 标记：内网首访为 True；非内网首访时
-            # 快照/历史/追看已热，重算亦为百毫秒级。
-            from ..api.v1.routes import (
-                _dashboard_uncached,
-                _list_mp_subscriptions_uncached,
-                _read_emby_views_uncached,
-                get_all_mapping_sublists,
-            )
-            for _amode in ("exclude", "all"):
-                get_cached_json_response(
-                    f"dashboard:{_amode}:True",
-                    lambda _a=_amode: _dashboard_uncached(_a, _WarmRequest()))
-                get_cached_json_response(
-                    f"emby-views:{_amode}",
-                    lambda _a=_amode: _read_emby_views_uncached(_a))
-                # mapping/sublists 本身走响应缓存，调用即预热
-                get_all_mapping_sublists(adult_mode=_amode)
-                get_cached_json_response(
-                    f"mp-subs:{_amode}",
-                    lambda _a=_amode: _list_mp_subscriptions_uncached(_a))
+            # v2.5.48：history/dashboard/emby-views/mapping/mp-subs 与
+            # 播放器 Views/Counts 预热改由 routes/router 注册的 warm hook
+            # 执行，本模块不再反向 import 上层。
+            for _hook in list(_warm_hooks.values()):
+                try:
+                    _hook()
+                except Exception:
+                    pass
         except Exception:
             pass
         finally:

@@ -1,6 +1,7 @@
 """数据库引擎、会话与初始化（保证 Emby ServerId 持久化不变）。"""
 import contextvars
 import copy
+import logging
 import uuid
 
 from sqlalchemy import create_engine, event, select, text
@@ -11,6 +12,21 @@ from ..core import config
 from ..models.schema import AppState, Base, Source, Work
 from ..services.base_filter import base_filter_active, hidden_work_ids_subquery
 from ..services.users import state_key as _personal_key  # 多用户：个人设置按用户命名空间，管理员沿用旧 key
+
+logger = logging.getLogger(__name__)
+
+
+def id_in(column, ids, session=None):
+    """大 ID 集合过滤：PG 走 = ANY(数组参数)，免数千个绑定参数逐个
+    序列化/规划（v2.5.47 实测 dashboard 集数/资源计数约快一倍）；
+    SQLite（测试）保持 IN。语义与 IN 完全一致。"""
+    ids = list(ids)
+    bind = getattr(session, "bind", None) if session is not None else None
+    if bind is not None and bind.dialect.name == "postgresql":
+        from sqlalchemy import any_
+
+        return column == any_(ids)
+    return column.in_(ids)
 
 # v2.5.15 连接池防耗尽：2026-12-19 23:51 磁盘 IO 饱和（checkpoint 写 57s）
 # + 播放器并发刷新，慢查询占满 10+10 连接 30s 超时全站连不上。
@@ -58,6 +74,9 @@ EMBY_USER_ID = "00000000000000000000000000000001"
 # 继续跟随映射设置 midnight_mode。覆盖只影响本次请求，绝不落库。
 EMBY_MODE_SLUGS = {"living_room": "regular", "normal": "full", "midnight_only": "midnight"}
 EMBY_SLUG_MODES = {v: k for k, v in EMBY_MODE_SLUGS.items()}
+# v2.5.56 中文地址后缀（哥哥定）：/常规 /全库 /午夜 为指南显示地址，
+# 英文 /regular /full /midnight 兼容保留，已挂载播放器不受影响。
+EMBY_SLUG_MODES.update({"常规": "living_room", "全库": "normal", "午夜": "midnight_only"})
 # v2.3.86 三模式映射调整独立：常规/全库/午夜各存一份映射编排
 MAPPING_MODES = ("normal", "living_room", "midnight_only")
 ADULT_MODE_TO_MAPPING = {"all": "normal", "exclude": "living_room", "only": "midnight_only"}
@@ -869,6 +888,18 @@ def _ensure_columns() -> None:
         "ALTER TABLE tombstones ADD COLUMN IF NOT EXISTS media_type VARCHAR(16) DEFAULT ''",
         "ALTER TABLE tombstones ADD COLUMN IF NOT EXISTS title_snapshot VARCHAR(512) DEFAULT ''",
         "ALTER TABLE tombstones ADD COLUMN IF NOT EXISTS year_snapshot INTEGER NULL",
+        # v2.5.77 两轴分类 + 时间出处 + 墓碑指纹
+        "ALTER TABLE works ADD COLUMN IF NOT EXISTS classification_state VARCHAR(16) DEFAULT 'normal'",
+        "ALTER TABLE works ADD COLUMN IF NOT EXISTS review_status VARCHAR(16) DEFAULT 'confirmed'",
+        "ALTER TABLE works ADD COLUMN IF NOT EXISTS classification_evidence JSONB DEFAULT '{}'::jsonb",
+        "ALTER TABLE works ADD COLUMN IF NOT EXISTS last_played_source VARCHAR(32) DEFAULT ''",
+        "ALTER TABLE episodes ADD COLUMN IF NOT EXISTS last_played_source VARCHAR(32) DEFAULT ''",
+        "ALTER TABLE tombstones ADD COLUMN IF NOT EXISTS tmdb_snapshot VARCHAR(64) DEFAULT ''",
+        "ALTER TABLE tombstones ADD COLUMN IF NOT EXISTS imdb_snapshot VARCHAR(64) DEFAULT ''",
+        "ALTER TABLE tombstones ADD COLUMN IF NOT EXISTS identity_fingerprint VARCHAR(256) DEFAULT ''",
+        "CREATE INDEX IF NOT EXISTS ix_works_classification_state ON works (classification_state)",
+        "CREATE INDEX IF NOT EXISTS ix_works_review_status ON works (review_status)",
+        "CREATE INDEX IF NOT EXISTS ix_tombstones_fingerprint ON tombstones (identity_fingerprint)",
     )
     if engine.dialect.name == "sqlite":
         return
@@ -889,14 +920,110 @@ def _ensure_identity_unique_index() -> None:
                 "AND merged_into_work_id IS NULL GROUP BY tmdb_id, media_type "
                 "HAVING count(*) > 1) t")).scalar()
             if dup:
-                print(f"[identity] {dup} 组 TMDB 重复，跳过唯一索引（只报告不删）")
+                logger.warning("[identity] %s 组 TMDB 重复，跳过唯一索引（只报告不删）", dup)
                 return
             conn.execute(text(
                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_works_tmdb_type "
                 "ON works (tmdb_id, media_type) "
                 "WHERE tmdb_id <> '' AND merged_into_work_id IS NULL"))
     except Exception as exc:  # 建索引失败不阻断启动
-        print(f"[identity] 唯一索引建立失败（不阻断）：{type(exc).__name__}")
+        logger.warning("[identity] 唯一索引建立失败（不阻断）：%s", type(exc).__name__)
+
+
+def _backfill_v2577() -> None:
+    """v2.5.77 存量回填（幂等，AppState 标记只跑一次）：
+    两轴分类按现 primary_category 落位不翻转存量；批量未核实锁定降级
+    lock_trust=bulk_unverified（强信号可纠正，单部手动 override 绝对优先）；
+    墓碑补身份指纹。"""
+    from ..models.schema import Tombstone as _Tomb
+    from ..services.classifier import assess_midnight, identity_fingerprint
+    with Session() as s:
+        if s.get(AppState, "v2577_backfill_done"):
+            return
+        stats = {"works": 0, "midnight": 0, "pending": 0, "bulk_lock": 0,
+                 "corrected": 0, "tombstones": 0}
+        for w in s.scalars(select(Work)).all():
+            stats["works"] += 1
+            meta = dict(w.meta_json or {})
+            manual_single = bool(meta.get("manual_category_override"))
+            bulk_lock = bool(w.category_locked and w.category_source == "manual"
+                             and not manual_single)
+            if bulk_lock:
+                meta["lock_trust"] = "bulk_unverified"
+                stats["bulk_lock"] += 1
+            elif manual_single:
+                meta["lock_trust"] = "single_manual"
+            state = "midnight" if w.primary_category == "午夜剧场" else "normal"
+            review = "confirmed"
+            evidence = {"backfill": "v2577", "primary_category": w.primary_category,
+                        "lock_trust": meta.get("lock_trust", "")}
+            if bulk_lock and state == "normal":
+                a = assess_midnight(
+                    genres=w.genres or [], tags=list(meta.get("tags") or []),
+                    official_rating=str(meta.get("official_rating") or ""),
+                    curated_midnight=bool(meta.get("nude_curated") or meta.get("midnight_intake")),
+                    source_midnight=bool(meta.get("source_midnight")))
+                if a["classification_state"] == "midnight":
+                    # 批量锁定不保护错误：强/中信号纠正进午夜
+                    state, review = "midnight", a["review_status"]
+                    w.primary_category = "午夜剧场"
+                    w.category_source = "auto"
+                    evidence = a
+                    stats["corrected"] += 1
+                elif a["review_status"] == "pending":
+                    review = "pending"
+                    evidence = a
+            w.classification_state = state
+            w.review_status = review
+            w.classification_evidence = evidence
+            w.meta_json = meta
+            if state == "midnight":
+                stats["midnight"] += 1
+            if review == "pending":
+                stats["pending"] += 1
+        for tb in s.scalars(select(_Tomb)).all():
+            w = s.get(Work, tb.work_id) if tb.work_id else None
+            if w is not None:
+                tb.tmdb_snapshot = tb.tmdb_snapshot or (w.tmdb_id or "")
+                tb.imdb_snapshot = tb.imdb_snapshot or (w.imdb_id or "")
+                tb.media_type = tb.media_type or w.media_type
+                tb.title_snapshot = tb.title_snapshot or w.canonical_title
+                tb.year_snapshot = tb.year_snapshot or w.year
+            tb.identity_fingerprint = tb.identity_fingerprint or identity_fingerprint(
+                tb.media_type, tb.title_snapshot, tb.year_snapshot,
+                tb.tmdb_snapshot, tb.imdb_snapshot)
+            stats["tombstones"] += 1
+        s.merge(AppState(key="v2577_backfill_done", value=stats))
+        s.commit()
+        logger.info("[v2577] backfill %s", stats)
+
+
+def _backfill_v2581() -> None:
+    """v2.5.81 检查红黄存量修复（幂等 SQL）：
+    1 两轴一致 primary=午夜剧场 => classification_state=midnight；
+    2 last_played_source 空串 => unknown（822 部出处未落口径统一）；
+    3 year<1900 异常年份置空（year=1 两部）；
+    4 僵尸 sync_runs running 超 45 分钟标 failed。"""
+    from sqlalchemy import text as _text
+    with Session() as s:
+        if s.get(AppState, "v2581_backfill_done"):
+            return
+        stats = {}
+        stats["axis"] = s.execute(_text(
+            "UPDATE works SET classification_state='midnight' "
+            "WHERE primary_category='午夜剧场' AND classification_state<>'midnight'")).rowcount
+        stats["source_unknown"] = s.execute(_text(
+            "UPDATE works SET last_played_source='unknown' "
+            "WHERE last_played_at IS NOT NULL AND coalesce(last_played_source,'')=''")).rowcount
+        stats["year_null"] = s.execute(_text(
+            "UPDATE works SET year=NULL WHERE year IS NOT NULL AND year<1900")).rowcount
+        stats["zombie_runs"] = s.execute(_text(
+            "UPDATE sync_runs SET status='failed', finished_at=now(), "
+            "error=CASE WHEN coalesce(error,'')='' THEN '同步被进程重启打断（僵尸任务回收）' ELSE error END "
+            "WHERE status='running' AND started_at < now() - interval '45 minutes'")).rowcount
+        s.merge(AppState(key="v2581_backfill_done", value=stats))
+        s.commit()
+        logger.info("[v2581] backfill %s", stats)
 
 
 def init_db() -> None:
@@ -905,6 +1032,14 @@ def init_db() -> None:
     Base.metadata.create_all(engine)
     _ensure_columns()
     _ensure_identity_unique_index()
+    try:
+        _backfill_v2577()
+    except Exception:
+        logger.exception('[v2577] backfill failed (non-blocking)')
+    try:
+        _backfill_v2581()
+    except Exception:
+        logger.exception('[v2581] backfill failed (non-blocking)')
     with Session() as s:
         s.merge(AppState(key="schema_version", value={"version": config.SCHEMA_VERSION}))
         if not s.get(AppState, "emby_server_id"):

@@ -198,6 +198,14 @@ body{
 .cfg-item-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .cfg-item-lbl{font-size:12.5px;font-weight:600;color:var(--text2)}
 .cfg-item-ro{padding:7px 11px;border-radius:8px;background:rgba(255,255,255,.028);border:1px solid var(--border);font-size:12.5px;color:var(--text);word-break:break-all;line-height:1.45}
+.cfg-item.cfg-dirty .cfg-item-lbl{color:#ffb340}
+.cfg-item.cfg-dirty .cfg-item-lbl::after{content:' ● 未保存';color:#ffb340;font-size:11px;font-weight:700}
+.cfg-item.cfg-dirty input[data-rcfg]{border-color:#ffb340!important;box-shadow:0 0 0 2px rgba(255,179,64,.28)}
+#runtimeCfgSaveBtn.cfg-saved{background:#30d158!important;color:#fff!important;font-weight:800;box-shadow:0 0 0 3px rgba(48,209,88,.35)}
+#runtimeCfgSaveBtn.cfg-unsaved{background:#ffb340!important;color:#1c1c1e!important;font-weight:800;box-shadow:0 0 0 3px rgba(255,179,64,.35);animation:cfgPulse 1.6s ease-in-out infinite}
+@keyframes cfgPulse{0%,100%{box-shadow:0 0 0 2px rgba(255,179,64,.25)}50%{box-shadow:0 0 0 5px rgba(255,179,64,.45)}}
+#traktSyncProgress:empty{display:none}
+#runtimeCfgDirty{display:none;color:#ffb340;font-weight:700;font-size:13px;align-self:center}
 .cfg-group.closed{align-self:start;cursor:pointer}
 .cfg-group.closed .cfg-group-head{padding-bottom:0;margin-bottom:0;border-bottom:0}
 .cfg-group.closed .cfg-group-body{display:none}
@@ -383,33 +391,82 @@ body{
   font-size:11.5px;font-weight:700;padding:3px 7px;border-radius:7px;
   backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,.1);
 }
-.missing-dot-in{
-  display:inline-block;width:7px;height:7px;border-radius:50%;flex-shrink:0;
-  background:radial-gradient(circle at 35% 35%,#fdba74,#f97316 70%);
-  box-shadow:0 0 6px rgba(249,115,22,.8);
-}
-.missing-dot{
-  position:absolute;top:7px;right:7px;z-index:5;pointer-events:none;
-  width:10px;height:10px;border-radius:50%;
-  background:radial-gradient(circle at 35% 35%,#fdba74,#f97316 70%);
-  border:1.5px solid rgba(10,14,22,.88);
-  box-shadow:0 0 6px rgba(249,115,22,.78);
-}
 .sc-chain{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:10px 12px;border-radius:11px;background:rgba(255,255,255,.028);border:1px solid var(--border);margin-bottom:12px}
 .sc-pill{display:inline-flex;align-items:center;gap:5px;padding:4px 8px;border-radius:9px;background:var(--card2);border:1px solid var(--border2);font-size:12px;color:var(--text)}
 .sc-pill .sc-idx{color:var(--accent);font-weight:700;font-size:11px}
 .sc-pill button{background:0;border:0;color:var(--muted);cursor:pointer;padding:0 3px;font-size:12px;line-height:1}
 .sc-pill button:hover:not(:disabled){color:var(--text)}
 .sc-pill button:disabled{opacity:.25;cursor:default}
+/* v2.5.96 哥哥定：电影标不要，左上角放已看标（绿色实心圆+白色对勾），全站统一 */
 .played-tick{
-  position:absolute;top:9px;left:9px;z-index:2;
-  width:21px;height:21px;border-radius:50%;
-  background:rgba(7,9,14,.65);border:1px solid rgba(167,139,250,.55);
-  color:var(--purple);display:flex;align-items:center;justify-content:center;
-  backdrop-filter:blur(8px);
+  position:absolute;top:8px;left:8px;z-index:4;pointer-events:none;
+  width:22px;height:22px;border-radius:50%;box-sizing:border-box;
+  background:#22c55e;border:2px solid rgba(255,255,255,.92);
+  color:#fff;display:flex;align-items:center;justify-content:center;
+  box-shadow:0 2px 8px rgba(0,0,0,.45);
 }
+/* v2.5.92 哥哥定：海报墙个人评分放公众评分正下方（右对齐同宽列）；v2.5.96 已看绿勾移左上角 */
+.score-wrap{position:absolute;top:8px;right:8px;z-index:4;display:flex;flex-direction:column;align-items:flex-end;gap:4px;pointer-events:none}
+.score-row{display:flex;align-items:center;gap:6px}
+.score-wrap .mt.myr{color:var(--purple);background:rgba(35,22,64,.78);border:1px solid rgba(167,139,250,.45);backdrop-filter:blur(10px)}
+/* v2.5.93 个人评分爱心：对称 SVG 图标（currentColor），全局统一 */
+.heart-ico{width:1em;height:1em;fill:currentColor;vertical-align:-.12em;flex:none}
+.mt.myr,.tl-badge.myr{display:inline-flex;align-items:center;gap:3px}
+.score-wrap .score-badge{position:static}
+.played-tick.sm{top:4px;left:4px;width:18px;height:18px;border-width:1.5px}
+/* v2.5.90 观看状态全局统一：待观看蓝、观看中青；左下状态区，不标类型 */
+.mt.watch-badge,.poster-bottom-tags .mt.watch-badge,.sbadge.watch-badge{border-radius:999px;color:#fff;font-weight:800;border:1px solid transparent;padding:2px 8px}
+.mt.watch-badge.queued,.poster-bottom-tags .mt.watch-badge.queued,.sbadge.watch-badge.queued{background:rgba(37,99,235,.94);border-color:rgba(147,197,253,.55)}
+.mt.watch-badge.watching,.poster-bottom-tags .mt.watch-badge.watching,.sbadge.watch-badge.watching{background:rgba(8,145,178,.94);border-color:rgba(103,232,249,.55)}
+.subs-badge-watch{position:absolute;bottom:10px;left:6px;z-index:3;pointer-events:none;padding:3px 9px;border-radius:999px;font-size:11.5px;font-weight:800;line-height:1.35;color:#fff;box-shadow:0 2px 10px rgba(15,23,42,.55)}
+.subs-badge-watch.queued{background:rgba(37,99,235,.94)}
+.subs-badge-watch.watching{background:rgba(8,145,178,.94)}
+.subs-badge-watch.above-unlib{bottom:40px}
+.poster-watch-badge{position:absolute;left:8px;bottom:8px;z-index:4;pointer-events:none}
+/* v2.5.90 哥哥定：不加待观看/观看中标；观看中/订阅卡补「藏」收藏标，与片库统一 */
+.subs-bottom-tags{position:absolute;bottom:10px;left:6px;z-index:3;display:flex;gap:4px;align-items:center;pointer-events:none;padding-right:40px}
+.subs-bottom-tags .subs-badge-un,.subs-bottom-tags .subs-badge-lib{position:static}
+.subs-fav-badge{color:var(--green);background:rgba(7,32,24,.68);border:1px solid rgba(52,211,153,.45);border-radius:999px;font-weight:700;pointer-events:none}
+.subs-fav-badge.want,.mt.want{color:#bfdbfe;background:rgba(30,58,138,.72);border:1px solid rgba(147,197,253,.5)}
+/* v2.5.91 未入库：橙色=VL 已记账计总数（.intent）；蓝灰=普通未入库不在 VL 总数 */
+.mt.unlib-badge,.poster-bottom-tags .mt.unlib-badge{background:rgba(100,116,139,.94);color:#e2e8f0;border:1px solid rgba(148,163,184,.55);font-weight:700}
+.mt.unlib-badge.intent,.poster-bottom-tags .mt.unlib-badge.intent{background:#d97706;color:#fff;border-color:#d97706;font-weight:800}
+/* v2.5.96 哥哥定全局统一：海报不加电影/电视剧角标，类型写进年份行；左上角只放已看绿勾。
+   爱心大、无圆圈，白色空心=未收藏/白色实心=已收藏，两种都只在悬停（或键盘聚焦）时显示。 */
+.fav-heart,.person-heart{
+  position:absolute;right:5px;bottom:5px;z-index:6;
+  width:34px;height:34px;box-sizing:border-box;
+  display:flex;align-items:center;justify-content:center;
+  background:transparent;border:0;box-shadow:none;
+  color:#fff;cursor:pointer;padding:0;
+  opacity:0;transform:translateY(4px) scale(.94);pointer-events:none;
+  transition:opacity .16s ease,transform .16s ease;
+  -webkit-tap-highlight-color:transparent;
+}
+.poster:hover .fav-heart,.poster:focus-within .fav-heart,
+.subs-item:hover .fav-heart,.subs-item:focus-within .fav-heart,
+.hb-poster:hover .fav-heart,.hb-poster:focus-within .fav-heart,
+.hh-poster-wrap:hover .fav-heart,.hh-poster-wrap:focus-within .fav-heart,
+.detail-poster-wrap:hover .fav-heart,.detail-poster-wrap:focus-within .fav-heart,
+.tl-row:hover .fav-heart,.tl-row:focus-within .fav-heart,
+.rate-row:hover .fav-heart,.rate-row:focus-within .fav-heart,
+.vm-row:hover .fav-heart,.vm-row:focus-within .fav-heart,
+.mp-sub-card:hover .fav-heart,.mp-sub-card:focus-within .fav-heart{opacity:1;transform:none;pointer-events:auto}
+.fav-heart:focus-visible,.person-heart:focus-visible{opacity:1;transform:none;pointer-events:auto;outline:2px solid var(--accent);outline-offset:2px;border-radius:50%}
+.fav-heart svg,.person-heart svg{width:21px;height:21px;fill:none;stroke:#fff;stroke-width:2.1;stroke-linecap:round;stroke-linejoin:round;pointer-events:none;filter:drop-shadow(0 2px 6px rgba(0,0,0,.8))}
+.fav-heart.on svg,.person-heart.on svg{fill:#fff;stroke:#fff}
+.fav-heart.sm{width:28px;height:28px;right:2px;bottom:2px}
+.fav-heart.sm svg{width:17px;height:17px}
+.fav-heart:disabled,.person-heart:disabled{opacity:.55;cursor:wait}
+.thumb-wrap{position:relative;flex-shrink:0;line-height:0}
+.subs-thumb:has(.subs-badge-new) .fav-heart{bottom:32px}
+.hb-img-wrap{position:relative;line-height:0}
+.hh-poster-wrap{position:relative}
+.rate-thumb{position:relative}
+.detail-poster-wrap{position:relative;flex-shrink:0;line-height:0}
 .pin-badge{
-  position:absolute;top:9px;left:9px;z-index:2;
+  /* v2.5.96 置顶标左上角靠左对齐（left:6px）；有已看绿勾时置顶下移到绿勾下方 */
+  position:absolute;top:6px;left:6px;z-index:2;
   height:21px;padding:0 6px;border-radius:6px;
   background:rgba(96,165,250,.22);border:1px solid rgba(96,165,250,.55);
   color:#dbeafe;font-size:10.5px;font-weight:700;display:inline-flex;align-items:center;gap:3px;
@@ -504,6 +561,7 @@ body{
 .hb-kpi{background:var(--card-solid);border:1px solid var(--border);border-radius:14px;padding:14px 16px}
 .hb-kpi .n{font-size:26px;font-weight:700;letter-spacing:-.5px}
 .hb-kpi .l{font-size:12px;color:var(--muted);margin-top:3px}
+.hb-kpi .s{font-size:11px;color:var(--muted);opacity:.75;margin-top:2px}
 .hb-sec{background:var(--card-solid);border:1px solid var(--border);border-radius:16px;padding:16px;margin-bottom:14px}
 .hb-sec h3{margin:0 0 12px;font-size:16px}
 .hb-libs{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:12px}
@@ -584,11 +642,23 @@ body{
 .ps-toggle-input:disabled+.ps-toggle{opacity:.45}
 .ps-toggle-wrap:has(.ps-toggle-input:disabled){cursor:wait}
 .note{font-size:12.5px;color:var(--muted);line-height:1.68}
+/* 外部 Emby ··· 菜单（v2.5.49 哥哥截图：半透明叠下一行同步开关文字透出）：
+   实底不透明、高 z-index、强阴影；点外/Esc 关闭见 JS */
+.src-menu{position:relative;flex:none;z-index:60}
+[data-src-card]:has(details.src-menu[open]){z-index:80}
+.src-menu>summary{list-style:none;cursor:pointer}
+.src-menu>summary::-webkit-details-marker{display:none}
+.src-menu-pop{position:absolute;right:0;top:calc(100% + 6px);z-index:999;display:grid;gap:4px;padding:6px;border:1px solid var(--border2);border-radius:12px;background:#161d2b;background-color:#161d2b;opacity:1;box-shadow:0 18px 44px rgba(0,0,0,.72),0 4px 14px rgba(0,0,0,.55);min-width:150px}
+.src-menu-pop .btn{background:#1d2638}
+.src-sync-spin{display:inline-block;width:11px;height:11px;border-radius:50%;border:2px solid rgba(96,165,250,.35);border-top-color:#60a5fa;animation:srcSpin .8s linear infinite;vertical-align:-1px;margin-right:5px}
+@keyframes srcSpin{to{transform:rotate(360deg)}}
+.src-sync-bar{display:inline-block;width:72px;height:5px;border-radius:99px;background:rgba(255,255,255,.14);overflow:hidden;vertical-align:middle;margin:0 6px}
+.src-sync-bar>i{display:block;height:100%;background:#30d158;border-radius:99px;transition:width .4s ease}
 a code{cursor:pointer}a:hover code{border-color:var(--accent);color:var(--accent)}
 code{background:var(--card2);padding:2px 6px;border-radius:5px;color:var(--accent);font-size:12px;border:1px solid var(--border)}
 .textarea{width:100%;min-height:104px;background:rgba(255,255,255,.04);border:1px solid var(--border2);color:var(--text);border-radius:10px;padding:10px 12px;font-size:13px;font-family:inherit;outline:none;resize:vertical}
 .textarea:focus{border-color:var(--accent)}
-.pager{display:flex;align-items:center;justify-content:center;gap:14px;margin-top:30px}
+.pager{display:flex;align-items:center;justify-content:center;gap:10px;margin-top:30px;flex-wrap:wrap}.pager-jump{display:inline-flex;align-items:center;gap:6px}.pager-jump input{width:58px;height:32px;border-radius:8px;border:1px solid var(--border);background:var(--card);color:var(--text);text-align:center;font-size:13px;outline:none}.pager-jump input:focus{border-color:var(--accent)}
 
 /* ========== 沉浸式横幅详情弹窗 ========== */
 .modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.78);display:none;align-items:center;justify-content:center;padding:18px;z-index:50;backdrop-filter:blur(10px)}
@@ -771,8 +841,15 @@ code{background:var(--card2);padding:2px 6px;border-radius:5px;color:var(--accen
 .subs-badge.week{background:rgba(37,99,235,.88);color:#eff6ff;font-weight:600;padding:2px 7px}
 .subs-badge-r{position:absolute;top:6px;right:6px;z-index:3;pointer-events:none;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:600;line-height:1.35}
 .subs-badge-dot{position:absolute;width:10px;height:10px;border-radius:50%;background:#facc15;border:1.5px solid rgba(15,23,42,.85);box-shadow:0 1px 4px rgba(0,0,0,.45);z-index:4;pointer-events:none}
-.subs-badge-un{position:absolute;bottom:10px;left:6px;z-index:3;pointer-events:none;padding:3px 9px;border-radius:999px;font-size:11.5px;font-weight:800;line-height:1.35;letter-spacing:.5px;background:#ea580c;color:#fff;box-shadow:0 2px 10px rgba(234,88,12,.55)}
+.subs-badge-un{position:absolute;bottom:10px;left:6px;z-index:3;pointer-events:none;padding:3px 9px;border-radius:999px;font-size:11.5px;font-weight:700;line-height:1.35;letter-spacing:.5px;background:rgba(100,116,139,.94);color:#e2e8f0;box-shadow:0 2px 10px rgba(15,23,42,.55)}
 .subs-badge-lib{position:absolute;bottom:10px;left:6px;z-index:3;padding:2px 5px;border-radius:5px;font-size:11px;font-weight:600;line-height:1.3;background:rgba(15,23,42,.76);color:rgba(248,250,252,.92)}
+/* v2.5.91 哥哥定稿：未入库只有两种，全局统一。VL 未入库（已记账、计入总数）=橙；
+   普通未入库（不在 VL 库、不计总数）=蓝灰。是否收藏不决定颜色。
+   源池可播/缺源/未探测只写 title 与详情独立徽标，绝不改变未入库颜色与形状。 */
+.unlib-badge,.mt.unlib-badge,.poster-bottom-tags .mt.unlib-badge,.sbadge.unlib-badge,.subs-badge-un{background:rgba(100,116,139,.94);color:#e2e8f0;border:1px solid rgba(148,163,184,.55);border-radius:999px;font-weight:700}
+.unlib-badge.intent,.mt.unlib-badge.intent,.poster-bottom-tags .mt.unlib-badge.intent,.sbadge.unlib-badge.intent,.subs-badge-un.intent{background:#d97706;color:#fff;border-color:#d97706;font-weight:800}
+.mt.unlib-badge{padding:2px 8px}
+.sbadge.unlib-badge b{color:inherit}
 .subs-badge-new{position:absolute;bottom:10px;right:6px;z-index:3;padding:2px 5px;border-radius:5px;font-size:11px;font-weight:600;line-height:1.3;background:rgba(15,23,42,.76);color:#fbbf24}
 .subs-fade{position:absolute;left:0;right:0;bottom:0;height:48px;background:linear-gradient(to bottom,transparent,rgba(0,0,0,.42));z-index:1;pointer-events:none}
 .subs-progress{position:absolute;left:0;right:0;bottom:0;height:3px;background:rgba(255,255,255,.18);z-index:4;pointer-events:none}
@@ -1019,6 +1096,20 @@ button.pvst-loading{opacity:.65;pointer-events:none}
   .kpi{padding:12px 13px}.kpi .n{font-size:20px}
 }
 :focus-visible{outline:2px solid var(--accent,#f5b942);outline-offset:2px}
+
+/* v2.5.90 哥哥定：标注大小全局统一，以原左上角「电影」标尺寸为唯一基准
+   （11px / padding 2px 8px / line-height 1.35 / 圆角 999 / 700）。
+   海报、订阅、详情、历史、缺源、MP 列表所有文字标注同尺寸，只保留各自颜色与位置；
+   筛选按钮/片单 chip 是控件不是标注，不在此列。已看绿勾是图标、爱心是按钮，尺寸另定不变。 */
+.score-badge,.mt,.subs-badge,.subs-badge-r,.subs-badge-un,
+.subs-badge-lib,.subs-badge-new,.subs-badge-watch,.subs-fav-badge,.sbadge,.tl-badge,.pin-badge,.g-pill{
+  font-size:11px!important;padding:2px 8px!important;line-height:1.35!important;
+  border-radius:999px!important;font-weight:700!important;letter-spacing:0!important;
+  box-sizing:border-box;white-space:nowrap;
+}
+.pin-badge{height:auto!important}
+.subs-badge-watch.above-unlib{bottom:34px}
+.subs-badge,.subs-badge-r,.subs-badge-watch,.subs-badge-lib,.subs-badge-new,.tl-badge{border:1px solid transparent}
 </style>
 </head>
 <body>
@@ -1087,6 +1178,10 @@ button.pvst-loading{opacity:.65;pointer-events:none}
         <span class="nav-left"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/></svg>自定义片单</span>
         <span class="nav-cnt" id="cntCols">0</span>
       </button>
+      <button class="nav-btn" id="navPending" style="display:none" data-nav="待审核" onclick="goLibrary('待审核')" title="低置信分类待你手动判断：归常规或归午夜">
+        <span class="nav-left"><svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>待审核</span>
+        <span class="nav-cnt hi-orange" id="cntPending">0</span>
+      </button>
       <div class="nav-label">智能媒体库</div>
       <div id="sideCats"></div>
     </div>
@@ -1138,7 +1233,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
             <option value="unplayed">未观看</option>
             <option value="watching">在看中</option>
             <option value="unrated_played">已看未评分</option>
-            <option value="no_source">全服缺源（橙点）</option>
+            <option value="no_source">全服缺源</option>
             <option value="stale">源疑似丢失</option>
           </select>
           <select class="sel" id="grpSel" onchange="onFilterChange()" title="按大类别快速筛选">
@@ -1154,7 +1249,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
           <div class="sort-group">
             <select class="sel" id="sortSel" onchange="onSortChange()">
               <option value="collection" id="optColOrder" style="display:none">片单顺序</option>
-              <option value="featured">综合精选</option>
+              <option value="featured" selected>综合精选</option>
               <option value="my_rating">我的评分</option>
               <option value="rewatch">观看频次</option>
               <option value="rating">公共评分</option>
@@ -1208,7 +1303,6 @@ button.pvst-loading{opacity:.65;pointer-events:none}
         <div class="pvst-status" id="boardPvStatsStatus"><span id="boardPvStatsStatusTxt"></span><span class="track"><i class="fill"></i></span></div>
         <div id="boardProviderStatsAlerts"></div>
         <div id="boardProviderStats" class="note">加载中…</div>
-        <script>try{var _c=JSON.parse(localStorage.getItem('vlPvStatsCache:24')||'null');if(_c&&_c.html){document.getElementById('boardProviderStats').innerHTML=_c.html;var _b=document.getElementById('boardPvStatsBadge');if(_b&&_c.badge)_b.textContent=_c.badge;var _a=document.getElementById('boardProviderStatsAlerts');if(_a)_a.innerHTML=_c.alerts||'';}}catch(e){}</script>
       </div>
 
     </section>
@@ -1319,7 +1413,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
         <h2 class="page-title">订阅中心</h2>
         <div class="subs-toolbar">
           <div class="subs-filters" id="subsFilters"></div>
-          <label class="subs-search"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg><input id="subsQ" type="search" placeholder="搜索剧名" oninput="state.subsQuery=this.value;renderSubsWall()"></label>
+          <label class="subs-search"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg><input id="subsQ" type="search" placeholder="搜索剧名" oninput="onSubsSearchInput(this.value)"></label>
         </div>
       </div>
       <div class="page-sub" id="subsStatus" style="margin-top:6px">每小时同步 + MP 订阅/整理事件触发及时同步 · 只读不回写</div>
@@ -1420,7 +1514,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
       <div class="bar-header">
         <div>
           <h2 class="page-title">缺源中心</h2>
-          <div class="page-sub">统一入口：源池全无缺源（橙点）+ 无 TMDB/IMDb 待匹配 + 主服疑似断源，分类筛选区分；主库未入库但源池有资源可播不标橙点，待匹配本地有资源仍可播，绑定 TMDB 须人工确认</div>
+          <div class="page-sub">统一入口：源池全无缺源+ 无 TMDB/IMDb 待匹配 + 主服疑似断源，分类筛选区分；主库未入库但源池有资源可播，待匹配本地有资源仍可播，绑定 TMDB 须人工确认</div>
         </div>
         <div class="toolbar">
           <button class="btn ghost sm" id="mcWatchBtn" onclick="runWatchProbeNow()">立即活跃盯源</button>
@@ -1432,7 +1526,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
         <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:10px">
           <div>
             <h2 style="margin:0">定期「活跃盯源」轻巡检设置</h2>
-            <div class="note" style="margin-top:3px">只温和巡检活跃范围（单部间隔 1.2s 保护外服，绝不扫全库），外服新上架自动清除橙点并写入 30 天持久化缓存</div>
+            <div class="note" style="margin-top:3px">只温和巡检活跃范围（单部间隔 1.2s 保护外服，绝不扫全库），外服新上架自动更新可用性并写入 30 天持久化缓存</div>
           </div>
           <button class="btn sm" onclick="saveWatchSettings()">保存盯源设置</button>
         </div>
@@ -1454,7 +1548,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
           <label class="note" style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" class="wt-scope" value="watchlist"> 待观看</label>
           <label class="note" style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" class="wt-scope" value="watching"> 观看中</label>
           <label class="note" style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" class="wt-scope" value="subs_missing"> 订阅中心未入库</label>
-          <label class="note" style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" class="wt-scope" value="missing"> 全服缺源（橙点）</label>
+          <label class="note" style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" class="wt-scope" value="missing"> 全服缺源</label>
         </div>
         <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
           <span class="note" style="font-weight:600;color:var(--text2)">额外盯源片单：</span>
@@ -1479,7 +1573,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
       </div>
       <div class="card">
         <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px">
-          <h2 id="mcListTitle" style="margin:0">当前全服缺源列表（带橙点作品）</h2>
+          <h2 id="mcListTitle" style="margin:0">当前全服缺源列表</h2>
           <span class="note">分类筛选：全部问题 / 缺源 / 待匹配 / 疑似断源 · 缺源可推 MP 订阅，待匹配可搜索绑定 TMDB</span>
         </div>
         <div id="mcFilterBar" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px"></div>
@@ -1509,7 +1603,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
       <div class="kpis" id="kpis"></div>
       <div class="card" id="usersCard" style="display:none">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap"><h2 style="margin:0">多用户管理</h2><button class="btn ghost sm" onclick="openVlLogin()">切换用户</button></div>
-        <div class="note" style="margin:4px 0 12px">超级管理员唯一最高权限，可改自己用户名和密码（播放器登录同步），管管理员与系统；管理员管普通用户与日常同步配置，不能动超级管理员；各用户收藏、评分、片单、待观看、历史、映射与封面上传各自独立，基本盘共享。播放器用各自用户名密码登录三模式地址。密码哈希不可查看原文、只能重设；超级管理员可查看其他用户观影数据（收藏/评分/待观看/历史），查看留痕。</div>
+        <div class="note" style="margin:4px 0 12px"><ol style="margin:0 0 0 20px;padding:0"><li style="margin:3px 0">超级管理员唯一最高权限，可改自己用户名和密码（播放器登录同步），管管理员与系统。</li><li style="margin:3px 0">管理员管普通用户与日常同步配置，不能动超级管理员。</li><li style="margin:3px 0">各用户收藏、评分、片单、待观看、历史、映射与封面上传各自独立，基本盘共享。</li><li style="margin:3px 0">播放器用各自用户名密码登录三模式地址。</li><li style="margin:3px 0">密码不可查看原文、只能重设；超级管理员查看其他用户观影数据会留痕。</li></ol></div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px">
           <input class="search" id="newUsername" placeholder="用户名" style="width:150px">
           <input class="search" id="newUserPassword" type="password" placeholder="密码（至少 4 位）" style="width:180px">
@@ -1523,7 +1617,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
         <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:6px">
           <div>
             <h2 style="margin:0">基本盘构成 <span class="note" id="baseSourcesBadge" style="font-weight:400;margin-left:6px"></span></h2>
-            <div class="note" style="margin-top:3px">真正基本盘 = 初始源（内置，当前库冻结快照，可隐藏/删除）叠加基本盘源（Trakt Collection 或一台 Emby 服，持续同步），重叠作品只显示一部；收藏、评分、片单、历史不受源叠加影响。</div>
+            <div class="note" style="margin-top:3px">真正基本盘 = 初始源（内置，当前库冻结快照，可隐藏/删除）叠加基本盘源（Trakt 收藏库 或一台 Emby 服，持续同步），重叠作品只显示一部；收藏、评分、片单、历史不受源叠加影响。</div>
           </div>
           <button class="btn ghost sm" onclick="syncBaseSource()">立即同步基本盘源</button>
         </div>
@@ -1536,20 +1630,23 @@ button.pvst-loading{opacity:.65;pointer-events:none}
             <h2 style="margin:0"><svg class="mp-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="6 9 12 15 18 9"/></svg>MP 订阅中心 <span id="mpSubBadge"></span></h2>
             <div class="note" style="margin-top:3px;padding-left:23px" id="mpSubStatus">每小时同步 + MP 订阅/整理事件触发及时同步 · 只读不回写 · 未入库排前</div>
           </div>
-          <button class="btn sm" id="mpSyncBtn" onclick="syncMpSubs()">立即同步订阅</button>
+          <button class="btn sm" id="mpSyncBtn" style="width:132px;justify-content:center;text-align:center" onclick="syncMpSubs()">立即同步订阅</button>
         </div>
         <div id="mpSubList" class="note">加载中…</div>
       </div>
       <div class="bento-2 sync-pair">
         <div class="card">
           <h2>Trakt 全量同步（历史 / 逐集 / 想看 / 评分 / 片单）</h2>
-          <div class="note" id="traktStatus" style="margin-bottom:10px">状态：加载中…</div>
+          <div class="note" id="traktStatus" style="margin-bottom:6px">状态：加载中…</div>
+          <div class="note" id="traktSyncProgress" style="margin-bottom:10px;min-height:18px"></div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-            <button class="btn sm" id="traktAuthBtn" onclick="startTraktAuth()">一键授权 Trakt</button>
-            <button class="btn ghost sm" id="traktSyncBtn" onclick="triggerTraktSync()">立即全量导入</button>
+            <button class="btn sm" id="traktAuthBtn" style="width:132px;justify-content:center;text-align:center" onclick="startTraktAuth()">一键授权 Trakt</button>
+            <button class="btn sm" id="traktSyncBtn" style="width:132px;justify-content:center;text-align:center" onclick="triggerTraktSync()" title="立即双向同步：拉取历史/逐集/想看/评分/收藏（只认已在库），推出 VL 历史/收藏/评分差集；午夜可推、无时间不伪造、只增不删">立即同步</button>
             <button class="btn danger sm" id="traktDiscBtn" style="display:none" onclick="disconnectTrakt()">解绑</button>
+          </div>
+          <div style="display:flex;gap:16px;flex-wrap:wrap;align-items:center;margin-top:10px">
             <label class="note" style="display:flex;align-items:center;gap:6px;cursor:pointer">
-              <input type="checkbox" id="traktAuto" checked onchange="saveTraktCfg(true)"> 定时自动增量同步
+              <input type="checkbox" id="traktAuto" checked onchange="saveTraktCfg(true)"> 定时自动增量同步（每天一次）
             </label>
             <label class="note" style="display:flex;align-items:center;gap:6px;cursor:pointer" title="在 Vidora / Web 看完或打 1~10 分后，后台静默同步回 Trakt">
               <input type="checkbox" id="traktWriteback" checked onchange="saveTraktCfg(true)"> 静默双向回写
@@ -1558,12 +1655,13 @@ button.pvst-loading{opacity:.65;pointer-events:none}
               <input type="checkbox" id="traktSyncLists" onchange="saveTraktCfg(true)"> 同步自定义片单
             </label>
           </div>
-          <div class="note" style="margin-top:8px">点「一键授权」后扫码或打开授权页，用 Apple 登录 Trakt 并输入页面显示的 8 位码确认即可；授权完成自动全量同步，无需自建应用、无需填任何密钥。</div>
+          <div class="note" style="margin-top:12px"><div style="font-weight:700;color:var(--text2);margin-bottom:4px">授权步骤</div><ol style="margin:0 0 0 20px;padding:0"><li style="margin:3px 0">点「一键授权」后扫码或打开授权页。</li><li style="margin:3px 0">用 Apple 登录 Trakt，输入页面显示的 8 位码确认。</li><li style="margin:3px 0">授权完成自动全量同步。</li><li style="margin:3px 0">无需自建应用、无需填任何密钥。</li></ol></div>
+          <div class="note" style="margin-top:10px"><div style="font-weight:700;color:var(--text2);margin-bottom:4px">同步计划</div><ol style="margin:0 0 0 20px;padding:0"><li style="margin:3px 0">开启「定时自动增量同步」后每天自动跑一轮双向同步（距上次成功满 24 小时、固定凌晨 2 点开始，失败次日凌晨 2 点重试）。</li><li style="margin:3px 0">也可点「立即同步」随时跑。</li><li style="margin:3px 0">Trakt 免费版 收藏库上限约 998 部，满了自动删最老的、推最新的（只删 Trakt 收藏库，不删虚拟库收藏）。</li></ol></div>
           <details style="margin-top:10px">
             <summary class="note" style="cursor:pointer">高级选项（自备 Trakt 应用 / 公开用户名，一般不用填）</summary>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0">
-              <input class="search" id="traktCid" placeholder="自备 Client ID（留空用项目内置）">
-              <input class="search" id="traktCsec" type="password" placeholder="自备 Client Secret">
+              <input class="search" id="traktCid" placeholder="自备 应用编号（留空用项目内置）">
+              <input class="search" id="traktCsec" type="password" placeholder="自备 应用密钥">
               <input class="search" id="traktUser" placeholder="公开用户名（公开号免授权）">
             </div>
             <button class="btn ghost sm" onclick="saveTraktCfg()">保存高级配置</button>
@@ -1571,28 +1669,10 @@ button.pvst-loading{opacity:.65;pointer-events:none}
           <div id="traktDeviceBox" style="display:none;margin-top:10px;padding:12px 14px;background:var(--card2);border:1px solid var(--border-hi);border-radius:10px"></div>
         </div>
         <div class="card">
-          <h2>TMDB 自动刮削补全</h2>
-          <div class="note" style="margin-bottom:10px" id="tmdbStatus">加载中…</div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-            <input class="search" id="tmdbKey" type="password" placeholder="输入 TMDB API Key（保存后不回显明文）" style="flex:1;min-width:190px">
-            <button class="btn ghost" onclick="saveTmdbKey()">保存 Key</button>
-            <button class="btn" id="enrichBtn" onclick="runTmdbEnrich()">补全缺失(30部)</button>
-          </div>
-        </div>
-      </div>
-      <div class="note" style="font-weight:700;color:var(--text2);margin:18px 2px 8px">④ 播放出口</div>
-      <div class="bento-2">
-        <div class="card">
-          <h2>Vidora 播放器挂载指南</h2>
-          <div class="note" id="mountInfo">加载中…</div>
-          <div class="note" id="vmsHint" style="margin-top:10px"></div>
-        </div>
-        <div class="card">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
             <h2 style="margin:0">接入外部 Emby 服务器（供源池 / 收藏·历史同步）</h2>
-            <button class="btn sm" id="psSyncNowBtn" onclick="syncProgressNow()" title="对全部开启同步开关的服务器立即跑一轮：收藏/历史单向同步进虚拟库（不推出），播放进度双向同步">立即同步</button>
+            <button class="btn sm" id="psSyncNowBtn" style="width:132px;justify-content:center;text-align:center" onclick="syncProgressNow()" title="对全部开启同步开关的服务器立即跑一轮：收藏/历史单向同步进虚拟库（不推出），播放进度拉进虚拟库（分发在详情页针对这部）">立即同步</button>
           </div>
-          <div class="note" style="margin:6px 0">同步开关：每台服最右侧，开启后<b>收藏与历史观看全部单向同步进虚拟库</b>（新建入库、真收藏、已看/逐集已看），<b>不推出收藏/历史到其他服</b>；播放进度同步进虚拟库并分发给其他开启的服。基本盘默认开，其余默认关。标题右侧「立即同步」可随时对全部开启的服手动跑一轮。</div>
           <div id="srcList" style="margin-bottom:12px"></div>
           <div style="padding-top:12px;border-top:1px solid var(--border)">
             <div style="font-size:12.5px;font-weight:600;margin-bottom:8px;color:var(--text2)">添加外部 Emby（普通账号密码即可登录，纯供源池绝不污染收藏库）</div>
@@ -1608,13 +1688,21 @@ button.pvst-loading{opacity:.65;pointer-events:none}
             </div>
             <div class="note" id="nsOut" style="margin-top:6px"></div>
           </div>
+          <details style="margin:14px 0 0;padding-top:12px;border-top:1px solid var(--border)"><summary class="note" style="cursor:pointer">同步与补全规则说明（点开）</summary>
+            <details style="margin:8px 0 0 12px"><summary class="note" style="cursor:pointer;font-weight:600">外部 Emby 同步（每月全局一次）</summary><div class="note"><ol style="margin:4px 0 0 28px;padding:0"><li style="margin:3px 0">每台服最右侧开关：基本盘默认开、其余默认关，开启即时同步该台。</li><li style="margin:3px 0">收藏与历史观看<b>单向进虚拟库</b>（不推出到其他服），播放进度拉进虚拟库、分发只在详情页针对这部。</li><li style="margin:3px 0"><b>收藏/历史定时计划：开启同步的服每月（30 天）全局同步一次</b>，到期后固定凌晨 2 点开始，失败次日凌晨 2 点重试；外部供源巡检默认每周一轮（见盯源巡检）。</li><li style="margin:3px 0">点单服「同步」只同步这一台，标题「立即同步」才同步全部。</li><li style="margin:3px 0">每台分 2 阶段：第 1 阶段拉收藏/历史，第 2 阶段拉播放进度。全量同步不分发进度。</li><li style="margin:3px 0">点进作品详情页时，才针对这部作品把进度分发同步给其他服。</li><li style="margin:3px 0">列表可拖动排序，多 Emby 供源池自动跟随此顺序。</li></ol></div></details>
+            <details style="margin:8px 0 0 12px"><summary class="note" style="cursor:pointer;font-weight:600">基本盘与 MP 订阅中心（默认 24 小时 / 60 分钟）</summary><div class="note"><ol style="margin:4px 0 0 28px;padding:0"><li style="margin:3px 0"><b>基本盘默认/推荐每 24 小时全量同步一次</b>，到期后固定凌晨 2 点开始，前端配置改多少代码按多少跑；新入库走事件即时增量。</li><li style="margin:3px 0">有人播放时推迟 10 分钟让路，失败次日凌晨 2 点重试。</li><li style="margin:3px 0"><b>MP 订阅中心默认/推荐每 60 分钟同步一次</b>，前端配置改多少代码按多少跑。</li><li style="margin:3px 0">MP 订阅/整理事件触发时及时同步，只读不回写。</li></ol></div></details>
+            <details style="margin:8px 0 0 12px"><summary class="note" style="cursor:pointer;font-weight:600">播放进度详情拉取（每部 1 小时节流）</summary><div class="note"><ol style="margin:4px 0 0 28px;padding:0"><li style="margin:3px 0">打开作品详情时，才去其他服拉这部作品的进度，并把这部作品的进度分发同步给其他服。</li><li style="margin:3px 0"><b>每部作品 1 小时内最多拉一次</b>（按部节流，不同作品互不影响），避免频繁请求各服。</li><li style="margin:3px 0">最近观看为准，已看不回退。</li><li style="margin:3px 0">续播断点只在虚拟库与 Emby 间同步，不推 Trakt。</li></ol></div></details>
+            <details style="margin:8px 0 0 12px"><summary class="note" style="cursor:pointer;font-weight:600">Trakt 同步（每天自动一次）</summary><div class="note"><ol style="margin:4px 0 0 28px;padding:0"><li style="margin:3px 0"><b>定时计划：开启「定时自动增量同步」后每天自动跑一轮</b>（距上次成功满 24 小时、固定凌晨 2 点开始，失败次日凌晨 2 点重试）。</li><li style="margin:3px 0">点「立即同步」或授权完成时，也跑一轮双向同步。</li><li style="margin:3px 0">拉取（同步回来）：历史/逐集/想看/评分/收藏。</li><li style="margin:3px 0">推出（同步到）：虚拟库历史/收藏/评分差集。</li><li style="margin:3px 0">开启「静默双向回写」后，看完、打分实时推出（同步到）Trakt。</li><li style="margin:3px 0">开启「同步自定义片单」后，每轮一并拉取（同步回来）自定义片单（最多 25 个）。</li><li style="margin:3px 0">免费版 收藏库上限约 998 部，满了<b>自动删最老的、推最新的</b>（只删 Trakt 收藏库，不删虚拟库收藏）。</li><li style="margin:3px 0">午夜资源可同步进 Trakt。</li><li style="margin:3px 0">无真实观看/评分时间不推、不伪造时间；只增不删（删最老腾位除外）。</li></ol></div></details>
+            <details style="margin:8px 0 0 12px"><summary class="note" style="cursor:pointer;font-weight:600">TMDB 自动补全（独立连续补）</summary><div class="note"><ol style="margin:4px 0 0 28px;padding:0"><li style="margin:3px 0"><b>独立连续补全：不绑基本盘周期，后台分批限流补完为止</b>，新增缺失自动接着补。</li><li style="margin:3px 0">分批限流补齐全部缺失的 TMDB ID/评分/简介/海报；缺 TMDB 自动补 IMDb，有 IMDb 不算 ID 缺失，不靠手动逐批点。</li><li style="margin:3px 0">补不上的记原因自动重试：TMDB 暂无数据 7 天后重试，请求失败 1 小时后重试。</li><li style="margin:3px 0">TMDB 区块显示未补全剩余数、自动补全进度和补不上原因。</li><li style="margin:3px 0">「立即补全全部」是手动兜底。</li></ol></div></details>
+            <details style="margin:8px 0 0 12px"><summary class="note" style="cursor:pointer;font-weight:600">盯源巡检（今日播出每 6 小时）</summary><div class="note"><ol style="margin:4px 0 0 28px;padding:0"><li style="margin:3px 0">今日播出优先巡检<b>默认/推荐每 6 小时一轮</b>，前端改多少代码按多少跑，小批量查新集。</li><li style="margin:3px 0">活跃盯源（外部供源巡检）按设置间隔巡检，<b>默认/推荐每周一轮（7 天）</b>，前端改多少代码按多少跑。</li><li style="margin:3px 0">点开详情/播放按需单独询问，不扫全库。</li></ol></div></details>
+          </details>
         </div>
       </div>
       <div class="card">
         <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:12px">
           <div>
             <h2 style="margin:0">多 Emby 供源池与播放线路优先级 <span class="note" id="pvCountBadge" style="font-weight:400;margin-left:6px"></span></h2>
-            <div class="note" style="margin-top:3px">只管「哪里能播」绝不污染收藏库；30 天 DB 持久化缓存 + 四级失效自愈（同服换节点→跨服秒切→全失实时重查→404静默修缓存）+ 静默防狂扫熔断 + 设备透传</div>
+            <details class="note" style="margin-top:3px"><summary style="cursor:pointer;color:var(--muted)">供源池说明（点开）</summary><ol style="margin:6px 0 0 20px;padding:0"><li style="margin:3px 0">只管「哪里能播」，绝不污染收藏库。</li><li style="margin:3px 0">线路缓存保留 30 天，失效自动自愈：同服换节点→跨服秒切→全失实时重查→静默修缓存。</li><li style="margin:3px 0">带防狂扫熔断与设备透传。</li></ol></details>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
             <select id="pvStreamMode" class="sel" onchange="saveProviderSettings()" title="播放传输：智能=按客户端来源判定，局域网代理、外网302，Tailscale按设备在场分在家/外地">
@@ -1655,14 +1743,32 @@ button.pvst-loading{opacity:.65;pointer-events:none}
         <div id="providerList" class="note">加载中…</div>
       </div>
 
+      <div class="note" style="font-weight:700;color:var(--text2);margin:18px 2px 8px">④ 播放出口</div>
+      <div class="bento-2">
+        <div class="card">
+          <h2>Vidora 播放器挂载指南（虚拟服地址）</h2>
+          <div class="note" id="mountInfo">加载中…</div>
+          <div class="note" id="vmsHint" style="margin-top:10px"></div>
+        </div>
+        <div class="card">
+          <h2>TMDB 自动刮削补全</h2>
+          <div class="note" style="margin-bottom:10px" id="tmdbStatus">加载中…</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <input class="search" id="tmdbKey" type="password" placeholder="输入 TMDB 接口密钥（保存后不回显明文）" style="flex:1;min-width:190px">
+            <button class="btn ghost" onclick="saveTmdbKey()">保存密钥</button>
+            <button class="btn" id="enrichBtn" onclick="runTmdbEnrich()">立即补全</button>
+          </div>
+          <div class="note" id="tmdbMissingInfo" style="margin-top:10px">未补全：加载中…</div>
+        </div>
+      </div>
       <div class="note" style="font-weight:700;color:var(--text2);margin:18px 2px 8px">⑤ 封面风格</div>
       <div class="card" id="coverStyleCard">
         <div style="display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:6px">
           <div style="flex:1;min-width:280px">
             <h2 style="margin:0">封面风格（自研） <span class="note" id="coverStyleBadge" style="font-weight:400;margin-left:6px">一级月洞风 · 二级月洞风</span></h2>
-            <div class="note" style="margin-top:3px">一级位置封面恒横版 1600×900，二级位置恒竖版 900×1350；二级升主后按一级横版显示、退回二级按竖版显示，层级跟当前位置走。均为自研生成，月洞风为拱龛海报加竖排标题，叠影风为三海报叠放。素材只取作品海报、不混子片单封面；三模式各自样本独立渲染，模式专属上传封面仍优先。切换保存后播放器刷新即换图。</div>
+            <details class="note" style="margin-top:3px"><summary style="cursor:pointer;color:var(--muted)">封面风格说明（点开）</summary><ol style="margin:6px 0 0 20px;padding:0"><li style="margin:3px 0">一级位置封面恒横版 1600×900，二级位置恒竖版 900×1350。</li><li style="margin:3px 0">二级升主后按一级横版显示，退回二级按竖版显示，层级跟当前位置走。</li><li style="margin:3px 0">均为自研生成：月洞风为拱龛海报加竖排标题，叠影风为三海报叠放。</li><li style="margin:3px 0">素材只取作品海报，不混子片单封面。</li><li style="margin:3px 0">三模式各自样本独立渲染，模式专属上传封面仍优先。</li><li style="margin:3px 0">切换保存后播放器刷新即换图。</li></ol></details>
           </div>
-          <button class="btn sm" id="coverStyleSaveBtn" style="flex:none" onclick="saveCoverStyle()">保存封面风格</button>
+          <button class="btn sm" id="coverStyleSaveBtn" style="flex:none;width:132px;justify-content:center;text-align:center" onclick="saveCoverStyle()">保存封面风格</button>
         </div>
         <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:10px">
           <label class="note" style="display:flex;align-items:center;gap:6px">一级封面
@@ -1755,17 +1861,17 @@ button.pvst-loading{opacity:.65;pointer-events:none}
         <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:6px">
           <div>
             <h2 style="margin:0">配置总览与更换 <span class="note" id="runtimeCfgBadge" style="font-weight:400;margin-left:6px"></span></h2>
-            <div class="note" style="margin-top:3px">以后要换的配置都在这里：代理、MP / Emby 地址与密钥、同步间隔、挂载身份。页面覆盖优先于环境变量，保存即时生效（worker 约 30 秒内跟上）；密钥只显示已配置、永不回显明文，留空保存不改。</div>
+            <div class="note" style="margin-top:3px">以后要换的配置都在这里：代理、MP / Emby 地址与密钥、同步间隔、挂载身份。页面覆盖优先于环境变量。</div>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <button class="btn ghost sm" onclick="clearRuntimeOverrides()">恢复全部环境变量</button>
-            <button class="btn sm" id="runtimeCfgSaveBtn" onclick="saveRuntimeConfig()">保存配置</button>
+            <span id="runtimeCfgDirty" role="status"></span><button class="btn sm" id="runtimeCfgSaveBtn" onclick="saveRuntimeConfig()">保存配置</button>
           </div>
         </div>
         <div id="runtimeCfgBody" class="note">加载中…</div>
       </div>
       <div class="card">
-        <h2>防灾自动备份与快照管理（真全量 + 便携 JSONL）</h2>
+        <h2>防灾自动备份与快照管理（真全量 + 便携备份文件）</h2>
         <div class="bk-cols"><div class="bk-mod"><div class="bk-mod-head"><span class="bk-head-l"><svg class="fold-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>快照列表</span><span class="bk-count" id="bkFileCount"></span></div>
         <div id="bkFiles"></div>
         </div><div class="bk-mod"><div class="bk-mod-head"><span class="bk-head-l"><svg class="fold-chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>备份设置与目的地</span></div>
@@ -1787,7 +1893,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
         <div id="bkDests"></div>
         <div style="display:flex;gap:8px;margin:8px 0">
           <button class="btn ghost sm" onclick="addBkDest('local')">＋本地目录</button>
-          <button class="btn ghost sm" onclick="addBkDest('webdav')">＋网盘 WebDAV</button>
+          <button class="btn ghost sm" onclick="addBkDest('webdav')">＋网盘备份</button>
           <button class="btn sm" id="bkDestSaveBtn" onclick="saveBkDests()">保存目的地</button>
         </div>
         </div></div>
@@ -1871,8 +1977,104 @@ button.pvst-loading{opacity:.65;pointer-events:none}
     <section id="tab-guide" style="display:none">
       <div class="bar-header">
         <div>
-          <h2 class="page-title">Virtual Library v2.4.44 设计理念、终极效果与规则图解</h2>
+          <h2 class="page-title">Virtual Library v2.6.3 设计理念、终极效果与规则图解</h2>
           <div class="page-sub">全站三态视角（常规/全库/午夜）· 8 大一级形态 + 港台/年代/全画质切片 · 智能片单推荐与参数引擎 · 独立评分中心 · 30 天缓存四级自愈</div>
+        </div>
+      </div>
+
+
+      <div class="card" id="guideLibraryStatus">
+        <h2>入库状态与收藏规则（2026-12-23 定稿）</h2>
+        <div class="note" style="margin-bottom:12px">判断顺序固定：<b>先看基本盘有没有资源，再看 VL 有没有记账记录</b>。收藏只是记账来源之一，<b>不以是否收藏决定未入库颜色</b>；源池能不能播是另一件事，也不改变颜色。</div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px">
+          <div style="padding:14px;border:1px solid var(--border);border-radius:14px;background:rgba(255,255,255,.025)">
+            <div style="font-size:15px;font-weight:800;margin-bottom:8px">1. 已入库</div>
+            <div class="note"><b>定义：</b>基本盘已有这部作品的资源（<code>owned</code>）。</div>
+            <div class="note" style="margin-top:6px"><b>标注：</b>海报不贴「已入库」；详情显示绿色「已入库」。</div>
+            <div class="note" style="margin-top:6px"><b>计数：</b>计入 VL 总数。VL 总数 = 已入库（基本盘）+ VL 未入库；普通未入库不计。</div>
+          </div>
+          <div style="padding:14px;border:1px solid rgba(217,119,6,.55);border-radius:14px;background:rgba(217,119,6,.08)">
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><span class="mt unlib-badge intent">未入库</span><b>2. VL 未入库</b></div>
+            <div class="note"><b>定义：</b>VL 已有记账记录、<b>计入 VL 总数</b>，但基本盘还没有资源。真收藏另显「藏」、想看另显「想看」；没收藏也可以是橙色。</div>
+            <div class="note" style="margin-top:6px"><b>记账来源：</b>收藏、想看、看过（含看完后自动取消想看/收藏、取消收藏后记录保留）、个人评分、订阅、外部导入片单、手动加入、Trakt 同步等；只要形成 VL 记账记录就算。</div>
+            <div class="note" style="margin-top:6px"><b>标注：</b>全局统一<b>橙色</b>「未入库」。</div>
+            <div class="note" style="margin-top:6px"><b>计数：</b>已进 VL 记账，计入 VL 总数。</div>
+          </div>
+          <div style="padding:14px;border:1px solid rgba(148,163,184,.45);border-radius:14px;background:rgba(100,116,139,.10)">
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px"><span class="mt unlib-badge">未入库</span><b>3. 普通未入库</b></div>
+            <div class="note"><b>定义：</b>不在 VL 库、没有 VL 记账记录，基本盘也没有资源，仅临时显示。</div>
+            <div class="note" style="margin-top:6px"><b>标注：</b>全局统一<b>蓝灰色</b>「未入库」，不显示「藏」/「想看」。</div>
+            <div class="note" style="margin-top:6px"><b>计数：</b><b>不计入 VL 总数</b>。典型来源：人物全部作品里的库外作品、外部搜索/推荐中尚未加入 VL 的作品。点收藏、加入、订阅、评分、导入片单等形成记账后，转橙色 VL 未入库。</div>
+          </div>
+        </div>
+
+        <h3 style="margin:18px 0 10px">状态流程图解</h3>
+        <div style="display:flex;align-items:stretch;gap:8px;flex-wrap:wrap">
+          <div style="flex:1;min-width:150px;padding:12px;border:1px solid var(--border);border-radius:12px"><b>普通未入库</b><div class="note" style="margin-top:5px">蓝灰「未入库」<br>人物库外/外部未加入<br>只显示，不进 VL、不计数</div></div>
+          <div style="align-self:center;color:var(--muted);font-weight:800">— 收藏/想看/看过/评分/订阅/导入/手动/Trakt 建记账 →</div>
+          <div style="flex:1;min-width:150px;padding:12px;border:1px solid rgba(217,119,6,.55);border-radius:12px"><b>VL 未入库</b><div class="note" style="margin-top:5px">橙色「未入库」<br>已记账、计入 VL 总数<br>「藏」/「想看」按实际状态另标</div></div>
+          <div style="align-self:center;color:var(--muted);font-weight:800">— 资源进基本盘 →</div>
+          <div style="flex:1;min-width:150px;padding:12px;border:1px solid rgba(52,211,153,.45);border-radius:12px"><b>已入库</b><div class="note" style="margin-top:5px">海报不贴未入库<br>记账保留；真收藏仍显示「藏」</div></div>
+        </div>
+        <div class="note" style="margin-top:10px;line-height:1.9">
+          1. <b>取消收藏：</b>「藏」/「想看」消失，但记账记录保留、仍计入 VL 总数，基本盘没资源时<b>仍是橙色 VL 未入库，不变蓝灰</b>；不等于删除作品，手动删除进墓碑才移出。<br>
+          2. <b>看过/看完：</b>看过本身形成记账并计入总数；真收藏看完不自动取消，想看看完后自动取消也不影响记账。基本盘没资源仍橙色 VL 未入库，已入库仍已入库。<br>
+          3. <b>个人评分：</b>评分本身形成/保留记账并计入总数；评分 ≥8 自动真收藏（手动取消过的不强行加回）。基本盘没资源显示橙色 VL 未入库。<br>
+          4. <b>源池有资源可播：</b>只代表其他服能播，基本盘没有仍是 VL 未入库，详情另贴「源池有资源可播」；源池全无/未探测也一样，不换颜色。<br>
+          5. <b>计入 VL 总数清单：</b>已入库（基本盘）、收藏、想看、看过（含自动取消后记录保留）、个人评分、订阅、外部导入片单、手动加入、Trakt 同步等已形成记账的作品；普通未入库不在总数内。<br>
+          6. <b>手动删除：</b>进墓碑并阻止同步自动加回；取消收藏不会进墓碑。
+        </div>
+
+        <h3 style="margin:18px 0 10px">全局标注统一</h3>
+        <div class="note" style="line-height:1.9">
+          1. 片库、人物全部作品、订阅中心、待观看/观看中、详情、缺源中心，全部只用上面两种未入库颜色：橙色 = VL 已记账计总数、基本盘没资源；蓝灰 = 不在 VL 库、不计总数。<br>
+          2. 海报不加电影/电视剧角标，类型写进海报下方年份行（如「2026 · 电影」「2026 · 电视剧 · 10集」）；左上角只放已看绿色圆圈白对勾。例外：待观看/观看中不存在已看完，不贴已看绿勾、保留紫色「电影」标左上角（电视剧不标）。<br>
+          3. 公众评分在海报右上角，个人评分爱心紧贴公众评分正下方；已看绿色圆圈白对勾在海报左上角，只给真看完：有新集、没看完、等待更新都不标已看。片库、人物全部作品、订阅中心、待观看/观看中、看板与横幅全部统一，队列卡不再缺评分（右上角有状态标时评分列下移避让）。<br>
+          4. 收藏爱心为原尺寸 3/4，只在指针悬停海报时出现在右下角：白色空心=未收藏，白色实心=已收藏，再点取消；不联动 MP、不自动加订阅。<br>
+          5. 收藏逻辑：播放器（Vidora/Emby）点收藏 =「想看」，未开看进待观看、有进度进观看中，不算真收藏；VL 里再点爱心升级真收藏显绿色「藏」进影视收藏，再点取消。未入库颜色不看收藏：VL 已记账（收藏/想看/看过/评分/订阅/外部片单/手动/Trakt 等）且基本盘没资源 = 橙色 VL 未入库；不在 VL 库、不计总数 = 蓝灰普通未入库。<br>
+          6. 海报全局不加「待观看」「观看中」标（进对应队列页本身即状态）；已收藏统一显绿色「藏」，含观看中/待观看队列与订阅中心。<br>
+          7. 标注大小全局统一：全部文字标注同尺寸（11px 字、2×8 内边距、胶囊圆角），未入库/藏/重刷/评分/置顶等只分颜色与位置；海报墙、详情、横幅全局不加画质标（4K 等），画质只保留筛选/排序与分集、线路资源信息。<br>
+        </div>
+      </div>
+
+
+      <div class="card" id="guideMidnightClassify">
+        <h2>午夜剧场详细归类规则与过程图解（2026-12-24 定稿）</h2>
+        <div class="note" style="margin-bottom:12px">核心原则：<b>不按服一刀切</b>。Porn 服、成人库名只是弱信号；按作品自身证据分强 / 中 / 弱三级。分类与审核分开记两轴：<code>classification_state</code>（normal / midnight）+ <code>review_status</code>（confirmed / pending），证据存 <code>classification_evidence</code>，待审核不塞进主分类。</div>
+        <h3 style="margin:14px 0 10px">归类过程图解</h3>
+        <div style="display:flex;align-items:stretch;gap:8px;flex-wrap:wrap">
+          <div style="flex:1;min-width:150px;padding:12px;border:1px solid var(--border);border-radius:12px"><b>① 收集证据</b><div class="note" style="margin-top:5px">体裁 · 标签<br>官方分级 · 源库名<br>服名 · 策展标记</div></div>
+          <div style="align-self:center;color:var(--muted);font-weight:800">→</div>
+          <div style="flex:1;min-width:150px;padding:12px;border:1px solid rgba(244,114,182,.55);border-radius:12px;background:rgba(244,114,182,.07)"><b>② 先查手动锁</b><div class="note" style="margin-top:5px">单部手动锁最高优先<br>系统只记建议、不覆盖<br>批量/自动锁可被强中信号纠正</div></div>
+          <div style="align-self:center;color:var(--muted);font-weight:800">→</div>
+          <div style="flex:1;min-width:170px;padding:12px;border:1px solid rgba(167,139,250,.55);border-radius:12px"><b>③ 信号分级判定</b><div class="note" style="margin-top:5px">强信号 → 午夜 confirmed<br>中信号 → 午夜 confirmed<br>只有弱信号 → 待审核 pending<br>无信号 → 常规 confirmed</div></div>
+          <div style="align-self:center;color:var(--muted);font-weight:800">→</div>
+          <div style="flex:1;min-width:150px;padding:12px;border:1px solid rgba(52,211,153,.45);border-radius:12px"><b>④ 落位与可见性</b><div class="note" style="margin-top:5px">午夜只进午夜/全库<br>待审核只在午夜模式出现<br>常规模式不露出低置信作品</div></div>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin-top:14px">
+          <div style="padding:14px;border:1px solid rgba(244,114,182,.6);border-radius:14px;background:rgba(244,114,182,.08)">
+            <div style="font-size:15px;font-weight:800;margin-bottom:8px">强信号 → 直接午夜</div>
+            <div class="note" style="line-height:1.9">1. 策展午夜库（午夜剧场/午夜精选/专区等明确策展库名）<br>2. 露点/裸露标签（nudity / nude）<br>3. 人工策展标记（is_erotic / nude_curated / source_midnight）<br><b>结果：</b>midnight / confirmed，置信 0.95</div>
+          </div>
+          <div style="padding:14px;border:1px solid rgba(167,139,250,.55);border-radius:14px;background:rgba(167,139,250,.07)">
+            <div style="font-size:15px;font-weight:800;margin-bottom:8px">中信号 → 直接午夜</div>
+            <div class="note" style="line-height:1.9">1. 明确体裁：里番 / hentai / 色情 / porn / softcore<br>2. 情色体裁 + 成人分级<b>双命中</b>（如情色/伦理 + NC-17、X、R18、R21、CAT III、三级、裸 18/18+）<br><b>结果：</b>midnight / confirmed，置信 0.8</div>
+          </div>
+          <div style="padding:14px;border:1px solid rgba(245,185,66,.55);border-radius:14px;background:rgba(245,185,66,.07)">
+            <div style="font-size:15px;font-weight:800;margin-bottom:8px">弱信号 → 只进待审核</div>
+            <div class="note" style="line-height:1.9">1. 单独情色体裁或情色标签<br>2. 单独成人分级（如裸 III）<br>3. 通用成人库名、服名含 Porn/成人<br><b>结果：</b>normal / pending，置信 0.45；不自动午夜、不进常规，等哥哥在午夜模式「待审核」手动归常规或归午夜</div>
+          </div>
+          <div style="padding:14px;border:1px solid rgba(52,211,153,.45);border-radius:14px;background:rgba(52,211,153,.06)">
+            <div style="font-size:15px;font-weight:800;margin-bottom:8px">无信号 → 常规</div>
+            <div class="note" style="line-height:1.9">没有上述证据，按类型/体裁/地区归华语、日韩、欧美、国漫等常规分类。<br>普通分级不触发：如 CA-18+ 是加拿大普通电视剧分级，不算成人分级。<br><b>结果：</b>normal / confirmed，置信 0.9</div>
+          </div>
+        </div>
+        <div class="note" style="margin-top:12px;line-height:1.9">
+          1. <b>手动锁定优先序：</b>单部手动锁（最高，系统永不覆盖）&gt; 批量手动锁 / 自动锁（可被强、中信号纠正）&gt; 系统自动判定。手动改分类后记单部手动锁，不再进待审核。<br>
+          2. <b>存量保护：</b>已确认午夜的作品，一次弱/无信号评估不自动翻回常规，防翻转洪水；移出午夜靠哥哥单部手动改。<br>
+          3. <b>待审核可见性：</b>只在午夜模式显示，进主映射默认平铺，无待审核资源自动隐藏；全库可见，常规模式不露出。<br>
+          4. <b>典型例子：</b>《灵笼》只有裸 III 分级 = 弱信号，不该混午夜，已移回国漫并手动锁定；港产三级片有情色体裁+分级双命中 = 中信号，留午夜；Porn 服里的普通作品只有服名信号 = 弱信号待审核，不整服进午夜。<br>
+          5. <b>午夜内部再分：</b>午夜剧场内按地区二次分类，并分艺术情色 / 感官三级两档；这一步只决定午夜内部位置，不改变是否进午夜的判定。
         </div>
       </div>
 
@@ -1897,7 +2099,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
           <div class="v-card">
             <div class="v-num">VISION 04 · 绝对掌控与防灾</div>
             <h3>随时可定制、可迁移、可复活</h3>
-            <p>Vidora 首页显示哪些库、什么顺序、客厅一键隐藏午夜均可自由定制；海报离线缓存在 NAS；每天自动生成人类可读的便携 JSONL 快照，搭配三级墓碑防回流，换新 NAS 也能 1 分钟完整复活。</p>
+            <p>Vidora 首页显示哪些库、什么顺序、客厅一键隐藏午夜均可自由定制；海报离线缓存在 NAS；每天自动生成人类可读的便携备份文件 快照，搭配三级墓碑防回流，换新 NAS 也能 1 分钟完整复活。</p>
           </div>
         </div>
       </div>
@@ -2084,7 +2286,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
       </div>
 
       <div class="card">
-        <h2>五、核心机制与设计规则速查表（v2.4.44）</h2>
+        <h2>五、核心机制与设计规则速查表（v2.6.3）</h2>
         <div style="overflow-x:auto">
           <table class="g-table">
             <thead>
@@ -2099,7 +2301,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
               <tr>
                 <td><span class="g-pill">待观看 · 观看中</span></td>
                 <td><b>行动队列动态有进有出</b></td>
-                <td>订阅 / 收藏 / Trakt 想看 / 手动追踪且未开看的作品自动进「待观看」（常规库隐藏），按源池聚合识别有无资源（TMDB ID 精确匹配）；一开看转「观看中」（常规库不隐藏），剧集下一集按<b>最高已看集 + 1</b>推进。<b>收藏二段进化（方案 A）</b>：收藏始终作用于整部作品（非单集），未看时点红心仅作「想看」进待观看，<b>真正看完后自动清除临时想看红心</b>；看完之后再次点红心则记为「真爱收藏」永久保留并进入 Vidora「我的收藏」。</td>
+                <td>订阅 / 收藏 / Trakt 想看 / 手动追踪且未开看的作品自动进「待观看」（常规库隐藏），按源池聚合识别有无资源（TMDB ID 精确匹配）；一开看转「观看中」（常规库不隐藏），剧集下一集按<b>最高已看集 + 1</b>推进。<b>收藏口径</b>：播放器点收藏 = 想看（未开看进待观看、有进度进观看中），VL 里再点爱心才升级真收藏显「藏」，真收藏看完不自动取消；Trakt 想看只进待观看、不等于真收藏。未入库颜色按记账判定：已进 VL 记账计总数、基本盘没资源显橙色「未入库」，不在 VL 库显蓝灰「未入库」。</td>
               </tr>
               <tr>
                 <td><span class="g-pill gold">评分中心 · 百看不厌</span></td>
@@ -2139,7 +2341,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
               <tr>
                 <td><span class="g-pill green">安全与防灾</span></td>
                 <td><b>三层解耦 + 零密钥全状态快照</b></td>
-                <td>永久资产层只增不减，仅手动删除进墓碑回收站；海报本地离线持久化 + TMDB 实时兜底补图；每日便携 JSONL 快照覆盖作品、片单顺序、智能片单、影人收藏、映射与供源非密钥配置，严格 0 密钥泄露；Emby 内网免密挂载严禁转发公网。</td>
+                <td>永久资产层只增不减，仅手动删除进墓碑回收站；海报本地离线持久化 + TMDB 实时兜底补图；每日便携备份文件 快照覆盖作品、片单顺序、智能片单、影人收藏、映射与供源非密钥配置，严格 0 密钥泄露；Emby 内网免密挂载严禁转发公网。</td>
               </tr>
             </tbody>
           </table>
@@ -2170,7 +2372,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
         <div class="g-box">
           <h3>挂载信息与安全红线</h3>
           <ul>
-            <li><b>服务器地址</b>：三档各一个——常规 <code>http://100.64.0.10:18097/regular</code>、全库 <code>http://100.64.0.10:18097/full</code>、午夜 <code>http://100.64.0.10:18097/midnight</code>（局域网把主机换成本机局域网地址）；旧地址 <code>http://100.64.0.10:18097</code> 继续可用、跟随映射模式。</li>
+            <li><b>服务器地址</b>：三档各一个——常规 <code>http://100.64.0.10:18097/常规</code>、全库 <code>http://100.64.0.10:18097/全库</code>、午夜 <code>http://100.64.0.10:18097/午夜</code>（局域网把主机换成本机局域网地址）；旧地址 <code>http://100.64.0.10:18097</code> 继续可用、跟随映射模式。</li>
             <li><b>登录账号</b>：用户名严格校验 <code>TheOne</code>（不区分大小写，错误用户名返回 401），内网密码留空，<b>严禁直接暴露到公网</b>。</li>
             <li><b>只增不减铁律</b>：外部取消收藏、删片、关服永不自动删库；任何时候不删除历史冷备。</li>
           </ul>
@@ -2204,7 +2406,8 @@ const REGION_CATS=['大陆','港台','欧美','韩国','日本','东南亚','其
 function catOptions(top,cur){return (TOP_CATS[top]||CATS).map(c=>`<option value="${c}" ${c===cur?'selected':''}>${c}</option>`).join('');}
 function onCatTopChange(){const top=document.getElementById('catTopSel').value;document.getElementById('catSel').innerHTML=catOptions(top,'');}
 const TOP_GROUPS=['电影','电视剧','动漫','综艺','纪录片','演唱会','儿童片','午夜剧场'];
-const state={tab:'library',category:'',subGroup:'',region:'',decade:'',midnightTier:'',midnightRegion:'',only4k:false,qualityTier:'',onlyAnim:false,excludeAnim:false,minRating:0,smartPlaylistId:'',smartPlaylistName:'',personalTag:'',midnightFilter:'all',viewMode:'all',midnightMode:false,collectionId:'',collectionName:'',personName:'',sortOrder:'desc',hideAdult:false,histHideAdult:false,histPage:1,rateMode:'unrated',rateTier:'all',rateScore:0,ratePage:1,rateSummary:null,batchMode:false,selected:new Set(),collections:[],favPersons:[],page:1,dash:null,syncPoll:null,closedGroups:{special:true},subsFilter:'all',subsQuery:'',subsItems:[],wqFilter:'all',heroPool:[],heroIdx:0};
+const VL_PAGE_VERSION='2.6.3'; /* v2.5.91 页面版本：与 dashboard 版本不一致说明吃到旧缓存页，自动刷新一次自愈（防个人评分等新节点看不到） */
+const state={tab:'library',category:'',subGroup:'',region:'',decade:'',midnightTier:'',midnightRegion:'',only4k:false,qualityTier:'',onlyAnim:false,excludeAnim:false,minRating:0,smartPlaylistId:'',smartPlaylistName:'',personalTag:'',midnightFilter:'all',viewMode:'normal',midnightMode:false,collectionId:'',collectionName:'',personName:'',sortOrder:'desc',hideAdult:true,histHideAdult:false,histPage:1,rateMode:'unrated',rateTier:'all',rateScore:0,ratePage:1,rateSummary:null,batchMode:false,selected:new Set(),collections:[],favPersons:[],page:1,dash:null,syncPoll:null,closedGroups:{special:true},subsFilter:'all',subsQuery:'',subsItems:[],wqFilter:'all',heroPool:[],heroIdx:0};
 function currentAdultMode(){return state.viewMode==='midnight'?'only':(state.viewMode==='all'?'all':'exclude');}
 /* Web 三档与播放器模式双向同步（v2.3.79）：常规=客厅安全、全库=共存、午夜=纯午夜，切换即保存 */
 const VIEW_TO_PLAYER_MODE={normal:'living_room',all:'normal',midnight:'midnight_only'};
@@ -2216,7 +2419,7 @@ function syncPlayerModeFromView(){
   _vmMidnightMode=pm;
   const sel=document.getElementById('vmMidnightMode');if(sel)sel.value=pm;
   _modeSyncChain=_modeSyncChain.then(async()=>{
-    const d=await api('/api/v1/settings/emby-views',{method:'POST',body:JSON.stringify({midnight_mode:pm,adult_mode:adult})});
+    const d=await api('/api/v1/settings/emby-views',{method:'POST',keepCache:true,body:JSON.stringify({midnight_mode:pm,adult_mode:adult})});
     if(d&&d.midnight_mode===pm){_vmMidnightMode=pm;const el=document.getElementById('vmMidnightMode');if(el)el.value=pm;}
     return d;
   }).catch(e=>{throw e;});
@@ -2243,7 +2446,7 @@ function restoreRoute(){
   try{snap=JSON.parse(sessionStorage.getItem('vl_route_v1')||'null');}catch(_){}
   if(!snap||!snap.state||!ROUTE_TABS.includes(snap.state.tab))return false;
   ROUTE_STATE_FIELDS.forEach(k=>{if(k in snap.state)state[k]=snap.state[k];});
-  if(!['normal','all','midnight'].includes(state.viewMode))state.viewMode='all';
+  if(!['normal','all','midnight'].includes(state.viewMode))state.viewMode='normal';
   state.midnightMode=(state.viewMode==='midnight');
   state.hideAdult=(state.viewMode==='normal');
   ['page','histPage','ratePage'].forEach(k=>{state[k]=Math.max(1,parseInt(state[k],10)||1);});
@@ -2330,28 +2533,134 @@ const fmt=n=>(n??0).toLocaleString('zh-CN');
 const fmtSize=b=>!b?'—':b>1e9?(b/1073741824).toFixed(2)+' GB':b>1e6?(b/1048576).toFixed(1)+' MB':(b/1024).toFixed(0)+' KB';
 const esc=s=>String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 /* onclick 单引号参数专用转义（v2.5.23）：esc 的 &#39; 会被浏览器在属性层解码回 ' 击穿 JS 字符串；escJs 先 JS 转义反斜杠与单引号，再 HTML 转义（不碰单引号） */
-const escJs=s=>String(s||'').replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const escJs=s=>String(s||'').replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/\r/g,'\\r').replace(/\n/g,'\\n').replace(/[\u2028\u2029]/g,c=>c==='\u2028'?'\\u2028':'\\u2029').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+/* v2.5.84 已看绿圆白勾统一标记（列表/人物/详情共用） */
+/* v2.5.97 哥哥定：有新集不标已看、没看完不标。绿勾只给真看完（is_finished/bucket=finished）；
+   观看中/待观看/等待更新/有新集一律不贴。无 watch 信息的旧表面才回落 is_played。 */
+const showPlayedTick=o=>{
+  if(!o)return false;
+  if(o.is_finished!==undefined&&o.is_finished!==null)return !!o.is_finished;
+  const w=o.watch;
+  if(w)return !!w.is_finished||(w.bucket==='finished'&&!w.has_new);
+  if(o.watch_bucket)return o.watch_bucket==='finished';
+  if(o.has_new||o.watch_group==='new')return false;
+  const pct=o.progress_pct||0;if(pct>0&&pct<100)return false;
+  return !!o.is_played;
+};
+const playedTickHtml=cls=>'<span class="played-tick'+(cls?' '+cls:'')+'" title="已观看" aria-label="已观看"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span>';
+
+/* v2.5.96 全局统一：海报不加类型角标，电影/电视剧写进年份行；左上角已看绿勾，右上角评分列 */
+const ratingHeartHtml='<svg class="heart-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>'; /* v2.5.93 个人评分爱心换正：对称 SVG，不用心形字形（字体渲染歪） */
+const _heartSvg='<svg viewBox="0 0 24 24"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>';
+const mediaTypeLabel=mt=>mt==='movie'?'电影':mt==='tv'?'电视剧':'';
+const yearTypeLine=(year,mt,ep)=>[year||'',mediaTypeLabel(mt),(mt==='tv'&&ep)?ep+'集':''].filter(Boolean).join(' · ');
+/* v2.5.91 未入库统一入口：inVl（VL 已记账、计入总数）决定橙/蓝灰，是否收藏不决定颜色；cls 只决定位置与尺寸。 */
+const unlibBadgeHtml=(inVl,cls,title,id)=>'<span class="'+(cls||'mt')+' unlib-badge'+(inVl?' intent':'')+'"'+(id?' data-work-id="'+esc(id)+'"':'')+(title?' title="'+esc(title)+'"':'')+'>未入库</span>';
+/* v2.5.96 评分全局统一：右上角公众评分、个人评分紧贴正下方；已看绿勾单独放左上角。
+   topOffset 用于订阅/队列卡右上角已有状态标时评分列下移避让。 */
+const scoreBadgeHtml=(rating,personalRating,topOffset)=>{
+  if(!rating&&!personalRating)return '';
+  const top=rating?'<span class="score-badge">★ '+Number(rating).toFixed(1)+'</span>':'';
+  const mine=personalRating?'<span class="mt myr" title="我的个人评分">'+ratingHeartHtml+personalRating+'</span>':'';
+  return '<span class="score-wrap"'+(topOffset?' style="top:'+topOffset+'px"':'')+'>'+top+mine+'</span>';
+};
+/* v2.5.90 哥哥定：全局不加待观看/观看中标（队列页本身即状态），入口保留统一返回空 */
+const watchBadgeHtml=(bucket,cls)=>'';
+/* v2.5.90 收藏逻辑：播放器收藏=想看 want（待观看/有进度观看中），VL 再点=真收藏 loved（藏） */
+const lovedFav=o=>!!(o&&o.is_favorite&&o.favorite_intent!=='want');
+const wantFav=o=>!!(o&&o.is_favorite&&o.favorite_intent==='want');
+function favHeartHtml(id,title,isFav,cls){
+  if(!id)return '';
+  return '<button type="button" class="fav-heart'+(isFav?' on':'')+(cls?' '+cls:'')+'" data-work-id="'+esc(id)+'" data-fav="'+(isFav?'1':'0')+'" title="'+(isFav?'已收藏 · 点击取消':'加入收藏')+'" aria-label="'+(isFav?'取消收藏':'加入收藏')+'：'+esc(title||'')+'" aria-pressed="'+(isFav?'true':'false')+'" onclick="event.stopPropagation();toggleFavHeart(this)">'+_heartSvg+'</button>';
+}
+function _syncFavHearts(id,fav){
+  document.querySelectorAll('.fav-heart[data-work-id="'+id+'"],.person-heart[data-work-id="'+id+'"]').forEach(b=>{
+    b.dataset.fav=fav?'1':'0';b.classList.toggle('on',fav);
+    b.title=fav?'已收藏 · 点击取消':'加入收藏';b.setAttribute('aria-pressed',fav?'true':'false');
+  });
+  /* v2.5.91 取消收藏记账仍在、仍计总数，未入库徽标保持橙色，不随收藏翻色 */
+  document.querySelectorAll('.fav-heart[data-work-id="'+id+'"]').forEach(h=>{
+    const thumb=h.closest('.subs-thumb');if(!thumb)return;
+    let box=thumb.querySelector('.subs-bottom-tags'),t=thumb.querySelector('.subs-fav-badge');
+    if(fav&&!t){if(!box){box=document.createElement('div');box.className='subs-bottom-tags';thumb.appendChild(box);}
+      t=document.createElement('span');t.className='subs-fav-badge';t.dataset.workId=id;t.textContent='藏';box.appendChild(t);}
+    else if(!fav&&t)t.remove();
+    if(fav){const wb=thumb.querySelector('.subs-fav-badge.want');if(wb)wb.remove();}});
+  document.querySelectorAll('.poster').forEach(card=>{
+    if(!(card.getAttribute('onclick')||'').includes("'"+id+"'"))return;
+    const tags=card.querySelector('.poster-bottom-tags');
+    if(tags){let t=tags.querySelector('.mt.fav');
+      if(fav&&!t){t=document.createElement('span');t.className='mt fav';t.textContent='藏';tags.appendChild(t);}
+      else if(!fav&&t)t.remove();}
+  });
+  const fb=document.getElementById('detailFavBtn');
+  if(fb&&_detailWork&&_detailWork.work_id===id){_detailWork.is_favorite=fav;
+    fb.textContent=fav?'★ 已收藏':'☆ 加入收藏';fb.className='btn '+(fav?'':'ghost')+' sm';
+    fb.setAttribute('onclick',"toggleFav('"+id+"',"+(!fav)+")");}
+  const row=document.getElementById('rrow_'+id);
+  if(row)row.querySelectorAll('button').forEach(b=>{if(/收藏/.test(b.textContent)&&/★|收藏$/.test(b.textContent.trim())){
+    b.textContent=fav?'★ 收藏':'收藏';b.className='btn '+(fav?'':'ghost')+' sm';
+    b.setAttribute('onclick',"doQuickFavorite('"+id+"',"+(fav?'false':'true')+")");}});
+  (state.subsItems||[]).forEach(x=>{if(x.work_id===id)x.is_favorite=fav;});
+  (state.heroPool||[]).forEach(x=>{if(x.work_id===id)x.is_favorite=fav;});
+}
+async function toggleFavHeart(btn){
+  if(btn.disabled)return;
+  const id=btn.dataset.workId,next=btn.dataset.fav!=='1';
+  btn.disabled=true;
+  try{
+    const r=await api('/api/v1/works/'+id+'/favorite',{method:'POST',body:JSON.stringify({value:next})});
+    const fav=!!r.is_favorite&&r.favorite_intent!=='want';
+    _syncFavHearts(id,fav);
+    applyLocalCountDelta({favorites:(fav?1:0)-(next?0:1)});
+    toast(fav?'已加入真收藏':'已取消收藏');
+  }catch(e){toast((next?'收藏':'取消收藏')+'失败：'+e.message);}
+  btn.disabled=false;
+}
+/* URL 协议白名单（审计 P0-2）：只放行 http/https、站内相对路径与 data:image；javascript:/data:text/html/协议相对 // 一律丢弃，返回值已 HTML 转义可直接进 href/src 属性 */
+const safeUrl=u=>{const t=String(u||'').trim();if(!t)return '';if(/^https?:\/\//i.test(t))return esc(t);if(/^\/(?![\/\\])/.test(t)||/^\.\.?\//.test(t)||/^#/.test(t))return esc(t);if(/^data:image\/(png|jpe?g|gif|webp);base64,/i.test(t))return esc(t);return '';};
+/* 登录/切换用户清客户端缓存（审计 P0-3/P1-2）：路由状态、源统计 HTML 缓存、内存 API 缓存不串用户 */
+function clearVlClientCaches(){try{sessionStorage.removeItem('vl_route_v1');}catch(_){}
+  try{Object.keys(localStorage).filter(k=>k.startsWith('vlPvStatsCache:')).forEach(k=>localStorage.removeItem(k));}catch(_){}
+  try{_apiCache.clear();_apiInflight.clear();}catch(_){}}
+function _pvCacheUser(){try{return String((_me&&(_me.user_id||_me.id||_me.username))||'');}catch(_){return '';}}
+/* 回放本地缓存 HTML 前净化：剥危险标签、on* 事件属性与非白名单协议 URL（审计 P0-3） */
+function sanitizeCachedHtml(html){try{const doc=new DOMParser().parseFromString(String(html||''),'text/html');
+  doc.querySelectorAll('script,iframe,object,embed,form,link,meta,base,svg,math').forEach(e=>e.remove());
+  doc.querySelectorAll('*').forEach(e=>{[...e.attributes].forEach(a=>{const n=a.name.toLowerCase();
+    if(n.startsWith('on')||n==='srcdoc'||n==='formaction'||n==='xlink:href')e.removeAttribute(a.name);
+    else if((n==='href'||n==='src'||n==='action')&&!safeUrl(a.value))e.removeAttribute(a.name);
+    else if(n==='style'&&/expression|javascript:/i.test(a.value))e.removeAttribute(a.name);});});
+  return doc.body.innerHTML;}catch(_){return '';}}
 
 
 /* 保存按钮反馈（v2.3.101 老板定）：全站保存按钮统一口径。
    点保存后首个非 GET 请求成功 -> 按钮变绿「✓ 保存成功」5秒复原；
    失败 -> 变红「✕ 保存失败」+ toast 提示，5秒复原。重渲染换掉按钮时自动找回同名按钮续显。 */
-let _saveBtn=null,_saveBtnAt=0;
+let _saveBtn=null,_saveBtnAt=0,_saveBtnOc='';
 document.addEventListener('click',e=>{
   const b=e.target.closest&&e.target.closest('button');
   if(b){const oc=b.getAttribute('onclick')||'';const tx=b.textContent.trim();
     /* 全局规则（哥哥2026-12-18）：不管什么按钮，保存成功变绿「保存成功」5秒，失败变红 */
-    if(/保存|确定|应用|提交|启用|添加|创建|更新|改名|改服名|置顶|加入|确认/.test(tx)||/save|submit|apply|update|create|edit|confirm|add|rename/i.test(oc)){_saveBtn=b;_saveBtnAt=Date.now();}
-    else{_saveBtn=null;}} /* UX-03：点其他按钮取消待反馈，防无关请求误报 */
+    if(/保存|确定|应用|提交|启用|添加|创建|更新|改名|改服名|置顶|加入|确认/.test(tx)||/save|submit|apply|update|create|edit|confirm|add|rename/i.test(oc)){_saveBtn=b;_saveBtnAt=Date.now();_saveBtnOc=oc;}
+    else{_saveBtn=null;_saveBtnOc='';}} /* UX-03：点其他按钮取消待反馈，防无关请求误报 */
 },true);
 function saveFeedback(ok){
-  const btn=_saveBtn;_saveBtn=null;
+  const btn=_saveBtn,oc=_saveBtnOc;_saveBtn=null;_saveBtnOc='';
   if(!btn)return;
-  const orig=btn.textContent.trim();
+  /* 评分数字按钮：保存成功显评分最右侧已刷次数下方，不挤按钮（哥哥2026-12-23） */
+  if(btn.classList&&btn.classList.contains('rnum')){
+    const m=document.getElementById('rateSaveMsg');
+    if(m){m.textContent=ok?'✓ 保存成功':'✕ 保存失败';m.style.color=ok?'#34d399':'#f87171';
+      clearTimeout(window._rateSaveMsgTimer);window._rateSaveMsgTimer=setTimeout(()=>{m.textContent='';},5000);}
+    if(!ok)toast('保存失败');
+    return;
+  }
+  let orig=btn.textContent.trim();
   const label=ok?'保存成功':'保存失败';
   const cls=ok?'save-ok':'save-fail';
   let target=btn;
-  const apply=t=>{t.classList.remove('save-ok','save-fail');t.classList.add(cls);t.textContent=label;};
+  const apply=t=>{orig=t.textContent.trim();t.classList.remove('save-ok','save-fail');t.classList.add(cls);t.textContent=label;};
   apply(target);
   if(!ok)toast('保存失败');
   const t0=Date.now();
@@ -2362,7 +2671,10 @@ function saveFeedback(ok){
       return;
     }
     if(!target||!target.isConnected){
-      const cand=[...document.querySelectorAll('button')].find(x=>x.textContent.trim()===orig);
+      /* v2.5.54 规则说明序号：按 onclick 身份（含服ID）找回同一按钮，
+         文字只在全站唯一匹配时兜底，绝不贴到同名其他服按钮 */
+      let cand=oc?[...document.querySelectorAll('button')].find(x=>(x.getAttribute('onclick')||'')===oc):null;
+      if(!cand){const same=[...document.querySelectorAll('button')].filter(x=>x.textContent.trim()===orig);if(same.length===1)cand=same[0];}
       if(cand){target=cand;apply(target);}
     }
   },250);
@@ -2383,9 +2695,25 @@ function _apiTtlMs(url){
   if(url.startsWith('/api/v1/collections')||url.startsWith('/api/v1/smart-playlists'))return 15000;
   if(url.startsWith('/api/v1/providers/stats'))return 30000;
   if(url.startsWith('/api/v1/ratings/summary'))return 10000;
+  if(url.startsWith('/api/v1/works?'))return 15000;
   return 0;
 }
 function _apiClone(v){return v==null||typeof v!=='object'?v:JSON.parse(JSON.stringify(v));}
+/* api 健壮性（审计 P1-5）：超时、401 跳登录、FastAPI detail 数组格式化 */
+function _fmtDetail(d,status){if(Array.isArray(d))return d.map(x=>typeof x==='string'?x:((x&&x.loc?x.loc.join('.')+': ':'')+(x&&x.msg?x.msg:JSON.stringify(x)))).join('；')||('HTTP '+status);
+  if(d&&typeof d==='object')return d.msg||d.message||JSON.stringify(d);return d?String(d):('HTTP '+status);}
+let _api401Shown=false;
+function _onApi401(url){if(/\/api\/v1\/auth\/(login|me)/.test(url)||_api401Shown)return;_api401Shown=true;
+  clearVlClientCaches();try{showLoginPage();}catch(_){}toast('登录已失效，请重新登录');}
+async function _apiFetch(url,opt){const ctl=new AbortController();const ms=Number(opt.timeoutMs)||30000;
+  const timer=setTimeout(()=>ctl.abort(),ms);
+  try{return await fetch(url,{headers:{'Content-Type':'application/json',...(opt.headers||{})},...opt,signal:ctl.signal,cache:'no-store'});}
+  catch(e){if(e&&e.name==='AbortError')throw new Error('请求超时（'+Math.round(ms/1000)+' 秒），请重试');throw e;}
+  finally{clearTimeout(timer);}}
+async function _apiError(r,url){let d='HTTP '+r.status;try{const j=await r.json();d=_fmtDetail(j.detail||j.error,r.status);}catch(_){}
+  if(r.status===401)_onApi401(url);const err=new Error(d);err.status=r.status;return err;}
+window.addEventListener('unhandledrejection',e=>{const r=e&&e.reason;const msg=r&&(r.message||String(r));
+  if(msg&&!/AbortError/.test(msg))toast('操作失败：'+msg);});
 async function api(url,opt={}){
   const _method=(opt.method||'GET').toUpperCase();
   const _isSave=!!_saveBtn&&(Date.now()-_saveBtnAt<8000)&&(_method!=='GET');
@@ -2394,14 +2722,23 @@ async function api(url,opt={}){
     if(_ttl){
       const _hit=_apiCache.get(url);
       if(_hit&&Date.now()-_hit.at<_ttl)return _apiClone(_hit.data);
+      /* v2.5.48 SWR：过期先回旧值秒渲染、后台刷新补数（写操作会清缓存，
+         不读脏数）；模式切回已看档不再等网络。 */
+      if(_hit&&Date.now()-_hit.at<300000){
+        if(!_apiInflight.has(url)){
+          const _bg=(async()=>{const r=await _apiFetch(url,opt);if(!r.ok)throw await _apiError(r,url);const data=await r.json();_apiCache.set(url,{at:Date.now(),data});return data;})();
+          _apiInflight.set(url,_bg);
+          _bg.catch(()=>{}).finally(()=>{if(_apiInflight.get(url)===_bg)_apiInflight.delete(url);});
+        }
+        return _apiClone(_hit.data);
+      }
     }
     const _pending=_apiInflight.get(url);
     if(_pending)return _apiClone(await _pending);
     const _task=(async()=>{
       let r;
-      try{r=await fetch(url,{headers:{'Content-Type':'application/json',...(opt.headers||{})},...opt,cache:'no-store'});}
-      catch(e){throw e;}
-      if(!r.ok){let d='HTTP '+r.status;try{const j=await r.json();if(j.detail)d=j.detail;}catch(_){}throw new Error(d);}
+      r=await _apiFetch(url,opt);
+      if(!r.ok)throw await _apiError(r,url);
       const data=await r.json();
       if(_ttl)_apiCache.set(url,{at:Date.now(),data});
       return data;
@@ -2411,14 +2748,14 @@ async function api(url,opt={}){
     finally{if(_apiInflight.get(url)===_task)_apiInflight.delete(url);}
   }
   let r;
-  try{r=await fetch(url,{headers:{'Content-Type':'application/json',...(opt.headers||{})},...opt,cache:'no-store'});}
+  try{r=await _apiFetch(url,opt);}
   catch(e){if(_isSave)saveFeedback(false);throw e;}
-  if(!r.ok){let d='HTTP '+r.status;try{const j=await r.json();if(j.detail)d=j.detail;}catch(_){}if(_isSave)saveFeedback(false);throw new Error(d);}
+  if(!r.ok){if(_isSave)saveFeedback(false);throw await _apiError(r,url);}
   const _data=await r.json().catch(()=>({}));
   /* UX-03：HTTP 200 但业务 ok:false 是失败，不报保存成功 */
-  if(_data&&_data.ok===false){if(_isSave)saveFeedback(false);throw new Error(_data.error||_data.detail||'操作失败');}
+  if(_data&&_data.ok===false){if(_isSave)saveFeedback(false);throw new Error(_fmtDetail(_data.error||_data.detail,200)==='HTTP 200'?'操作失败':_fmtDetail(_data.error||_data.detail,200));}
   if(_isSave)saveFeedback(true);
-  if(_method!=='GET')_apiCache.clear();
+  if(_method!=='GET'&&!opt.keepCache)_apiCache.clear();
   return _data;
 }
 /* v2.5.13 中9：打分/收藏/重刷后侧边栏计数局部增量，不再全量 dashboard */
@@ -2439,14 +2776,14 @@ function applyLocalCountDelta(d){
 function patchPosterRating(id,rating,isFav){
   document.querySelectorAll('.poster').forEach(card=>{
     if(!(card.getAttribute('onclick')||'').includes(id))return;
-    let tag=card.querySelector('.mt.myr');
+    let tag=card.querySelector('.score-wrap .mt.myr')||card.querySelector('.mt.myr');
     if(rating){
       if(!tag){
-        const box=card.querySelector('.poster-bottom-tags');
-        if(!box)return;
-        tag=document.createElement('span');tag.className='mt myr';tag.title='我的个人评分';box.appendChild(tag);
+        let wrap=card.querySelector('.score-wrap');
+        if(!wrap){const img=card.querySelector('.img');if(!img)return;wrap=document.createElement('span');wrap.className='score-wrap';img.appendChild(wrap);}
+        tag=document.createElement('span');tag.className='mt myr';tag.title='我的个人评分';wrap.appendChild(tag);
       }
-      tag.textContent='♥ '+rating;
+      tag.innerHTML=ratingHeartHtml+rating;
     }else if(tag)tag.remove();
     if(isFav!=null){
       let fav=card.querySelector('.mt.fav');
@@ -2721,8 +3058,8 @@ function initFoldableCards(){
     let n=head.nextSibling;const rest=[];
     while(n){const nx=n.nextSibling;rest.push(n);n=nx;}
     rest.forEach(x=>body.appendChild(x));card.appendChild(body);
-    const key=card.id==='coverStyleCard'?'card:coverStyleCard:v2411':'card:'+(h2.textContent||'').trim().replace(/\s+/g,' ').slice(0,60); /* 老板 2026-12-15 封面风格独立第5组、默认展开（新key重置旧折叠状态，之后手动状态记住） */
-    const defClosed=!!card.closest('#tab-guide')||card.id==='smartTplCard'||card.id==='runtimeCfgCard'; /* 老板 13:35 智能片单推荐模板、15:37 配置总览与更换默认关闭，点标题展开，手动状态记住 */
+    const key=card.closest('#tab-center')?'card:v2559:'+(h2.textContent||'').trim().replace(/\s+/g,' ').slice(0,60):(card.id==='coverStyleCard'?'card:coverStyleCard:v2411':'card:'+(h2.textContent||'').trim().replace(/\s+/g,' ').slice(0,60)); /* 哥哥2026-12-23 设置页模块默认全部关闭，新key重置旧展开状态，之后手动记住 */ /* 老板 2026-12-15 封面风格独立第5组、默认展开（新key重置旧折叠状态，之后手动状态记住） */
+    const defClosed=!!card.closest('#tab-guide')||!!card.closest('#tab-center')||card.id==='smartTplCard'||card.id==='runtimeCfgCard'; /* 老板 13:35 智能片单推荐模板、15:37 配置总览与更换默认关闭，点标题展开，手动状态记住 */
     const apply=closed=>{card.classList.toggle('closed',closed);head.setAttribute('aria-expanded',String(!closed));};
     apply(foldIsClosed(key,defClosed));
     card.addEventListener('click',e=>{
@@ -2798,8 +3135,8 @@ function renderRuntimeConfig(d){
   if(badge)badge.textContent=ov?('页面覆盖 '+ov+' 项'):'全部走环境变量';
   box.innerHTML='<div class="cfg-grid">'+(d.groups||[]).map(g=>{
     const items=g.items||[];
-    const closed=foldIsClosed('cfg:'+g.title,false);
-    return '<div class="cfg-group'+(closed?' closed':'')+'" data-fold-key="cfg:'+esc(g.title)+'">'
+    const closed=foldIsClosed('cfg:v2562:'+g.title,false);
+    return '<div class="cfg-group'+(closed?' closed':'')+'" data-fold-key="cfg:v2562:'+esc(g.title)+'">'
       +'<div class="cfg-group-head" title="点标题或空白处展开/收起" aria-expanded="'+String(!closed)+'">'
         +'<span class="cfg-head-l">'+foldChevHtml()+'<span>'+esc(g.title)+'</span></span>'
         +'<span class="note" style="font-size:11px;font-weight:500">'+items.length+' 项</span>'
@@ -2812,7 +3149,7 @@ function renderRuntimeConfig(d){
         let field;
         if(it.kind==='toggle'){
           const on=!!it.value;
-          field='<button class="btn ghost sm" onclick="toggleVms()" style="height:34px;color:'+(on?'#30d158':'#ff453a')+';border-color:'+(on?'rgba(48,209,88,.55)':'rgba(255,69,58,.55)')+';background:'+(on?'rgba(48,209,88,.12)':'rgba(255,69,58,.12)')+'">虚拟 MediaSource：'+(on?'已开启':'已关闭')+'（点此切换）</button>';
+          field='<button class="btn ghost sm" onclick="toggleVms()" style="height:34px;color:'+(on?'#30d158':'#ff453a')+';border-color:'+(on?'rgba(48,209,88,.55)':'rgba(255,69,58,.55)')+';background:'+(on?'rgba(48,209,88,.12)':'rgba(255,69,58,.12)')+'">虚拟播放源：'+(on?'已开启':'已关闭')+'（点此切换）</button>';
         }else if(it.editable){
           const ph=it.secret?(it.configured?'已配置（留空不改，填新值更换）':'未配置，填入后保存'):(it.placeholder||'');
           const val=it.secret?'':esc(it.value??'');
@@ -2828,6 +3165,7 @@ function renderRuntimeConfig(d){
       }).join('')
       +'</div></div>';
   }).join('')+'</div>';
+  updateRuntimeCfgDirtyUI();
 }
 async function saveRuntimeConfig(){
   const values={};
@@ -2836,7 +3174,7 @@ async function saveRuntimeConfig(){
   const btn=document.getElementById('runtimeCfgSaveBtn');btn.disabled=true;
   try{
     const d=await api('/api/v1/settings/runtime-config',{method:'POST',body:JSON.stringify({values,clear:[],expected_rev:(_runtimeCfg&&_runtimeCfg.rev!=null)?_runtimeCfg.rev:null})});
-    _runtimeCfg=d;renderRuntimeConfig(d);toast('配置已保存，即时生效');loadDashboard();
+    _runtimeCfg=d;renderRuntimeConfig(d);toast('配置已保存，即时生效');loadDashboard();btn.classList.remove('cfg-unsaved');btn.classList.add('cfg-saved');btn.textContent='✓ 保存成功';clearTimeout(window._runtimeCfgSavedTimer);window._runtimeCfgSavedTimer=setTimeout(()=>{btn.classList.remove('cfg-saved');updateRuntimeCfgDirtyUI();},5000);
   }catch(e){toast('保存失败：'+e.message);}
   btn.disabled=false;
 }
@@ -2923,6 +3261,14 @@ async function refreshCoverUploadPreview(level){
   const status=document.getElementById('coverUploadStatus'+S);
   if(!id||!img)return;
   const prefix=_coverScopePrefix(scope);
+  // v2.5.50 预览破图兜底：本级没图自动切另一级，再不行用默认封面，不显破图
+  const other=level==='secondary'?'primary':'secondary';
+  let step=0;
+  img.onerror=()=>{
+    step++;
+    if(step===1){img.src=prefix+'/emby/Items/'+encodeURIComponent(id)+'/Images/Primary?level='+other+'&t='+Date.now();}
+    else{img.onerror=null;img.src='data:image/svg+xml;utf8,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="900" height="1350"><rect width="100%" height="100%" fill="#1c1c1e"/><text x="50%" y="50%" fill="#98989f" font-size="64" text-anchor="middle">暂无封面</text></svg>');}
+  };
   img.src=prefix+'/emby/Items/'+encodeURIComponent(id)+'/Images/Primary?level='+level+'&t='+Date.now();
   try{
     const d=await api('/api/v1/settings/cover-custom/status?scope='+encodeURIComponent(scope)+'&item_id='+encodeURIComponent(id)+'&level='+level);
@@ -3007,27 +3353,27 @@ async function loadMpSubs(){
       const lack=i.lack_episodes||0;
       const poster=i.poster_url||i.poster||'';
       const line2=i.media_type==='tv'
-        ?('已入库 '+(i.owned_episodes||0)+' / 共 '+(i.total_episode||0)+' 集'+(lack>0?' · <span style="color:#f59e0b;font-weight:600">缺 '+lack+' 集</span>':''))
-        :((i.year?i.year+' · ':'')+'电影'+(i.rating?' · ★ '+Number(i.rating).toFixed(1):''));
+        ?(yearTypeLine(i.year,i.media_type)+' · 已入库 '+(i.owned_episodes||0)+' / 共 '+(i.total_episode||0)+' 集'+(lack>0?' · <span style="color:#f59e0b;font-weight:600">缺 '+lack+' 集</span>':''))
+        :(yearTypeLine(i.year,i.media_type)+(i.rating?' · ★ '+Number(i.rating).toFixed(1):''));
       const wash=i.best_version
         ?('<span style="color:#c084fc;font-weight:600">洗版中'+(i.current_priority!=null?' · 优先级 '+i.current_priority:'')+'</span>')
         :'<span style="color:var(--muted)">普通订阅</span>';
-      const typeMeta=(i.media_type==='tv'?((i.year?i.year+' · ':'')+'剧集'):'电影');
+      const typeMeta=''; /* v2.5.96 年份+类型已进 line2，不再重复 */
       const stl=i.state_label||(i.in_library?'已入库':'订阅中');
-      const stColor=!i.in_library?(i.provider_availability==='missing'?'#fb923c':'var(--muted)'):(stl==='已暂停'?'var(--muted)':(stl==='已完结'?'#60a5fa':'#34d399'));
+      const stColor=!i.in_library?'var(--muted)':(stl==='已暂停'?'var(--muted)':(stl==='已完结'?'#60a5fa':'#34d399'));
       const libTxt=i.in_library?'已入库':'未入库';
-      const libColor=i.in_library?'#34d399':(i.provider_availability==='missing'?'#fb923c':'var(--muted)');
+      const libColor=i.in_library?'#34d399':'var(--muted)';
       const clickAttr=i.work_id?` onclick="openDetail('${i.work_id}')"`:'';
       return '<div class="mp-sub-card"'+clickAttr+'>'
-        +'<div class="mp-sub-thumb">'+(poster?'<img src="'+esc(poster)+'" loading="lazy" onerror="this.remove()">':esc(String(i.title||'?').slice(0,1)))+(!i.in_library&&i.provider_availability==='missing'?'<span class="missing-dot" style="width:8px;height:8px;top:3px;right:3px" title="缺源：源池全无资源"></span>':'')+'</div>'
+        +'<div class="mp-sub-thumb">'+(poster?'<img src="'+safeUrl(poster)+'" loading="lazy" onerror="this.remove()">':esc(String(i.title||'?').slice(0,1)))+(showPlayedTick(i)?playedTickHtml('sm'):'')+favHeartHtml(i.work_id,i.title,i.is_favorite,'sm')+'</div>'
         +'<div class="mp-sub-mid">'
           +'<div class="mp-sub-title" title="'+esc(i.title)+'">《'+esc(i.title)+'》</div>'
           +'<div class="mp-sub-sub">'+line2+'</div>'
-          +'<div class="mp-sub-tagrow">'+wash+'<span>·</span><span>'+typeMeta+'</span></div>'
+          +'<div class="mp-sub-tagrow">'+wash+(typeMeta?'<span>·</span><span>'+typeMeta+'</span>':'')+watchBadgeHtml(i.watch_bucket)+'</div>'
         +'</div>'
         +'<div class="mp-sub-right">'
           +'<span class="mp-sub-st" style="color:'+stColor+'">'+esc(stl)+'</span>'
-          +'<span class="mp-sub-lib" style="color:'+libColor+'">'+libTxt+'</span>'
+          +(i.in_library?'<span class="mp-sub-lib" style="color:'+libColor+'">'+libTxt+'</span>':unlibBadgeHtml(!!i.work_id,'mt',i.work_id?'VL 未入库 · 已记账计入总数 · 基本盘没有资源':'普通未入库 · 尚未进 VL 记账，不计入总数',i.work_id))
         +'</div>'
       +'</div>';
     }).join('')+'</div>':'暂无订阅，点「立即同步订阅」拉取';
@@ -3074,6 +3420,8 @@ async function loadSubsWall(){
     renderSubsWall();
   }catch(e){document.getElementById('subsWall').innerHTML='<div class="note" style="margin-top:16px">加载失败：'+esc(e.message)+'</div>';}
 }
+let _subsSearchTimer=null;
+function onSubsSearchInput(v){state.subsQuery=v;clearTimeout(_subsSearchTimer);_subsSearchTimer=setTimeout(()=>renderSubsWall(),150);}
 function renderSubsWall(){
   saveRoute();
   const all=[...state.subsItems].sort((a,b)=>{
@@ -3124,9 +3472,10 @@ function subsItemHtml(b){
   const a=subsAir(b),nextEp=a[0],nextD=a[1];
   const sp=(b.seasons_total>1&&b.season)?('S'+String(b.season).padStart(2,'0')):'';
   let badges='';
-  if(isMovie)badges+='<div class="subs-badge movie">电影</div>';
-  else if(today)badges+='<div class="subs-badge today">今日</div>';
-  else if(nextEp&&subsWeekday(nextD))badges+='<div class="subs-badge week">'+subsWeekday(nextD)+'</div>';
+  const _tick=showPlayedTick(b);
+  if(_tick)badges+=playedTickHtml();
+  if(today)badges+='<div class="subs-badge today"'+(_tick?' style="top:36px"':'')+'>今日</div>';
+  else if(nextEp&&subsWeekday(nextD))badges+='<div class="subs-badge week"'+(_tick?' style="top:36px"':'')+'>'+subsWeekday(nextD)+'</div>';
   /* 1.9.8（老板 2026-12-14 09:50，与 MpTtdLink 2.5.4 同口径）：今日新播集还没
      入库才显示文字「缺 N 集」（N=今日播出且不在 have_list 的集数）；其他情况
      当前季有缺集只在右上角叠黄色小点（有状态角标叠其右上角、无则单独）。电影不加。 */
@@ -3142,12 +3491,16 @@ function subsItemHtml(b){
   else if(!isMovie&&!(b.unaired_eps>0))topR=['已完结','rgba(71,85,105,.86)','#e2e8f0'];
   if(topR)badges+='<div class="subs-badge-r" style="background:'+topR[1]+';color:'+topR[2]+'">'+topR[0]+'</div>';
   if(!isMovie&&subsMiss(b)>0&&!showTodayMissText)badges+='<div class="subs-badge-dot" title="缺 '+subsMiss(b)+' 集" style="top:'+(topR?1:6)+'px;right:'+(topR?1:6)+'px"></div>';
-  /* 缺源橘黄点（老板 2026-12-15 定：未入库只写未入库，缺源靠右上角橘黄点）：与缺集黄点并排错开，有状态角标时叠其右上角 */
-  if(!b.in_library&&b.provider_availability==='missing'){const _yd=!isMovie&&subsMiss(b)>0&&!showTodayMissText;badges+='<div class="missing-dot" title="缺源：源池全无资源" style="top:'+(topR?1:7)+'px;right:'+(_yd?17:(topR?1:7))+'px"></div>';}
-  const _unlibBadge=b.provider_availability==='missing'?'<div class="subs-badge-un" title="主库未入库 · 源池全无资源（橙点缺源）">未入库</div>':(b.provider_availability==='available'?'<div class="subs-badge-lib" title="主库未入库 · 源池有资源可播（不标橙点）">未入库</div>':'<div class="subs-badge-lib" title="主库未入库 · 源池未探测">未入库</div>');
-  if(isMovie&&!b.in_library)badges+=_unlibBadge;
-  else if(!isMovie&&b.max_have_ep>0)badges+='<div class="subs-badge-lib">库 '+sp+'E'+b.max_have_ep+'</div>';
-  else if(!isMovie&&b.total_episode>0)badges+=_unlibBadge;
+  badges+=scoreBadgeHtml(b.rating,b.personal_rating,topR?34:0);
+  const _unlibTitle=b.provider_availability==='missing'?'VL 未入库 · 已记账计入总数 · 基本盘没有资源 · 源池全无资源':(b.provider_availability==='available'?'VL 未入库 · 已记账计入总数 · 基本盘没有资源 · 源池有资源可播':'VL 未入库 · 已记账计入总数 · 基本盘没有资源 · 源池未探测');
+  const _unlibBadge=unlibBadgeHtml(!!b.work_id,'subs-badge-un',_unlibTitle,b.work_id);
+  const _hasUnlib=(isMovie&&!b.in_library)||(!isMovie&&!(b.max_have_ep>0)&&b.total_episode>0);
+  let _subsBottom='';
+  if(isMovie&&!b.in_library)_subsBottom+=_unlibBadge;
+  else if(!isMovie&&b.max_have_ep>0)_subsBottom+='<div class="subs-badge-lib">库 '+sp+'E'+b.max_have_ep+'</div>';
+  else if(!isMovie&&b.total_episode>0)_subsBottom+=_unlibBadge;
+  if(lovedFav(b))_subsBottom+='<span class="subs-fav-badge" data-work-id="'+esc(b.work_id)+'">藏</span>';else if(wantFav(b))_subsBottom+='<span class="subs-fav-badge want" data-work-id="'+esc(b.work_id)+'">想看</span>';
+  if(_subsBottom)badges+='<div class="subs-bottom-tags">'+_subsBottom+'</div>';
   if(!isMovie&&b.max_aired>b.max_have_ep)badges+='<div class="subs-badge-new">新 E'+b.max_aired+'</div>';
   let pct=0;
   if(isMovie)pct=b.in_library?100:0;
@@ -3167,15 +3520,14 @@ function subsItemHtml(b){
   /* v2.3.37 老板定：海报下方不加观看中/待观看信息（watch_label 不再拼入，详情页仍可看） */
   /* v2.3.35 海报下方精简：标题+一行（状态徽标已有的已暂停/待定/未开始/已完结不再重复，题材去掉） */
   if(['已暂停','待定','未开始','已完结'].includes(line2))line2='';
-  const meta=[];
+  const meta=[yearTypeLine(b.year,b.media_type,b.total_episode)];
   if(line2)meta.push(line2);
-  if(b.rating>0)meta.push('★ '+Number(b.rating).toFixed(1));
-  if(b.year&&!rel&&!line2)meta.push(b.year);
   const poster=b.poster_url||b.poster||'';
   return '<div class="subs-item'+(today?' is-today':'')+(paused?' is-paused':'')+'">'
     +'<div class="subs-thumb" onclick="openDetail(\''+b.work_id+'\')">'
-    +(poster?'<img src="'+esc(poster)+'" loading="lazy" alt="" onerror="this.style.display=\'none\'">':'<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-size:34px;font-weight:700;color:var(--muted)">'+esc(String(b.title||'?').slice(0,1))+'</div>')
+    +(poster?'<img src="'+safeUrl(poster)+'" loading="lazy" alt="" onerror="this.style.display=\'none\'">':'<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-size:34px;font-weight:700;color:var(--muted)">'+esc(String(b.title||'?').slice(0,1))+'</div>')
     +'<div class="subs-fade"></div>'+badges
+    +favHeartHtml(b.work_id,b.title,lovedFav(b))
     +'<div class="subs-progress"><div class="subs-progress-fill" style="width:'+(pct>0&&pct<6?6:pct)+'%;background:'+bar+'"></div></div></div>'
     +'<div class="subs-meta"><div class="subs-title" title="'+esc(b.title)+'">'+esc(b.title)+'</div>'
     +(meta.length?'<div class="subs-line2" title="'+esc(meta.join(' · '))+'">'+esc(meta.join(' · '))+'</div>':'')
@@ -3188,6 +3540,20 @@ function hasRuntimeCfgDirty(){
   document.querySelectorAll('[data-rcfg]').forEach(el=>{if((el.value||'').trim()!==(el.dataset.orig||''))dirty=true;});
   return dirty;
 }
+function updateRuntimeCfgDirtyUI(){
+  let n=0;
+  document.querySelectorAll('[data-rcfg]').forEach(el=>{
+    const d=(el.value||'').trim()!==(el.dataset.orig||'');
+    if(d)n++;
+    const item=el.closest('.cfg-item');if(item)item.classList.toggle('cfg-dirty',d);
+  });
+  const btn=document.getElementById('runtimeCfgSaveBtn');
+  const tip=document.getElementById('runtimeCfgDirty');
+  if(btn){btn.classList.toggle('cfg-unsaved',n>0);if(n>0){btn.classList.remove('cfg-saved');clearTimeout(window._runtimeCfgSavedTimer);btn.textContent='● 保存配置（'+n+' 项未保存）';}else if(!btn.classList.contains('cfg-saved'))btn.textContent='保存配置';}
+  if(tip){tip.style.display=n>0?'inline':'none';tip.textContent=n>0?('⚠ 有 '+n+' 项未保存'):'';}
+  return n;
+}
+document.addEventListener('input',e=>{if(e.target.matches&&e.target.matches('[data-rcfg]'))updateRuntimeCfgDirtyUI();});
 function getDirtyLabelForTab(tab){
   if(tab==='mapping'){
     if(_vmDirty&&_boxsetDirty)return '「映射顺序与显隐」和「我的片单内部顺序」';
@@ -3203,7 +3569,7 @@ function getDirtyLabelForTab(tab){
 }
 function clearDirtyForTab(tab){
   if(tab==='mapping'){_vmDirty=false;_boxsetDirty=false;clearBoxsetDirty();}
-  if(tab==='center'){_pvDirty=false;document.querySelectorAll('[data-rcfg]').forEach(el=>{el.value=el.dataset.orig||'';});}
+  if(tab==='center'){_pvDirty=false;document.querySelectorAll('[data-rcfg]').forEach(el=>{el.value=el.dataset.orig||'';});updateRuntimeCfgDirtyUI();}
   if(tab==='missing'){_watchDirty=false;}
 }
 function confirmLeaveIfDirty(targetDesc){
@@ -3221,7 +3587,7 @@ document.addEventListener('change',e=>{
 });
 window.addEventListener('beforeunload',e=>{
   saveRoute();
-  if(getDirtyLabelForTab(state.tab)){e.preventDefault();e.returnValue='';}
+  if(getDirtyLabelForTab(state.tab)||hasRuntimeCfgDirty()){e.preventDefault();e.returnValue='';}
 });
 
 function switchTab(t){
@@ -3248,6 +3614,8 @@ function syncMidnightBtn(){
     sel.classList.toggle('mode-all',m==='all');
     sel.classList.toggle('mode-midnight',m==='midnight');
   }
+  const pendNav=document.getElementById('navPending');
+  if(pendNav)pendNav.style.display=(m==='midnight'&&((state.dash&&state.dash.totals&&state.dash.totals.pending_review)||0)>0)?'':'none'; /* v2.5.83 待审核午夜显示且0隐藏 */
   const seg=document.getElementById('sideModeSeg');
   if(seg){
     seg.querySelectorAll('button').forEach(btn=>{
@@ -3261,9 +3629,11 @@ function goLibrary(cat,deferLoad){
   _navStack=[];updateBackBtn();
   const prevCat=state.category;const prevViewMode=state.viewMode;
   state.tab='library';state.category=cat||'';state.subGroup='';state.region='';state.decade='';state.midnightTier='';state.midnightRegion='';state.only4k=false;state.qualityTier='';state.onlyAnim=false;state.excludeAnim=false;state.minRating=0;state.smartPlaylistId='';state.smartPlaylistName='';state.personalTag='';state.midnightFilter='all';state.collectionId='';state.collectionName='';state.personName='';state.page=1;
-  if(state.category==='午夜剧场'){
+  if(state.category==='待审核'){
     if(state.viewMode!=='midnight'){state.viewMode='midnight';state.midnightMode=true;state.hideAdult=false;loadDashboard();}
-  }else if(state.category!==''&&state.category!=='待观看'&&state.category!=='观看中'&&state.category!=='百看不厌'&&state.category!=='影视收藏'){
+  }else if(state.category==='午夜剧场'){
+    if(state.viewMode!=='midnight'){state.viewMode='midnight';state.midnightMode=true;state.hideAdult=false;loadDashboard();}
+  }else if(state.category!==''&&state.category!=='待观看'&&state.category!=='观看中'&&state.category!=='百看不厌'&&state.category!=='影视收藏'&&state.category!=='待审核'){
     if(state.viewMode==='midnight'){state.viewMode='normal';state.midnightMode=false;state.hideAdult=true;loadDashboard();}
   }
   syncMidnightBtn();
@@ -3352,6 +3722,83 @@ function viewCollection(id,name){
   ['library','board','subs','collections','persons','history','missing','tombstones','center','mapping','guide'].forEach(k=>document.getElementById('tab-'+k).style.display=k==='library'?'block':'none');
   updateNavActive();loadWorks();
 }
+async function loadPersonWorks(_wseq){
+  /* v2.5.83 人物全部作品：TMDB 全部 ∪库内；哥哥新口径只标未入库，已入库不标 */
+  const grid=document.getElementById('grid');
+  const titleEl=document.getElementById('libTitle'),cntEl=document.getElementById('libCount'),
+        subEl=document.getElementById('libSub'),backBtn=document.getElementById('backAllBtn');
+  const rwBar=document.getElementById('rwBar');if(rwBar)rwBar.classList.remove('on');
+  titleEl.textContent='人物作品：'+state.personName;
+  subEl.textContent='正在拉取 TMDB 全部作品…';subEl.style.display='block';backBtn.style.display='inline-flex';
+  grid.style.display='';grid.innerHTML='<div class="note">加载中…</div>';
+  document.getElementById('pager').innerHTML='';
+  let d;
+  try{d=await api('/api/v1/persons/works?name='+encodeURIComponent(state.personName)+'&adult_mode='+currentAdultMode());}
+  catch(e){grid.innerHTML='<div class="note">人物作品加载失败：'+esc(e.message)+'</div>';return;}
+  if(_wseq!==undefined&&_wseq!==_worksSeq)return;
+  const c=d.counts||{};
+  cntEl.textContent=fmt(c.total||0)+' 部';
+  subEl.textContent=(d.tmdb_ok?'TMDB 全部作品（电影 '+(c.movie||0)+' · 剧集 '+(c.tv||0)+'）':'TMDB 拉取失败，仅显示库内作品')
+    +' · VL 未入库 '+(c.intent||0)+' · 普通未入库 '+(c.outside||0)
+    +(state.viewMode==='normal'?' · 常规模式已隔离午夜作品':(state.viewMode==='midnight'?' · 午夜模式':' · 全库模式'));
+  if(!d.items||!d.items.length){grid.innerHTML='<div class="note">暂无作品。</div>';return;}
+  /* v2.5.91：只标未入库，已入库不标；库内记账（intent）橙色 VL 未入库，
+     库外（outside）蓝灰普通未入库不计总数；收藏想看改悬停右下角小心心 */
+  grid.innerHTML=d.items.map(w=>{
+    const unlib=w.state!=='owned';
+    const click=w.work_id?`onclick="openDetail('${w.work_id}')"`:'';
+    const heart=`<button type="button" class="fav-heart person-heart${w.is_favorite?' on':''}" data-work-id="${esc(w.work_id||'')}" data-fav="${w.is_favorite?'1':'0'}" data-state="${esc(w.state||'')}" title="${w.is_favorite?'已收藏想看 · 点击取消':'收藏想看'}" aria-label="${w.is_favorite?'取消收藏想看':'收藏想看'}：${esc(w.title)}" aria-pressed="${w.is_favorite?'true':'false'}" onclick="event.stopPropagation();wantPersonWork(this,'${escJs(w.tmdb_id)}','${escJs(w.media_type)}','${escJs(w.title)}',${w.year||'null'},'${escJs(w.poster_path||'')}',${w.adult?'true':'false'})"><svg viewBox="0 0 24 24"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg></button>`;
+    return `<div class="poster" ${click}>
+      <div class="img">
+        <div class="fallback-t">${esc(w.title)}</div>
+        ${w.year?`<div class="fallback-y">${w.year}</div>`:''}
+        ${w.poster_url?`<img loading="lazy" decoding="async" alt="${esc(w.title)} 海报" src="${safeUrl(w.poster_url)}" onerror="this.style.display='none'">`:''}
+        <div class="img-vignette"></div>
+        ${scoreBadgeHtml(w.rating,w.personal_rating)}
+        ${showPlayedTick(w)?playedTickHtml():''}
+        <div class="poster-bottom-tags" style="padding-right:40px">${watchBadgeHtml(w.watch_bucket)}${unlib?unlibBadgeHtml(w.state!=='outside','mt',w.state==='outside'?'普通未入库 · 人物全部作品仅显示，尚未加入 VL 库，不计入总数':'VL 未入库 · 已记账计入总数 · 基本盘没有资源',w.work_id):''}${lovedFav(w)?'<span class="mt fav">藏</span>':wantFav(w)?'<span class="mt want">想看</span>':''}</div>
+        ${heart}
+      </div>
+      <div class="info">
+        <div class="t" title="${esc(w.title)}">${esc(w.title)}</div>
+        <div class="m">${[yearTypeLine(w.year,w.media_type),(w.roles||[]).slice(0,2).join(' / ')].filter(Boolean).join(' · ')}</div>
+      </div>
+    </div>`;}).join('');
+  updateBackBtn();
+}
+async function wantPersonWork(btn,tmdbId,mediaType,title,year,posterPath,adult){
+  /* v2.5.84 小心心开关：点=收藏想看（person_want，不联动 MP/订阅），再点=取消；
+     原地更新心/徽标/藏标，不整页重拉 TMDB */
+  if(btn.disabled)return;
+  const next=btn.dataset.fav!=='1';
+  btn.disabled=true;
+  try{
+    const r=await api('/api/v1/persons/works/want',{method:'POST',body:JSON.stringify({name:state.personName,tmdb_id:String(tmdbId),media_type:mediaType,title:title,year:year,poster_path:posterPath||'',adult:!!adult,value:next})});
+    const fav=!!r.is_favorite;
+    btn.dataset.fav=fav?'1':'0';
+    if(r.state)btn.dataset.state=r.state;
+    btn.classList.toggle('on',fav);
+    btn.title=fav?'已收藏想看 · 点击取消':'收藏想看';
+    btn.setAttribute('aria-pressed',fav?'true':'false');
+    btn.setAttribute('aria-label',(fav?'取消收藏想看':'收藏想看')+'：'+title);
+    const card=btn.closest('.poster');
+    if(card){
+      if(r.work_id)card.setAttribute('onclick',"openDetail('"+r.work_id+"')");
+      const badge=card.querySelector('.unlib-badge');
+      if(badge){badge.classList.toggle('intent',!!r.work_id);badge.title=r.work_id?'VL 未入库 · 已记账计入总数 · 基本盘没有资源':'普通未入库 · 人物全部作品仅显示，尚未加入 VL 库，不计入总数';if(r.work_id)badge.dataset.workId=r.work_id;}
+      const tags=card.querySelector('.poster-bottom-tags');
+      if(tags){
+        let favTag=tags.querySelector('.mt.fav');
+        if(fav&&!favTag){favTag=document.createElement('span');favTag.className='mt fav';favTag.textContent='藏';tags.appendChild(favTag);}
+        else if(!fav&&favTag)favTag.remove();
+      }
+    }
+    if(r.work_id){btn.dataset.workId=r.work_id;_syncFavHearts(r.work_id,fav);}
+    toast(fav?('已收藏想看：'+title):('已取消收藏想看：'+title));
+    loadDashboard().catch(()=>{});
+  }catch(e){toast((next?'收藏':'取消收藏')+'失败：'+e.message);}
+  btn.disabled=false;
+}
 async function viewPersonWorks(name){
   const personName=String(name||'').trim();if(!personName)return;
   // v2.5.9：评分中心等任意来源点演职员，直接跳人物作品页上方人物区；
@@ -3405,11 +3852,11 @@ async function renderHomeHero(show){
         <h1 class="hh-title">${esc(detail.title)}</h1>
         <div class="hh-meta">
           ${detail.rating?`<span class="hh-score">★ ${Number(detail.rating).toFixed(1)}</span>`:''}
-          ${detail.year?`<span>${detail.year}</span>`:''}
+          ${detail.year||detail.media_type?`<span>${esc(yearTypeLine(detail.year,detail.media_type,detail.episode_count))}</span>`:''}
           ${mins?`<span>${mins}</span>`:''}
           ${(detail.genres||[]).length?`<span>${esc(detail.genres.slice(0,3).join(' / '))}</span>`:''}
-          ${detail.best_quality?`<span>${esc(detail.best_quality)}</span>`:''}
         </div>
+        <div style="color:#e9d5ff;font-size:13px;font-weight:700;margin-top:5px;text-shadow:0 1px 8px rgba(0,0,0,.65)">${ratingHeartHtml} 个人评分 ${detail.personal_rating?detail.personal_rating+'/10':'未评分'}</div>
         <p class="hh-ov">${esc(detail.overview||'暂无简介')}</p>
         <div class="hh-actions">
           <button class="btn-hero" onclick="openDetail('${detail.work_id}')">
@@ -3420,7 +3867,8 @@ async function renderHomeHero(show){
         </div>
       </div>
       <div class="hh-poster-wrap">
-        <img class="hh-poster" src="${detail.poster_url}" onclick="openDetail('${detail.work_id}')" onerror="this.style.display='none'">
+        <img class="hh-poster" src="${safeUrl(detail.poster_url)}" onclick="openDetail('${detail.work_id}')" onerror="this.style.display='none'">
+        ${showPlayedTick(detail)?playedTickHtml():''}${watchBadgeHtml(detail.watch?.bucket,'mt poster-watch-badge')}${favHeartHtml(detail.work_id,detail.title,lovedFav(detail))}
       </div>
     </div>`;
   el.classList.add('on');
@@ -3436,7 +3884,7 @@ let _hbTrend='30d';
 function setHbTrend(k){_hbTrend=k;renderHomeBoard();}
 function _hbPosterCard(x,meta){
   return `<div class="hb-poster" onclick="openDetail('${x.work_id}')" title="${esc(x.title||'')}">
-    <img src="${esc(x.poster_url||'')}" loading="lazy" onerror="this.style.opacity=.25">
+    <div class="hb-img-wrap"><img src="${safeUrl(x.poster_url)}" loading="lazy" onerror="this.style.opacity=.25">${showPlayedTick(x)?playedTickHtml():''}${scoreBadgeHtml(x.rating,x.personal_rating)}${watchBadgeHtml(x.watch_bucket,'mt poster-watch-badge')}${favHeartHtml(x.work_id,x.title,lovedFav(x))}</div>
     <div class="t">${esc(x.title||'')}</div><div class="m">${meta||''}</div></div>`;
 }
 function renderHomeBoard(){
@@ -3444,13 +3892,15 @@ function renderHomeBoard(){
   const b=(state.dash||{}).home_board;
   if(!b){el.innerHTML='<div class="note">虚拟 Emby 服看板数据加载中…</div>';return;}
   const o=b.overview||{};
-  const kpis=[[fmt(o.movies),'电影'],[fmt(o.series),'剧集'],[fmt(o.episodes),'总集数'],
-    [fmt(o.play_count),'播放次数'],[fmt(o.active_audience),'活跃观众'],[fmt(o.duration_hours),'播放时长（小时）']];
+  const kpis=[[fmt(o.movies),'电影（已入库）','意向 '+fmt(o.movies_intent||0)+' 部'],
+    [fmt(o.series),'剧集（已入库）','意向 '+fmt(o.series_intent||0)+' 部'],
+    [fmt(o.episodes),'总集数（已入库）','意向集数 '+fmt(o.episodes_intent||0)+' 集'],
+    [fmt(o.play_count),'播放次数',''],[fmt(o.active_audience),'活跃观众',''],[fmt(o.duration_hours),'播放时长（小时）','']];
   const libs=(b.libraries||[]).map(x=>`<div class="hb-lib ${x.has_custom?'hb-lib-custom':'hb-lib-generated'}" onclick="goLibrary('${escJs(x.name)}')" title="${esc(x.name)}">
-      ${x.poster_url?`<img src="${esc(x.poster_url)}" alt="${esc(x.name)}" loading="lazy" onerror="this.remove()">`:''}
+      ${x.poster_url?`<img src="${safeUrl(x.poster_url)}" alt="${esc(x.name)}" loading="lazy" onerror="this.remove()">`:''}
       ${(x.has_custom||!x.poster_url)?`<div class="hb-lib-t">${esc(x.name)}</div><div class="hb-lib-c">${fmt(x.count)} 部</div>`:''}</div>`).join('');
-  const recent=(b.recent||[]).map(x=>_hbPosterCard(x,`${x.year||''}${x.rating?' · '+Number(x.rating).toFixed(1)+'分':''}`)).join('')||'<div class="note">暂无最近入库</div>';
-  const cont=(b.continue||[]).map(x=>_hbPosterCard(x,esc(x.next_label?('下集 '+x.next_label):(x.last_label||'继续观看')))).join('')||'<div class="note">暂无继续播放</div>';
+  const recent=(b.recent||[]).map(x=>_hbPosterCard(x,esc(yearTypeLine(x.year,x.media_type,x.episode_count)))).join('')||'<div class="note">暂无最近入库</div>';
+  const cont=(b.continue||[]).map(x=>_hbPosterCard(x,esc([yearTypeLine(x.year,x.media_type,x.episode_count),x.next_label?('下集 '+x.next_label):(x.last_label||'继续观看')].filter(Boolean).join(' · ')))).join('')||'<div class="note">暂无继续播放</div>';
   const trend=((b.trends||{})[_hbTrend])||[];
   const maxV=Math.max(1,...trend.map(x=>x.value||0));
   const W=640,H=190,PL=48,PR=14,PT=12,PB=26;
@@ -3469,7 +3919,7 @@ function renderHomeBoard(){
   el.innerHTML=`
     <div class="hb-head"><span class="hb-title">虚拟 Emby 服看板</span><span class="note">${esc(b.date||'')} · ${esc(b.mode_label||'')} · ${esc(b.scope_label||'虚拟服口径')}</span></div>
     <div class="hb-note">${esc(b.note||'')}</div>
-    <div class="hb-kpis">${kpis.map(x=>`<div class="hb-kpi"><div class="n">${x[0]}</div><div class="l">${x[1]}</div></div>`).join('')}</div>
+    <div class="hb-kpis">${kpis.map(x=>`<div class="hb-kpi"><div class="n">${x[0]}</div><div class="l">${x[1]}</div>${x[2]?`<div class="s">${x[2]}</div>`:''}</div>`).join('')}</div>
     <div class="hb-sec"><h3>我的媒体库</h3><div class="hb-libs">${libs}</div></div>
     <div class="hb-row">
       <div class="hb-sec"><h3>最近入库</h3><div class="hb-posters">${recent}</div></div>
@@ -3492,6 +3942,7 @@ async function loadDashboard(){
   const d=await api('/api/v1/dashboard?adult_mode='+currentAdultMode());
   if(_seq!==_dashSeq)return;
   state.dash=d;
+  if(d.version&&d.version!==VL_PAGE_VERSION){try{const _k='vl_ver_reload_'+d.version;if(!sessionStorage.getItem(_k)){sessionStorage.setItem(_k,'1');location.reload();return;}}catch(_){}}
   renderHomeBoard();
   document.getElementById('verText').textContent='v'+d.version;
   const t=d.totals||{};
@@ -3502,6 +3953,7 @@ async function loadDashboard(){
   const subEl=document.getElementById('cntSubs');
   if(subEl&&t.subscriptions!=null){subEl.textContent=fmt(t.subscriptions);}
   document.getElementById('cntCols').textContent=fmt(t.collections);
+  const pendEl=document.getElementById('cntPending');if(pendEl){pendEl.textContent=fmt(t.pending_review||0);pendEl.className='nav-cnt'+((t.pending_review||0)>0?' hi-orange':'');}syncMidnightBtn();
   const cftEl=document.getElementById('cntFavTotal');if(cftEl)cftEl.textContent=fmt((t.favorites||0)+(t.favorite_persons||0));
   const msEl=document.getElementById('cntMissing');
   if(msEl){const mc=t.missing_center_total??t.missing_sources??0;msEl.textContent=fmt(mc);msEl.className='nav-cnt'+(mc>0?' hi-orange':'');}
@@ -3576,7 +4028,7 @@ async function loadDashboard(){
   const _lanBase=m.mount_lan_host?('http://'+m.mount_lan_host):location.origin;
   const _tsBase=m.mount_tailscale_host?('http://'+m.mount_tailscale_host):'';
   const _mountRows=[
-    ['常规（隐藏午夜）','regular'],['全库（含午夜）','full'],['午夜（纯午夜）','midnight']
+    ['常规（隐藏午夜）','常规'],['全库（含午夜）','全库'],['午夜（纯午夜）','午夜']
   ].map(([label,slug])=>{
     const lan=`${_lanBase}/${slug}`, ts=_tsBase?`${_tsBase}/${slug}`:'';
     const row=(tag,addr,copyLabel)=>addr?`<span style="color:var(--muted,#98989f);font-size:12px;white-space:nowrap">${tag}</span><code style="justify-self:start">${addr}</code><button class="btn ghost sm" onclick="copyMountAddr('${addr}','${copyLabel}')">复制</button>`:'';
@@ -3586,11 +4038,12 @@ async function loadDashboard(){
   }).join('');
   document.getElementById('mountInfo').innerHTML=
     `在播放器中选择「添加 Emby 服务器」，三档模式各加一个服、地址固定模式互不串（地址只读联动配置总览「Vidora 挂载」组，改那里六地址全更新）：`+_mountRows+
-    `<div style="margin-top:8px">· 旧地址：<code>${_lanBase}</code>${_tsBase?`（Tailscale：<code>${_tsBase}</code>）`:''}继续可用，跟随映射设置的播放器模式。<br>`+
+    `<div style="margin-top:8px">· 旧地址（无模式后缀）已停用：<code>${_lanBase}</code> 不能再挂载，必须在地址后加 <code>/常规</code>、<code>/全库</code> 或 <code>/午夜</code>（英文 <code>/regular</code>、<code>/full</code>、<code>/midnight</code> 兼容保留），播放器里旧服请改成上面三档地址重新添加。<br>`+
     `· 用户名：<code>${esc(m.username||'TheOne')}</code>（严格校验） · 密码：留空（内网免密）<br>`+
-    `· 模式 A 流转：未看收藏置顶「待观看」，看完自动归库，9~10 分或重刷汇聚「百看不厌」。</div>`;
-  document.getElementById('vmsHint').textContent='虚拟 MediaSource '+(m.virtual_media_source?'已开启':'已关闭')+'，开关在上方配置总览「Vidora 挂载」组。';
-  document.getElementById('tmdbStatus').textContent=d.tmdb_configured?'已配置 TMDB API Key（导入外部片单时自动补全 TMDB ID 与离线海报）':'未配置（填入后可自动补全豆瓣/IMDb/文本片单的海报与 TMDB ID）';
+    `· 模式 A 流转：未看收藏置顶「待观看」，看完自动归库，10 分或标「值得重刷」汇聚「百看不厌」（9 分不自动进）。</div>`;
+  document.getElementById('vmsHint').textContent='虚拟播放源 '+(m.virtual_media_source?'已开启':'已关闭')+'，开关在上方配置总览「Vidora 挂载」组。';
+  document.getElementById('tmdbStatus').textContent=d.tmdb_configured?'已配置 TMDB 接口密钥（后台自动补全全部缺失 TMDB ID/评分/简介/海报，不靠手动）':'未配置（填入后可自动补全豆瓣/IMDb/文本片单的海报与 TMDB ID）';
+  if(typeof loadTmdbMissing==='function')loadTmdbMissing().then(x=>{if(x&&(x.running||(x.state||{}).running))startTmdbPoll();});
 
   const tr=d.trakt||{};
   document.getElementById('traktAuto').checked=tr.auto_sync!==false;
@@ -3600,29 +4053,54 @@ async function loadDashboard(){
   document.getElementById('traktDiscBtn').style.display=tr.authorized?'inline-flex':'none';
   const trState=tr.sync_state||{};
   if(trState.running){
-    document.getElementById('traktStatus').textContent='状态：正在后台全量拉取 Trakt 数据…';
+    document.getElementById('traktStatus').textContent='状态：Trakt 同步中…';
+    if(typeof _applyTraktState==='function')_applyTraktState(tr);
     startTraktSyncPoll();
   }else{
+    if(typeof _applyTraktState==='function')setTimeout(()=>_applyTraktState(tr),50);
     const lr=tr.last_result;
-    const summary=lr&&lr.ok?` · 上次：新增 ${lr.works_created}、电影已看 ${lr.movies_played_synced}、单集已看 ${lr.episodes_played_synced}、想看 ${lr.watchlist_synced}`:(lr&&lr.error?` · 上次失败：${lr.error}`:'');
+    const summary=lr&&lr.ok?` · 上次：新增 ${Number(lr.works_created)||0}、电影已看 ${Number(lr.movies_played_synced)||0}、单集已看 ${Number(lr.episodes_played_synced)||0}、想看 ${Number(lr.watchlist_synced)||0}`:(lr&&lr.error?` · 上次失败：${esc(lr.error)}`:'');
     const authLabel=tr.authorized?`已授权（${esc(tr.username||'me')}）`:(tr.configured?(tr.username&&tr.credential_source==='custom'?`公开模式（${esc(tr.username)}）`:'未授权，点「一键授权 Trakt」即可'):'内置应用未注入，可在高级选项自填');
     document.getElementById('traktStatus').innerHTML=`状态：<b>${authLabel}</b>${summary}`;
   }
 
-  document.getElementById('srcList').innerHTML=(d.sources||[]).map(s=>{
-    const role=s.kind==='mp'?'订阅中心（置顶）':(s.kind==='emby_provider'?'纯供源池（0污染）':(s.kind==='emby_favorites'?'供源池（旧仅拉收藏）':'全量基本盘'));
-    return `<div class="row">
-      <div><b>${esc(s.name)}</b> <span class="note">· ${role} · ${s.health}</span></div>
-      <div style="display:flex;gap:6px;align-items:center">
-        ${s.kind!=='mp'?`<span class="note">${s.last_success_at?new Date(s.last_success_at).toLocaleDateString('zh-CN'):'未同步'}</span><button class="btn ghost sm" onclick="syncSource('${s.source_id}','${escJs(s.name)}','${s.kind}')" title="${s.kind==='emby'?'全量同步基本盘':'新同步：收藏/历史单向进虚拟库、播放进度双向（需开同步开关）'}">同步</button>`:''}
-        ${s.username?`<button class="btn ghost sm" data-relogin-sid="${s.source_id}" style="${reloginStyle(s.source_id)}" onclick="openReloginModal('${s.source_id}','${escJs(s.name)}','${escJs(s.username)}',${!!s.has_saved_password})" title="输密码重新登录换 token，密码加密存储，401 时自动重登">${reloginLabel(s.source_id)}</button>`:''}
-        <button class="btn ghost sm" onclick="editSourceDisplayName('${s.source_id}','${escJs(s.name)}','${escJs(s.custom_name||'')}')" title="自定义这台 Emby 服的名称，同步到播放器显示">改服名</button>
-        ${s.kind!=='emby'&&s.kind!=='mp'?`<button class="btn danger sm" onclick="deleteSource('${s.source_id}','${escJs(s.name)}')">移除</button>`:''}
-        ${s.kind!=='mp'?`<label class="note ps-toggle-wrap" title="开启后收藏/历史全部单向同步进虚拟库（不推出），播放进度双向同步；详情页打开时拉取、每日对账"><input type="checkbox" class="ps-toggle-input" role="switch" aria-label="${escJs(s.name)} 同步" ${s.progress_sync?'checked':''} onchange="toggleProgressSync('${s.source_id}','${escJs(s.name)}',this)"><span class="ps-toggle" aria-hidden="true"><span class="ps-toggle-text">同步</span></span></label>`:''}
-      </div>
-    </div>`;
-  }).join('')||'<div class="note">暂无来源</div>';
+  document.getElementById('srcList').innerHTML=(()=>{
+    const _fmtT=v=>v?new Date(v).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}):'';
+    const _card=s=>{
+      const role=s.kind==='mp'?'订阅中心':(s.kind==='emby_provider'?'纯供源池':(s.kind==='emby_favorites'?'供源池':'全量基本盘'));
+      const bad=['error','degraded','down','unhealthy'].includes(String(s.health||'').toLowerCase())||!!s.last_error;
+      const dot=`<span style="display:inline-block;width:8px;height:8px;border-radius:50%;flex:none;background:${bad?'#ff453a':'#30d158'}"></span>`;
+      const lat=s.last_latency_ms!=null?` · <span style="${bad?'color:#ff453a;font-weight:600':''}">${s.last_latency_ms}ms</span>`:'';
+      const healthTxt=bad?`<span style="color:#ff453a;font-weight:600">${esc(s.health||'异常')}${s.last_error?' · '+esc(String(s.last_error).slice(0,60)):''}</span>`:esc(s.health||'ok');
+      let syncTxt;
+      if(s.kind==='mp')syncTxt=s.last_success_at?`上次同步 ${_fmtT(s.last_success_at)}`:'待首次同步';
+      else if(!s.progress_sync&&s.kind!=='emby')syncTxt='同步未开启';
+      else if(!s.last_success_at)syncTxt='待首次同步';
+      else syncTxt=`上次同步 ${_fmtT(s.last_success_at)}${s.next_sync_at?' · 下次 '+_fmtT(s.next_sync_at):''}`;
+      const menuItems=[
+        s.username?`<button class="btn ghost sm" data-relogin-sid="${s.source_id}" style="${reloginStyle(s.source_id)};width:100%;justify-content:flex-start" onclick="openReloginModal('${s.source_id}','${escJs(s.name)}','${escJs(s.username)}',${!!s.has_saved_password})" title="输密码重新登录换 token，密码加密存储，401 时自动重登">${reloginLabel(s.source_id)}</button>`:'',
+        `<button class="btn ghost sm" style="width:100%;justify-content:flex-start" onclick="editSourceDisplayName('${s.source_id}','${escJs(s.name)}','${escJs(s.custom_name||'')}')" title="自定义这台 Emby 服的名称，同步到播放器显示">改服名</button>`,
+        (s.kind!=='emby'&&s.kind!=='mp')?`<button class="btn danger sm" style="width:100%;justify-content:flex-start" onclick="deleteSource('${s.source_id}','${escJs(s.name)}')">移除</button>`:'',
+      ].join('');
+      return `<div data-src-card="${s.source_id}" ${s.kind!=='mp'?`draggable="true" ondragstart="_srcDragStart(event,'${s.source_id}')" ondragover="_srcDragOver(event,'${s.source_id}')" ondragend="_srcDragEnd(event)" title="拖动排序，供源池自动同步此顺序"`:''} style="position:relative;padding:10px 12px;border:1px solid var(--border);border-radius:12px;margin-bottom:8px;background:rgba(127,127,127,.05)">
+        <div style="display:flex;align-items:center;gap:8px;min-width:0">
+          ${s.kind!=='mp'?'<span style="cursor:grab;color:var(--muted);flex:none" title="拖动排序">≡</span>':''}${dot}<b style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(s.name)}</b>
+          ${s.is_base?'<span class="mt" style="color:var(--accent);border:1px solid rgba(79,124,255,.45);flex:none">基本盘</span>':''}
+          <span style="flex:1"></span>
+          ${s.kind!=='mp'?`<button class="btn sm" data-sync-btn="${s.source_id}" ${(!s.progress_sync&&s.kind!=='emby')?'disabled style="opacity:.35;cursor:not-allowed;filter:grayscale(.6)"':''} onclick="syncSource('${s.source_id}','${escJs(s.name)}','${s.kind}')" title="${(!s.progress_sync&&s.kind!=='emby')?'同步开关未开启，先打开右侧同步开关':(s.kind==='emby'?'全量同步基本盘':'收藏/历史/进度拉进虚拟库（分发在详情页）')}">同步</button>`:''}
+          ${s.kind!=='mp'?`<label class="note ps-toggle-wrap" title="开启后收藏/历史/进度拉进虚拟库（不推出），分发只在详情页针对这部"><input type="checkbox" class="ps-toggle-input" role="switch" aria-label="${escJs(s.name)} 同步" ${s.progress_sync?'checked':''} onchange="toggleProgressSync('${s.source_id}','${escJs(s.name)}',this)"><span class="ps-toggle" aria-hidden="true"><span class="ps-toggle-text">同步</span></span></label>`:''}
+          <details class="src-menu"><summary class="btn ghost sm" aria-label="更多操作">···</summary><div class="src-menu-pop">${menuItems}</div></details>
+        </div>
+        <div class="note" style="margin-top:4px;font-size:12px">${role} · ${healthTxt}${lat} · <span data-sync-txt="${s.source_id}">${syncTxt}</span></div>
+      </div>`;
+    };
+    const _srcs=d.sources||[];
+    const _mp=_srcs.filter(s=>s.kind==='mp'), _rest=_srcs.filter(s=>s.kind!=='mp');
+    return ((_mp.length?`<div class="note" style="margin:2px 2px 6px;font-weight:600">MoviePilot 订阅中心</div>`+_mp.map(_card).join(''):'')+_rest.map(_card).join(''))
+      ||'<div class="note">暂无来源</div>';
+  })();
 
+  if(typeof _pollPsOnce==='function')setTimeout(_pollPsOnce,50);
   const bk=d.backup_settings||{};
   if(Date.now()-(window._bkSavedAt||0)>=10000){
     document.getElementById('bkEnabled').checked=bk.enabled!==false;
@@ -3644,9 +4122,18 @@ async function loadDashboard(){
 }
 
 let _worksSeq=0;
+async function reviewWork(id,target,curCat,mediaType){
+  const cat=target==='midnight'?'午夜剧场':((curCat&&curCat!=='午夜剧场')?curCat:(mediaType==='tv'?'其他剧集':'其他电影'));
+  try{
+    await api('/api/v1/works/'+id+'/category',{method:'PATCH',body:JSON.stringify({primary_category:cat,sub_category:'',locked:true})});
+    toast(target==='midnight'?'已归午夜剧场':'已归常规（'+cat+'）');
+    await Promise.all([loadDashboard(),loadWorks()]);
+  }catch(e){toast('审核失败：'+e.message);}
+}
 async function loadWorks(){
   const _wseq=++_worksSeq;
   saveRoute();
+  if(state.personName){await loadPersonWorks(_wseq);return;}
   if(state.category==='待观看'||state.category==='观看中'){await loadWatchQueue();return;}
   const q=document.getElementById('q').value.trim();
   const grpEl=document.getElementById('grpSel');
@@ -3657,7 +4144,7 @@ async function loadWorks(){
   const sort=document.getElementById('sortSel').value;
   const p=new URLSearchParams({page:state.page,page_size:48,sort_by:sort,sort_order:state.sortOrder});
   if(q)p.set('q',q);
-  const isMidView=!state.personName&&(state.midnightMode||state.category==='午夜剧场');
+  const isMidView=state.category!=='待审核'&&!state.personName&&(state.midnightMode||state.category==='午夜剧场');
   if(state.smartPlaylistId){
     p.set('smart_playlist_id',state.smartPlaylistId);
   }else if(isMidView){
@@ -3691,6 +4178,7 @@ async function loadWorks(){
   else if(st==='stale')p.set('stale_only','true');
   if(state.collectionId)p.set('collection_id',state.collectionId);
   if(state.personName)p.set('person_name',state.personName);
+  p.set('adult_mode',state.category==='待审核'?'all':(isMidView?'only':currentAdultMode())); /* 无条件传模式（审计 P1-1）：分类/片单/人物/智能片单不漏隔离 */
 
   const rwBar=document.getElementById('rwBar'),rwPills=document.getElementById('rwPills'),rwAct=document.getElementById('rwActions');
   if(state.category==='百看不厌'){
@@ -3757,7 +4245,7 @@ async function loadWorks(){
   // 「全部状态」下拉只显示当前视图内有数据的状态（带数量）；已选状态即使为 0 也保留
   const stEl=document.getElementById('stSel');
   if(stEl&&d.status_counts){
-    const stLabels=[['fav','只看收藏'],['played','已观看'],['unplayed','未观看'],['watching','在看中'],['unrated_played','已看未评分'],['no_source','全服缺源（橙点）'],['stale','源疑似丢失']];
+    const stLabels=[['fav','只看收藏'],['played','已观看'],['unplayed','未观看'],['watching','在看中'],['unrated_played','已看未评分'],['no_source','全服缺源'],['stale','源疑似丢失']];
     const curSt=stEl.value||'all';
     stEl.innerHTML='<option value="all">全部状态（'+(d.status_counts.all||0)+'）</option>'+stLabels
       .filter(([k])=>(d.status_counts[k]||0)>0||k===curSt)
@@ -3774,10 +4262,13 @@ async function loadWorks(){
     subEl.textContent='当前视图仅保留午夜剧场数据 · 刷新停留当前页，按 Esc 键 0.1 秒返回安全常规模式';subEl.style.display='block';backBtn.style.display='inline-flex';
   }else if(state.personName){
     titleEl.textContent='人物作品：'+state.personName;
-    subEl.textContent='包含全库（含午夜剧场）中该演员/导演参演或执导的全部作品';subEl.style.display='block';backBtn.style.display='inline-flex';
+    subEl.textContent=state.viewMode==='normal'?'该演员/导演参演或执导的作品（常规模式已隔离午夜剧场）':'包含全库（含午夜剧场）中该演员/导演参演或执导的全部作品';subEl.style.display='block';backBtn.style.display='inline-flex';
   }else if(state.collectionId){
     titleEl.textContent='片单：'+state.collectionName;
     subEl.textContent='已自动映射为 Vidora「我的片单」BoxSet · 顶部支持按片单顺序或评分/年份自由排序';subEl.style.display='block';backBtn.style.display='inline-flex';
+  }else if(state.category==='待审核'){
+    titleEl.textContent='待审核';
+    subEl.textContent='低置信分类待你手动判断：点卡片下方「归常规」或「归午夜」确认，确认后不再进待审核';subEl.style.display='block';backBtn.style.display='inline-flex';
   }else if(state.category==='待观看'){
     titleEl.textContent='待观看';
     subEl.textContent='标为已观看或播满 90% 后自动归入对应分类媒体库';subEl.style.display='block';backBtn.style.display='inline-flex';
@@ -3798,46 +4289,48 @@ async function loadWorks(){
   updateBackBtn();
 
   const grid=document.getElementById('grid');grid.style.display='';
-  if(!d.items.length){grid.innerHTML='<div class="note">当前筛选暂无作品。</div>';document.getElementById('pager').innerHTML='';return;}
-  grid.innerHTML=d.items.map(w=>{
+  if(!d.items.length){grid.innerHTML='<div class="note">'+(state.category==='待审核'?'暂无待审核，低置信分类都已确认。':'当前筛选暂无作品。')+'</div>';document.getElementById('pager').innerHTML='';return;}
+  grid.innerHTML=d.items.map((w,_idx)=>{
     const sel=state.selected.has(w.work_id);
     const inProg=!w.is_played&&(w.progress_pct||0)>0&&(w.progress_pct||0)<100;
     const isMissing=w.provider_availability==='missing'&&w.asset_status!=='owned';
     const isUnlib=w.asset_status&&w.asset_status!=='owned';
     const unlibLabel=w.source_label||'未入库';
-    const unlibTitle=isMissing?'主库未入库 · 源池全无资源（橙点缺源）':(w.provider_availability==='available'?'主库未入库 · 源池有资源可播（不标橙点）':'主库未入库 · 源池未探测');
+    const unlibTitle=isMissing?'VL 未入库 · 已记账计入总数 · 基本盘没有资源 · 源池全无资源':(w.provider_availability==='available'?'VL 未入库 · 已记账计入总数 · 基本盘没有资源 · 源池有资源可播':'VL 未入库 · 已记账计入总数 · 基本盘没有资源 · 源池未探测');
     const rawPoster=w.poster_url.includes('raw=1')?w.poster_url:(w.poster_url+(w.poster_url.includes('?')?'&raw=1':'?raw=1'));
     return `
-    <div class="poster ${sel?'sel-on':''}" onclick="onPosterClick('${w.work_id}')">
+    <div class="poster ${sel?'sel-on':''}" onclick="onPosterClick('${w.work_id}',this)">
       <div class="img">
         <div class="fallback-t">${esc(w.title)}</div>
         ${w.year?`<div class="fallback-y">${w.year}</div>`:''}
-        <img loading="lazy" decoding="async" alt="${esc(w.title)} 海报" src="${rawPoster}" onerror="this.style.display='none'">
+        <img loading="${_idx<6?'eager':'lazy'}" ${_idx<6?'fetchpriority="high"':''} decoding="async" alt="${esc(w.title)} 海报" src="${safeUrl(rawPoster)}" onerror="this.style.display='none'">
         <div class="img-vignette"></div>
-        ${w.rating?`<span class="score-badge"${isMissing?' style="right:26px"':''}>★ ${Number(w.rating).toFixed(1)}</span>`:''}
-        ${isMissing?'<span class="missing-dot" title="缺源：源池全无资源"></span>':''}
-        ${!state.batchMode&&w.is_pinned?`<span class="pin-badge" title="已置顶">置顶</span>`:(!state.batchMode&&w.is_played?`<span class="played-tick" title="已观看"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg></span>`:'')}
-        ${state.batchMode?`<span class="chk-badge">${sel?'✓':''}</span>`:''}
-        ${(isUnlib||w.personal_rating||(w.rewatch_count||0)>=2||w.rewatch_worthy||w.is_favorite||(w.best_quality&&w.best_quality.includes('2160')))?`<div class="poster-bottom-tags ${inProg?'has-prog':''}">
-          ${isUnlib?'<span class="mt" '+(isMissing?'style="background:#ea580c;color:#fff;border-color:rgba(234,88,12,.6);font-weight:800" ':'')+'title="'+unlibTitle+'">'+unlibLabel+'</span>':''}
-          ${(w.best_quality&&w.best_quality.includes('2160'))?'<span class="mt">4K</span>':''}
-          ${w.is_favorite?'<span class="mt fav">藏</span>':''}
+        ${scoreBadgeHtml(w.rating,w.personal_rating)}
+        ${showPlayedTick(w)?playedTickHtml():''}
+        ${!state.batchMode&&w.is_pinned?`<span class="pin-badge" title="已置顶" ${showPlayedTick(w)?'style="top:36px"':''}>置顶</span>`:''}
+        ${state.batchMode?`<span class="chk-badge" ${showPlayedTick(w)?'style="top:37px"':''}>${sel?'✓':''}</span>`:''}
+        ${(isUnlib||w.watch?.bucket||(w.rewatch_count||0)>=2||w.rewatch_worthy||w.is_favorite)?`<div class="poster-bottom-tags ${inProg?'has-prog':''}" style="padding-right:40px">
+          ${watchBadgeHtml(w.watch?.bucket)}
+          ${isUnlib?unlibBadgeHtml(true,'mt',unlibTitle,w.work_id):''}
+          ${lovedFav(w)?'<span class="mt fav">藏</span>':wantFav(w)?'<span class="mt want">想看</span>':''}
           ${(w.rewatch_count||0)>=2?`<span class="mt" style="color:var(--accent)">重刷×${w.rewatch_count}</span>`:(w.rewatch_worthy?'<span class="mt" style="color:var(--accent)">重刷</span>':'')}
-          ${w.personal_rating?`<span class="mt myr" title="我的个人评分">♥ ${w.personal_rating}</span>`:''}
         </div>`:''}
         ${inProg?`<div class="prog-bar"><i style="width:${w.progress_pct}%"></i></div>`:''}
+        ${favHeartHtml(w.work_id,w.title,lovedFav(w))}
       </div>
       <div class="info">
         <div class="t" title="${esc(w.title)}">${esc(w.title)}</div>
-        <div class="m">${[w.year||'',(w.media_type==='tv'&&w.episode_count)?w.episode_count+'集':''].filter(Boolean).join(' · ')}</div>
+        <div class="m">${esc(yearTypeLine(w.year,w.media_type,w.episode_count))}</div>
+        ${state.category==='待审核'?`<div style="display:flex;gap:6px;margin-top:8px">
+          <button class="btn ghost sm" style="flex:1" onclick="event.stopPropagation();reviewWork('${w.work_id}','normal','${escJs(w.category||'')}','${escJs(w.media_type||'')}')">归常规</button>
+          <button class="btn sm" style="flex:1;background:rgba(192,38,211,.22);border:1px solid rgba(232,121,249,.55);color:#f0abfc" onclick="event.stopPropagation();reviewWork('${w.work_id}','midnight','${escJs(w.category||'')}','${escJs(w.media_type||'')}')">归午夜</button>
+        </div>
+        <div class="m" style="margin-top:5px">当前：${esc(w.category||'未分类')}</div>`:''}
       </div>
     </div>`;
   }).join('');
   const pages=Math.max(1,Math.ceil(d.total/d.page_size));
-  document.getElementById('pager').innerHTML=
-    `<button class="btn ghost sm" ${state.page<=1?'disabled':''} onclick="goPage(${state.page-1})">上一页</button>`+
-    `<span class="note">第 ${state.page} / ${pages} 页 · 共 ${fmt(d.total)} 部</span>`+
-    `<button class="btn ghost sm" ${state.page>=pages?'disabled':''} onclick="goPage(${state.page+1})">下一页</button>`;
+  document.getElementById('pager').innerHTML=pagerHtml(state.page,pages,d.total,'部','goPage');
 }
 
 /* ===== 待观看 / 观看中队列页（v1.9.11 派生判定） ===== */
@@ -3858,20 +4351,28 @@ function wqCardHtml(w){
   const v=w.watch||{},isMovie=w.media_type==='movie';
   const dim=(v.group==='paused'||v.group==='not_in_library')?' is-dim':'';
   let badges='';
+  /* v2.5.97 哥哥定：待观看/观看中不存在已看完，不贴已看绿勾；电影标保留左上角。
+     有新集标同在左上（剧集无电影标，不冲突）。评分右上公众+个人与片库统一（v2.5.96 已加）。 */
   if(isMovie)badges+='<div class="subs-badge movie">电影</div>';
-  else if(v.group==='new')badges+='<div class="subs-badge today">有新集</div>';
+  if(v.group==='new')badges+='<div class="subs-badge today">有新集</div>';
   if(v.group==='paused')badges+='<div class="subs-badge-r" style="background:rgba(51,65,85,.86);color:#e2e8f0">已暂停</div>';
   else if(v.bucket==='caught_up')badges+='<div class="subs-badge-r" style="background:rgba(58,110,165,.78);color:#dbeafe">等待更新</div>';
-  if(w.asset_status!=='owned'&&w.provider_availability==='missing')badges+='<div class="missing-dot" title="缺源：源池全无资源" style="top:'+((v.group==='paused'||v.bucket==='caught_up')?1:7)+'px;right:'+((v.group==='paused'||v.bucket==='caught_up')?1:7)+'px"></div>';
-  if(!v.playable)badges+='<div class="subs-badge-un" title="主库未入库 · 源池全无资源（橙点缺源）">未入库</div>';
-  else if(!v.in_library)badges+='<div class="subs-badge-lib" title="主库未入库 · 源池有资源可播（不标橙点）">未入库</div>';
-  /* v2.3.37 老板定：待观看/观看中海报下方不加信息，只留标题（移出/搁置按钮保留，详情页仍可看进度） */
-  const line2='';
+  let _wqBottom='';
+  if(!v.playable)_wqBottom+=unlibBadgeHtml(true,'subs-badge-un','VL 未入库 · 已记账计入总数 · 基本盘没有资源 · 源池全无资源',w.work_id);
+  else if(!v.in_library)_wqBottom+=unlibBadgeHtml(true,'subs-badge-un','VL 未入库 · 已记账计入总数 · 基本盘没有资源 · 源池有资源可播',w.work_id);
+  if(lovedFav(w))_wqBottom+='<span class="subs-fav-badge" data-work-id="'+esc(w.work_id)+'">藏</span>';else if(wantFav(w))_wqBottom+='<span class="subs-fav-badge want" data-work-id="'+esc(w.work_id)+'">想看</span>';
+  if((w.rewatch_count||0)>=2)_wqBottom+='<span class="subs-fav-badge" style="color:var(--accent);background:rgba(7,9,14,.62);border-color:rgba(255,255,255,.14)">重刷×'+w.rewatch_count+'</span>';else if(w.rewatch_worthy)_wqBottom+='<span class="subs-fav-badge" style="color:var(--accent);background:rgba(7,9,14,.62);border-color:rgba(255,255,255,.14)">重刷</span>';
+  if(_wqBottom)badges+='<div class="subs-bottom-tags">'+_wqBottom+'</div>';
+  /* v2.5.96 哥哥定全局统一：观看中/待观看评分与片库同款（右上角公众+个人正下方），
+     年份行写电影/电视剧；右上角有状态标时评分列下移避让 */
+  badges+=scoreBadgeHtml(w.rating,w.personal_rating,(v.group==='paused'||v.bucket==='caught_up')?34:0);
+  const line2=yearTypeLine(w.year,w.media_type,w.episode_count);
   const pct=v.bucket==='queued'?0:Math.min(100,v.progress_pct||0);
   return '<div class="subs-item'+dim+'">'
     +'<div class="subs-thumb" onclick="openDetail(\''+w.work_id+'\')">'
-    +'<img src="'+esc(w.poster_url)+'" loading="lazy" decoding="async" alt="" onerror="this.style.display=\'none\'">'
+    +'<img src="'+safeUrl(w.poster_url)+'" loading="lazy" decoding="async" alt="" onerror="this.style.display=\'none\'">'
     +'<div class="subs-fade"></div>'+badges
+    +favHeartHtml(w.work_id,w.title,lovedFav(w))
     +(pct>0?'<div class="subs-progress"><div class="subs-progress-fill" style="width:'+Math.max(6,pct)+'%;background:#22c55e"></div></div>':'')
     +'</div><div class="subs-meta"><div class="subs-title" title="'+esc(w.title)+'">'+esc(w.title)+'</div>'
     +(line2?'<div class="subs-line2" title="'+esc(line2)+'">'+esc(line2)+'</div>':'')
@@ -3939,13 +4440,49 @@ function toggleSortOrder(){
   state.sortOrder=state.sortOrder==='desc'?'asc':'desc';
   syncSortDirBtn();state.page=1;loadWorks();
 }
+function pagerHtml(cur,pages,total,unit,fn){
+  const disPrev=cur<=1?'disabled':'',disNext=cur>=pages?'disabled':'';
+  return `<button class="btn ghost sm" ${disPrev} onclick="${fn}(1)">首页</button>`+
+    `<button class="btn ghost sm" ${disPrev} onclick="${fn}(${cur-1})">上一页</button>`+
+    `<span class="note">第 ${cur} / ${pages} 页 · 共 ${fmt(total)} ${unit}</span>`+
+    `<button class="btn ghost sm" ${disNext} onclick="${fn}(${cur+1})">下一页</button>`+
+    `<button class="btn ghost sm" ${disNext} onclick="${fn}(${pages})">尾页</button>`+
+    `<span class="pager-jump"><span class="note">跳转</span><input id="${fn}Jump" type="number" min="1" max="${pages}" value="${cur}" aria-label="跳转页数" onkeydown="if(event.key==='Enter')jumpPager('${fn}',${pages},this)"><span class="note">页</span><button class="btn ghost sm" onclick="jumpPager('${fn}',${pages},document.getElementById('${fn}Jump'))">跳转</button></span>`;
+}
+function jumpPager(fn,pages,input){
+  let v=parseInt(input&&input.value,10);
+  if(!Number.isFinite(v))v=1;
+  v=Math.min(pages,Math.max(1,v));
+  if(input)input.value=v;
+  window[fn](v);
+}
+function goHistPage(p){state.histPage=p;loadHistory();window.scrollTo({top:0,behavior:'smooth'});}
+function goRatePage(p){state.ratePage=p;loadRatingsWorks();window.scrollTo({top:0,behavior:'smooth'});}
 function goPage(p){state.page=p;loadWorks();window.scrollTo({top:0,behavior:'smooth'});}
+/* v2.5.85 模式切换提速：空闲预取相邻档 dashboard+首页 works 进前端 SWR 缓存，
+   切过去直接秒渲染。常规档绝不预取午夜数据（客厅安全，内存里也不留午夜标题）。 */
+let _prefetchTimer=null;
+function prefetchModeCaches(){
+  clearTimeout(_prefetchTimer);
+  const run=()=>{
+    const cur=state.viewMode;
+    const targets=cur==='midnight'?['exclude','all']:(cur==='all'?['exclude']:['all']);
+    const pureHome=!state.category&&!state.collectionId&&!state.personName&&!state.smartPlaylistId;
+    targets.forEach(am=>{
+      api('/api/v1/dashboard?adult_mode='+am).catch(()=>{});
+      if(pureHome)api('/api/v1/works?page=1&page_size=48&sort_by=featured&sort_order=desc&adult_mode='+am).catch(()=>{});
+    });
+  };
+  if(window.requestIdleCallback)_prefetchTimer=requestIdleCallback(run,{timeout:2500});
+  else _prefetchTimer=setTimeout(run,900);
+}
 async function setViewMode(mode,opts){
   const m=(mode==='midnight'||mode==='all')?mode:'normal';
   state.viewMode=m;
   state.midnightMode=(m==='midnight');
   state.hideAdult=(m==='normal');
   state.page=1;state.histPage=1;state.ratePage=1;
+  if(m!=='midnight'&&state.category==='待审核')state.category=''; /* v2.5.80 离开午夜退出待审核 */
   if(state.tab==='library'){
     if(m==='midnight'&&state.category!=='待观看'&&state.category!=='观看中'&&state.category!=='百看不厌'&&state.category!=='影视收藏'){
       state.category='午夜剧场';
@@ -3955,9 +4492,12 @@ async function setViewMode(mode,opts){
   }
   syncMidnightBtn();
   updateNavActive();
+  /* v2.5.48：模式保存与数据加载并行，先渲染后补数，不再 await 保存
+     （旧实现等 POST 全程才开始拉 dashboard/works）。 */
   if(!opts||opts.syncPlayer!==false){
-    try{await syncPlayerModeFromView();}catch(_){toast('Web 模式已切换，播放器模式同步失败，请重试');}
+    syncPlayerModeFromView().catch(()=>toast('Web 模式已切换，播放器模式同步失败，请重试'));
   }
+  const _grid=document.getElementById('grid');if(_grid)_grid.style.opacity='.45';
   const tasks=[loadDashboard()];
   if(state.tab==='history')tasks.push(loadHistory());
   else if(state.tab==='persons')tasks.push(loadFavoritePersons());
@@ -3968,8 +4508,10 @@ async function setViewMode(mode,opts){
   else if(state.tab==='mapping')tasks.push(loadEmbyViewsSettings(),loadBoxsetsOrder());
   else if(state.tab==='board')tasks.push(loadProviderStats('board'));
   else tasks.push(loadWorks());
-  await Promise.all(tasks);
-  if(state.tab!=='subs')loadSubsWall().catch(()=>{});
+  try{await Promise.all(tasks);}finally{if(_grid)_grid.style.opacity='';}
+  /* v2.5.85：订阅墙不在当前页时延后空闲再拉，不与海报抢带宽/CPU */
+  if(state.tab!=='subs')setTimeout(()=>{if(state.tab!=='subs')loadSubsWall().catch(()=>{});},1400);
+  prefetchModeCaches();
 }
 function toggleHideAdult(){setViewMode(state.viewMode==='midnight'?'normal':'midnight');}
 function toggleAdultFilter(){setViewMode(state.viewMode==='midnight'?'normal':'midnight');}
@@ -3980,10 +4522,17 @@ document.addEventListener('keydown',e=>{
   }
 });
 
-function onPosterClick(id){
+function onPosterClick(id,el){
   if(state.batchMode){
-    if(state.selected.has(id))state.selected.delete(id);else state.selected.add(id);
-    updateBatchBar();loadWorks();return;
+    const on=!state.selected.has(id);
+    if(on)state.selected.add(id);else state.selected.delete(id);
+    /* 本地切 class，不全量 loadWorks（审计：批量勾选性能） */
+    const card=el||[...document.querySelectorAll('.poster')].find(c=>(c.getAttribute('onclick')||'').includes("'"+id+"'"));
+    if(card){card.classList.toggle('sel-on',on);
+      let chk=card.querySelector('.chk-badge');
+      if(!chk){chk=document.createElement('span');chk.className='chk-badge';(card.querySelector('.img')||card).appendChild(chk);}
+      chk.textContent=on?'✓':'';}
+    updateBatchBar();return;
   }
   openDetail(id);
 }
@@ -4012,7 +4561,9 @@ async function runBatch(action){
   toast(`批量操作完成：处理 ${r.affected} 部`);
   clearBatch();await Promise.all([loadDashboard(),loadWorks()]);
 }
-async function ensureCollections(){if(!state.collections.length){state.collections=await api('/api/v1/collections');}return state.collections;}
+async function ensureCollections(){const am=currentAdultMode();
+  if(!state.collections.length||state._collectionsMode!==am){state.collections=await api('/api/v1/collections?adult_mode='+am);state._collectionsMode=am;}
+  return state.collections;}
 
 async function openDetail(id){
   const [w,cols]=await Promise.all([api('/api/v1/works/'+id),ensureCollections()]);
@@ -4022,25 +4573,25 @@ async function openDetail(id){
   const colOpts=cols.length?cols.map(c=>`<option value="${c.collection_id}">${esc(c.name)} (${c.count})</option>`).join(''):'<option value="">暂无片单</option>';
   document.getElementById('modalBody').innerHTML=`
     <div class="hero">
-      <div class="hero-bg" style="background-image:url('/emby/Items/${w.emby_id}/Images/Backdrop'),url('${w.poster_url}')"></div>
+      <div class="hero-bg" style="background-image:url('/emby/Items/${escJs(w.emby_id)}/Images/Backdrop'),url('${escJs(safeUrl(w.poster_url).replace(/&amp;/g,'&'))}')"></div>
       <div class="hero-grad"></div>
       <div class="hero-inner">
-        <img class="detail-poster" src="${w.poster_url}" onerror="this.style.visibility='hidden'">
+        <div class="detail-poster-wrap"><img class="detail-poster" src="${safeUrl(w.poster_url)}" onerror="this.style.visibility='hidden'"><span id="detailPlayedTick">${showPlayedTick(w)?playedTickHtml():''}</span>${favHeartHtml(w.work_id,w.title,lovedFav(w))}</div>
         <div style="flex:1;min-width:220px">
           <h2 style="margin:0 0 6px;font-size:22px">${esc(w.title)} ${w.year?'<span style="opacity:.65;font-weight:400">('+w.year+')</span>':''}</h2>
-          <div class="note" style="color:var(--gold);font-weight:600;margin-bottom:6px">
-            ${w.rating?'★ '+Number(w.rating).toFixed(1):''}${m.critic_rating?' · 影评 '+m.critic_rating+'%':''}${m.official_rating?' · '+m.official_rating:''}${mins?' · '+mins:''}${m.status?' · '+(m.status==='Ended'?'已完结':'连载中'):''}
+          <div class="note" style="color:var(--gold);font-weight:600;margin-bottom:2px">
+            ${w.rating?'★ 公众评分 '+Number(w.rating).toFixed(1):'★ 公众评分 —'}${m.critic_rating?' · 影评 '+esc(m.critic_rating)+'%':''}${m.official_rating?' · '+esc(m.official_rating):''}${mins?' · '+mins:''}${m.status?' · '+(m.status==='Ended'?'已完结':'连载中'):''}
           </div>
-          <div class="note">${(w.genres||[]).join(' / ')||'—'} · ${(w.origin_country||[]).join(' / ')||'—'} · 分类：<b>${esc(w.top_group||'')} · ${esc(w.category)}${w.sub_category?' · '+esc(w.sub_category):''}</b>${w.category_locked?' (已锁)':''}</div>
+          <div class="note" id="detailPersonalRating" style="color:#e9d5ff;font-size:13.5px;font-weight:700;line-height:1.5;margin:1px 0 6px;text-shadow:0 1px 8px rgba(0,0,0,.65)">${ratingHeartHtml} 个人评分 ${w.personal_rating?w.personal_rating+'/10':'未评分'}</div>
+          <div class="note">${esc((w.genres||[]).join(' / '))||'—'} · ${esc((w.origin_country||[]).join(' / '))||'—'} · 分类：<b>${esc(w.top_group||'')} · ${esc(w.category)}${w.sub_category?' · '+esc(w.sub_category):''}</b>${w.category_lock_label?' ('+esc(w.category_lock_label)+')':(w.category_locked?' (已锁)':'')}</div>
           <div class="note" style="margin-top:4px">TMDB ${w.tmdb_id?`<a href="https://www.themoviedb.org/${w.media_type==='movie'?'movie':'tv'}/${w.tmdb_id}" target="_blank" rel="noopener noreferrer" title="新窗口打开 TMDB 条目"><code>${w.tmdb_id}</code></a>`:'<code>—</code>'} · IMDb ${w.imdb_id?`<a href="https://www.imdb.com/title/${w.imdb_id}/" target="_blank" rel="noopener noreferrer" title="新窗口打开 IMDb 条目"><code>${w.imdb_id}</code></a>`:'<code>—</code>'}</div>
           <div class="status-badges" id="detailStatusBadges">
-            <span class="sbadge ${w.asset_status==='owned'?'ok':'warn'}"><b>${esc(w.source_label||(w.asset_status==='owned'?'已入库':'未入库'))}</b>${w.asset_status!=='owned'?' · 主库没有':''}</span>
+            ${w.asset_status==='owned'?'<span class="sbadge ok"><b>已入库</b></span>':'<span class="sbadge unlib-badge intent" data-work-id="'+esc(w.work_id)+'" title="VL 未入库 · 已记账计入总数 · 基本盘没有资源"><b>未入库</b> · 基本盘没有</span>'}
             ${w.provider_availability==='available'?'<span class="sbadge srcok">源池有资源可播</span>':w.provider_availability==='missing'?'<span class="sbadge warn">源池全无资源</span>':w.asset_status!=='owned'?'<span class="sbadge">源池未探测</span>':''}
-            ${w.watch?`<span class="sbadge">追看 <b>${esc(w.watch.watch_label||w.watch.bucket_label||'')}</b>${w.watch.bucket==='watching'&&w.media_type!=='movie'?' · 已看 '+(w.watch.ep_played||0)+'/已播 '+(w.watch.ep_aired||0)+' · 还差 '+(w.watch.ep_remaining||0)+' 集':''}</span>${(w.watch.source_labels||[]).length?`<span class="sbadge">来源 ${esc(w.watch.source_labels.join(' · '))}</span>`:''}`:''}
-            ${w.best_quality?`<span class="sbadge">画质 <b>${esc(w.best_quality)}</b></span>`:''}
+            ${w.watch?watchBadgeHtml(w.watch.bucket,'sbadge')+(w.watch.bucket==='watching'&&w.media_type!=='movie'?`<span class="sbadge">已看 ${w.watch.ep_played||0}/${w.watch.ep_aired||0} · 还差 ${w.watch.ep_remaining||0} 集</span>`:'')+((w.watch.source_labels||[]).length?`<span class="sbadge">来源 ${esc(w.watch.source_labels.join(' · '))}</span>`:''):''}
           </div>
           <div class="detail-actions">
-            <button id="detailFavBtn" class="btn ${w.is_favorite?'':'ghost'} sm" onclick="toggleFav('${w.work_id}',${!w.is_favorite})">${w.is_favorite?'★ 已收藏':'☆ 加入收藏'}</button>
+            <button id="detailFavBtn" class="btn ${lovedFav(w)?'':'ghost'} sm" onclick="toggleFav('${w.work_id}',${!lovedFav(w)})">${lovedFav(w)?'★ 已收藏':wantFav(w)?'☆ 加入真收藏':'☆ 加入收藏'}</button>
             ${(w.asset_status!=='owned'||w.provider_availability==='missing')?`<button id="detailMpSubBtn" class="btn ${w.subscription&&w.subscription.status!=='ended'?'':'ghost'} sm" ${w.mp_configured?'':'disabled title="尚未配置 MoviePilot 地址或 API Token"'} onclick="toggleMpSubscribe('${w.work_id}',${!!(w.subscription&&w.subscription.status!=='ended')})">${w.subscription&&w.subscription.status!=='ended'?'✓ 已在MP订阅 · 取消':'＋ 加入MP订阅'}</button>`:''}
             <button id="detailPlayedBtn" class="btn ${w.is_played?'':'ghost'} sm" onclick="togglePlayed('${w.work_id}',${!w.is_played})">${w.is_played?'✓ 已观看':'○ 标为已看'}</button>
             <select id="addColSel" class="sel" style="height:30px;font-size:12px">${colOpts}</select>
@@ -4065,9 +4616,12 @@ async function openDetail(id){
         <div class="rate-box">
           <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px">
             <div style="font-size:13px;font-weight:600">我的评分（1~10 整分 · 8 分以上自动收藏 · 10 分或标「值得重刷」进「百看不厌」）</div>
-            <div style="display:flex;gap:6px;align-items:center">
-              <button class="btn ${w.rewatch_worthy?'':'ghost'} sm" onclick="saveReview('${w.work_id}',{rewatch_worthy:${!w.rewatch_worthy}})">${w.rewatch_worthy?'★ 值得重刷':'☆ 值得重刷'}</button>
-              <button class="btn ghost sm" onclick="saveReview('${w.work_id}',{rewatch_count:${(w.rewatch_count||0)+1}})">已刷 ${w.rewatch_count||0} 次 (+1)</button>
+            <div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">
+              <div style="display:flex;gap:6px;align-items:center">
+                <button class="btn ${w.rewatch_worthy?'':'ghost'} sm" onclick="saveReview('${w.work_id}',{rewatch_worthy:${!w.rewatch_worthy}})">${w.rewatch_worthy?'★ 值得重刷':'☆ 值得重刷'}</button>
+                <button class="btn ghost sm" onclick="saveReview('${w.work_id}',{rewatch_count:${(w.rewatch_count||0)+1}})">已刷 ${w.rewatch_count||0} 次 (+1)</button>
+              </div>
+              <div id="rateSaveMsg" style="min-height:16px;font-size:12px;font-weight:600;text-align:right"></div>
             </div>
           </div>
           <div class="rate-nums">
@@ -4091,7 +4645,7 @@ async function openDetail(id){
           const role=p.Type==='Director'?'导演':'演员';
           const _dsc=(_detailWork&&_detailWork.category==='午夜剧场')||state.viewMode==='midnight'?'midnight':'regular';
           const isF=(state.favPersons||[]).some(fp=>String(fp.name||'').toLowerCase()===nm.toLowerCase()&&(fp.scope||'regular')===_dsc);
-          const safeNm=nm.replace(/\\/g,'\\\\').replace(/'/g,"\\'");
+          const safeNm=escJs(nm);
           return `<span class="pchip"><span class="pname" title="查看该人物全部作品" onclick="viewPersonWorks(decodeURIComponent('${encodeURIComponent(nm)}'))">${esc(nm)}${p.Type==='Director'?' (导)':''}</span><button class="pstar ${isF?'on':''}" title="${isF?'取消收藏人物':'收藏该人物'}" onclick="toggleFavPersonQuick('${safeNm}','${role}')">${isF?'★':'☆'}</button></span>`;
         }).join('')}</div></div>`:''}
         ${(m.studios||[]).length?`<div class="note" style="margin-top:4px"><b>出品：</b>${esc((m.studios||[]).map(s=>s.Name).join(' · '))}</div>`:''}
@@ -4101,7 +4655,7 @@ async function openDetail(id){
           <label class="note">二级</label><select id="catSel" class="sel" style="height:30px;font-size:12px">${catOptions(w.top_group,w.category)}</select>
           <label class="note">地区</label><select id="catRegionSel" class="sel" style="height:30px;font-size:12px">${REGION_CATS.map(c=>`<option value="${c}" ${c===w.sub_category?'selected':''}>${c}</option>`).join('')}</select>
           <button class="btn ghost sm" onclick="saveCat('${w.work_id}')">手动修改并锁定分类</button>
-          <button class="btn danger sm" onclick="deleteToTombstone('${w.work_id}','${w.title.replace(/'/g,'')}')">移入墓碑回收站</button>
+          <button class="btn danger sm" onclick="deleteToTombstone('${w.work_id}','${escJs(w.title)}')">移入墓碑回收站</button>
         </div>
       </div>
       <div id="dt-streams" style="display:none">
@@ -4176,6 +4730,7 @@ async function togglePlayed(id,val){
     _detailWork.is_played=!!val;
     const pb=document.getElementById('detailPlayedBtn');
     if(pb){pb.textContent=val?'✓ 已观看':'○ 标为已看';pb.className='btn '+(val?'':'ghost')+' sm';pb.setAttribute('onclick',`togglePlayed('${id}',${!val})`);}
+    const pt=document.getElementById('detailPlayedTick');if(pt)pt.innerHTML=val?playedTickHtml():'';
     const badges=document.getElementById('detailStatusBadges');
     if(badges&&val){
       badges.querySelectorAll('.sbadge').forEach(b=>{if(b.textContent.includes('追看'))b.innerHTML='追看 <b>已看完</b>';});
@@ -4216,7 +4771,7 @@ async function saveReview(id,patch){
         favorites:_oldFav==null?0:((r.is_favorite?1:0)-(_oldFav?1:0)),
       });
     }
-    patchPosterRating(id,r.personal_rating,r.is_favorite);
+    patchPosterRating(id,r.personal_rating,r.is_favorite);_syncFavHearts(id,!!r.is_favorite);const _dpr=document.getElementById('detailPersonalRating');if(_dpr)_dpr.innerHTML=ratingHeartHtml+' 个人评分 '+(r.personal_rating?r.personal_rating+'/10':'未评分');
     return;
   }
   toast('已保存个人评分与重刷记录');
@@ -4325,9 +4880,9 @@ async function setCollectionAssignment(boxId,containerKey){
 function plPosterHtml(covers,fallbackUrl,onclickAttr){
   const list=(covers||[]).filter(Boolean).slice(0,4);
   const click=onclickAttr?` onclick="${onclickAttr}" style="cursor:pointer"`:'';
-  if(list.length>=4)return `<div class="pl-poster"${click}>${list.map(u=>`<img loading="lazy" decoding="async" src="${u}" alt="">`).join('')}</div>`;
+  if(list.length>=4)return `<div class="pl-poster"${click}>${list.map(u=>`<img loading="lazy" decoding="async" src="${safeUrl(u)}" alt="">`).join('')}</div>`;
   const one=list[0]||fallbackUrl||'';
-  if(one)return `<div class="pl-poster one"${click}><img loading="lazy" decoding="async" src="${one}" alt=""></div>`;
+  if(one)return `<div class="pl-poster one"${click}><img loading="lazy" decoding="async" src="${safeUrl(one)}" alt=""></div>`;
   return `<div class="pl-poster one"${click}><div class="pl-empty">暂无海报</div></div>`;
 }
 let _colSeq=0;
@@ -4344,11 +4899,11 @@ async function loadCollections(){
   ]);
   }catch(e){toast('片单加载失败：'+e.message);return;}
   if(_cseq!==_colSeq)return;
-  _smartPlCache=spList;_smartTplCache=tplList;state.collections=list;
+  _smartPlCache=spList;_smartTplCache=tplList;state.collections=list;state._collectionsMode=am;
   const spBox=document.getElementById('smartPlList');
   if(spBox){
     spBox.innerHTML=spList.length?spList.map((sp,idx)=>{
-      const sn=String(sp.name||'').replace(/\\/g,'\\\\').replace(/'/g,"\\'");
+      const sn=escJs(sp.name);
       return `<div class="sp-card">
         ${plPosterHtml(sp.covers,'',`viewSmartPlaylist('${sp.id}','${sn}')`)}
         <div class="pl-body">
@@ -4403,7 +4958,7 @@ async function loadCollections(){
     </div>`;
   }
   document.getElementById('colList').innerHTML=midHintHtml+(list.length?list.map((c,i)=>{
-    const safeName=c.name.replace(/\\/g,'\\\\').replace(/'/g,"\\'");
+    const safeName=escJs(c.name);
     return `<div class="col-card">
       ${plPosterHtml(c.covers,c.poster_url||c.cover_url,`viewCollection('${c.collection_id}','${safeName}')`)}
       <div class="col-body">
@@ -4556,8 +5111,8 @@ function renderBoxsetsOrderEditor(){
   el.innerHTML=_boxsetItems.length?_boxsetItems.map((x,i)=>{
     const vis=x.visible!==false;
     const kLabel=x.kind==='custom'?'自定义片单':(x.kind==='smart_rule'?'智能规则片单':(x.kind==='sublist'?'子片单':'智能情景合集'));
-    const safeNm=String(x.name||'').replace(/\\/g,'\\\\').replace(/'/g,"\\'");
-    const safeId=String(x.id||'').replace(/\\/g,'\\\\').replace(/'/g,"\\'");
+    const safeNm=escJs(x.name);
+    const safeId=escJs(x.id);
     return `
     <div class="vm-row ${vis?'':'is-hidden'}" draggable="true" data-idx="${i}"
          ondragstart="onBoxsetDragStart(event,${i})" ondragover="onBoxsetDragOver(event,${i})"
@@ -4664,14 +5219,14 @@ async function loadFavoritePersons(){
   state.favPersons=list;
   const el=document.getElementById('personList');if(!el)return;
   el.innerHTML=list.length?list.map(p=>{
-    const safeNm=p.name.replace(/\\/g,'\\\\').replace(/'/g,"\\'");
-    const ava=p.avatar_url?`<img src="${p.avatar_url}" onerror="this.remove()">`:esc((p.name||'?')[0]);
+    const safeNm=escJs(p.name);
+    const ava=p.avatar_url?`<img src="${safeUrl(p.avatar_url)}" onerror="this.remove()">`:esc((p.name||'?')[0]);
     return `<div class="person-card">
       <div class="person-top">
         <div class="person-ava">${ava}</div>
         <div style="min-width:0;flex:1">
           <div style="font-size:15px;font-weight:700;color:var(--text)">${esc(p.name)}${state.viewMode==='all'?`<span class="note" style="font-size:11px;font-weight:400;margin-left:6px">${p.scope==='midnight'?'午夜':'常规'}</span>`:''}</div>
-          <div class="note" style="font-size:12px">${esc(p.role||'演员')} · 库内 <b>${p.work_count}</b> 部作品</div>
+          <div class="note" style="font-size:12px">${esc(p.role||'演员')} · 库内 <b>${p.work_count}</b> 部${p.tmdb_work_count?' · TMDB 全部 <b>'+p.tmdb_work_count+'</b> 部':''}</div>
         </div>
       </div>
       ${p.sample_titles&&p.sample_titles.length?`<div class="note" style="font-size:12px">库内作品：${esc(p.sample_titles.join(' / '))}</div>`:(p.known_for&&p.known_for.length?`<div class="note" style="font-size:12px">代表作：${esc(p.known_for.join(' / '))}</div>`:'<div class="note" style="font-size:12px">当前库内暂无匹配作品，后续入库自动关联</div>')}
@@ -4695,7 +5250,7 @@ async function searchFavPerson(){
     const d=await api('/api/v1/persons/search?q='+encodeURIComponent(kw)+'&adult_mode='+currentAdultMode());
     _pfCandItems=d.items||[];
     const cards=_pfCandItems.map((p,idx)=>{
-      const ava=p.avatar_url?`<img src="${p.avatar_url}" style="width:100%;height:100%;object-fit:cover" onerror="this.remove()">`:esc((p.name||'?')[0]);
+      const ava=p.avatar_url?`<img src="${safeUrl(p.avatar_url)}" style="width:100%;height:100%;object-fit:cover" onerror="this.remove()">`:esc((p.name||'?')[0]);
       const kf=(p.known_for&&p.known_for.length)?p.known_for.join(' · '):'暂无代表作信息';
       return `<div class="person-card" style="padding:12px">
         <div class="person-top">
@@ -4865,7 +5420,7 @@ async function loadHistory(){
   const srcItems=(fc.sources||[]).slice();
   if(srcCur&&!srcItems.some(x=>x.name===srcCur))srcItems.push({name:srcCur,count:0});
   const _srcLabel=n=>{const m=/^Emby\((.+)\)$/.exec(n);return m?('Emby · '+m[1]):n;};
-  srcSel.innerHTML='<option value="">全部来源</option>'+srcItems.map(x=>`<option value="${esc(x.name)}">${esc(_srcLabel(x.name))} (${fmt(x.count)})</option>`).join('');
+  srcSel.innerHTML='<option value="">全部来源</option>'+srcItems.map(x=>`<option value="${esc(x.name)}">${esc(_srcLabel(x.name))}${x.sync_enabled===false?' · 未同步':''} (${fmt(x.count)})</option>`).join('');
   srcSel.value=srcCur;
   const _mc={};(fc.media||[]).forEach(x=>_mc[x.name]=x.count);
   const tSel=document.getElementById('histType');
@@ -4885,21 +5440,21 @@ async function loadHistory(){
       const _now=new Date(),_diff=dt?Math.floor((new Date(_now.getFullYear(),_now.getMonth(),_now.getDate())-new Date(dt.getFullYear(),dt.getMonth(),dt.getDate()))/864e5):null;
       const _rel=_diff===0?'今天':_diff===1?'昨天':'';
       const _wk=dt?'周'+'日一二三四五六'[dt.getDay()]:'';
-      const _label=dt?((_rel?_rel+' · ':'')+(dt.getFullYear()!==_now.getFullYear()?dt.getFullYear()+' 年 ':'')+(dt.getMonth()+1)+' 月 '+dt.getDate()+' 日'):'更早记录';
+      const _label=dt?((_rel?_rel+' · ':'')+(dt.getFullYear()!==_now.getFullYear()?dt.getFullYear()+' 年 ':'')+(dt.getMonth()+1)+' 月 '+dt.getDate()+' 日'):'时间未知';
       html+=`<div class="tl-month${foldIsClosed('hist:'+dKey,false)?' closed':''}" data-fold-key="hist:${dKey}" title="点标题或空白处展开/收起" aria-expanded="${String(!foldIsClosed('hist:'+dKey,false))}">${foldChevHtml()}${_label}${_wk?`<span class="tl-date-sub">${_wk}</span>`:''}<span class="tl-count">${_dayCounts[dKey]} 条</span></div><div class="tl-grid">`;
     }
     const epTag=it.episode_label?`<span class="tl-badge ep">${esc(it.episode_label)}${it.episode_count>1?' · '+it.episode_count+'集':''}</span>`:(it.season!=null&&it.episode!=null)?`<span class="tl-badge ep">S${String(it.season).padStart(2,'0')}E${String(it.episode).padStart(2,'0')}</span>`:'';
     const timeStr=dt?dt.toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',hour12:false}):'—';
-    const stTag=it.status==='在看中'?`<span class="tl-badge watch">在看中${it.progress_pct?' '+it.progress_pct+'%':''}</span>`:it.status?`<span class="tl-badge fin">已看完</span>`:'';
+    const stTag=it.status==='在看中'||it.status==='观看中'?watchBadgeHtml('watching')+(it.progress_pct?`<span class="tl-badge watch">${it.progress_pct}%</span>`:''):it.status?`<span class="tl-badge fin">已看完</span>`:'';
     const progBar=(it.status==='在看中'&&it.progress_pct)?`<div class="tl-prog"><i style="width:${Math.min(100,it.progress_pct)}%"></i></div>`:'';
     const extra=[it.rating?'★ '+Number(it.rating).toFixed(1):'',it.runtime_min?it.runtime_min+' 分钟':'',it.rewatch_count>1?'看过 '+it.rewatch_count+' 次':''].filter(Boolean).join(' · ');
     const genres=(it.genres||[]).slice(0,3).join(' · ');
     const source=String(it.source||'').replace(/\s*·\s*(在看中|已看完)\s*$/,'');
     html+=`<div class="tl-row" onclick="openDetail('${it.work_id}')">
-      <img class="tl-thumb" loading="lazy" decoding="async" src="${it.poster_url}" onerror="this.style.visibility='hidden'">
+      <div class="thumb-wrap"><img class="tl-thumb" loading="lazy" decoding="async" src="${safeUrl(it.poster_url)}" onerror="this.style.visibility='hidden'">${it.status==='已看完'||it.status==='已观看'?playedTickHtml('sm'):''}${favHeartHtml(it.work_id,it.title,it.is_favorite,'sm')}</div>
       <div class="tl-main">
-        <div class="tl-title"><span class="tl-name">${esc(it.title)}</span>${epTag}${stTag}${it.personal_rating?`<span class="tl-badge myr" title="我的个人评分">♥ ${it.personal_rating}/10</span>`:''}</div>
-        <div class="tl-sub">${esc(it.category)}${it.year?' · '+it.year:''}${extra?' · '+extra:''}</div>
+        <div class="tl-title"><span class="tl-name">${esc(it.title)}</span>${epTag}${stTag}${it.personal_rating?`<span class="tl-badge myr" title="我的个人评分">${ratingHeartHtml}${it.personal_rating}/10</span>`:''}</div>
+        <div class="tl-sub">${esc(it.category)}${yearTypeLine(it.year,it.media_type)?' · '+esc(yearTypeLine(it.year,it.media_type)):''}${extra?' · '+extra:''}</div>
         ${progBar}
         <div class="tl-foot"><span class="tl-source">${source?'来源：'+esc(source):''}</span><span class="tl-time">${timeStr}</span></div>
       </div>
@@ -4908,10 +5463,7 @@ async function loadHistory(){
   if(curDay)html+='</div>';
   box.innerHTML=html;
   const pages=Math.max(1,Math.ceil(d.total/d.page_size));
-  document.getElementById('histPager').innerHTML=
-    `<button class="btn ghost sm" ${state.histPage<=1?'disabled':''} onclick="state.histPage=${state.histPage-1};loadHistory();window.scrollTo({top:0,behavior:'smooth'})">上一页</button>`+
-    `<span class="note">第 ${state.histPage} / ${pages} 页 · 共 ${fmt(d.total)} 条观影记录</span>`+
-    `<button class="btn ghost sm" ${state.histPage>=pages?'disabled':''} onclick="state.histPage=${state.histPage+1};loadHistory();window.scrollTo({top:0,behavior:'smooth'})">下一页</button>`;
+  document.getElementById('histPager').innerHTML=pagerHtml(state.histPage,pages,d.total,'条观影记录','goHistPage');
 }
 async function restoreTombstone(id){
   await api(`/api/v1/tombstones/${id}/restore`,{method:'POST'});
@@ -4968,10 +5520,10 @@ function renderBaseSources(d){
     </div>
     <div style="padding:12px 14px;background:var(--card2);border:1px solid var(--border);border-radius:10px">
       <div style="font-weight:700;color:var(--text)">基本盘源 · ${esc(base.kind==='none'?'未配置':(base.name||'未配置'))}</div>
-      <div class="note" style="margin:4px 0 10px">${fmt(base.count||0)} 部 · ${base.kind==='trakt_collection'?'Trakt Collection 持续同步':(base.kind==='emby'?'Emby 服持续同步':'尚未配置，在下方基本盘 Emby 填地址+API Key 后自动登记')}${base.health==='error'?` · <span style="color:var(--bad,#e5484d)">同步异常：${esc(base.last_error||'error')}</span>`:''}</div>
+      <div class="note" style="margin:4px 0 10px">${fmt(base.count||0)} 部 · ${base.kind==='trakt_collection'?'Trakt 收藏库 持续同步':(base.kind==='emby'?'Emby 服持续同步':'尚未配置，在下方基本盘 Emby 填地址+API Key 后自动登记')}${base.health==='error'?` · <span style="color:var(--bad,#e5484d)">同步异常：${esc(base.last_error||'error')}</span>`:''}</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
         <select id="baseSourceSelect" class="sel">
-          <option value="trakt_collection" ${base.kind==='trakt_collection'?'selected':''}>Trakt Collection</option>
+          <option value="trakt_collection" ${base.kind==='trakt_collection'?'selected':''}>Trakt 收藏库</option>
           ${opts}
           <option value="none" ${base.kind==='none'?'selected':''}>不设置基本盘源</option>
         </select>
@@ -5147,7 +5699,7 @@ function renderMissingCenterUI(){
   const mcCard=(view,n,label)=>`<div class="kpi" style="cursor:pointer;${_mcView===view?'border-color:var(--border-hi);background:rgba(96,165,250,.08)':''}" onclick="setMcView('${view}')" title="点击筛选${label}"><div class="n" style="font-size:20px;${_mcView===view?'color:var(--accent)':''}">${fmt(n||0)}</div><div class="l">${label}${_mcView===view?' · 当前':''}</div></div>`;
   if(kpiEl){
     kpiEl.innerHTML=mcCard('all',d.total_count,'全部问题')
-      +mcCard('missing',d.missing_count,'全服缺源（橙点）')
+      +mcCard('missing',d.missing_count,'全服缺源')
       +mcCard('unmatched',d.unmatched_count,'待匹配（无TMDB/IMDb）')
       +mcCard('stale',d.stale_count,'主服疑似断源')
       +`<div class="kpi"><div class="n" style="font-size:20px">${ws.watch_enabled?((ws.watch_interval_hours||168)>=24?'每 '+Math.round((ws.watch_interval_hours||168)/24)+' 天':'每 '+(ws.watch_interval_hours||168)+'h'):'已关闭'}</div><div class="l">定时活跃盯源${ws.auto_mp_subscribe?' · 自动推MP已开':''}</div></div>`
@@ -5159,35 +5711,35 @@ function renderMissingCenterUI(){
     fb.innerHTML=btn('all','全部问题',d.total_count)+btn('missing','缺源',d.missing_count)+btn('unmatched','待匹配',d.unmatched_count)+btn('stale','疑似断源',d.stale_count);
   }
   const titleEl=document.getElementById('mcListTitle');
-  const titles={all:`全部问题列表（共 ${fmt(d.total_count)} 部）`,missing:`全服缺源列表（带橙点作品 · 共 ${fmt(d.missing_count)} 部）`,unmatched:`待匹配列表（无 TMDB/IMDb · 共 ${fmt(d.unmatched_count)} 部）`,stale:`主服疑似断源列表（共 ${fmt(d.stale_count)} 部）`};
+  const titles={all:`全部问题列表（共 ${fmt(d.total_count)} 部）`,missing:`全服缺源列表（共 ${fmt(d.missing_count)} 部）`,unmatched:`待匹配列表（无 TMDB/IMDb · 共 ${fmt(d.unmatched_count)} 部）`,stale:`主服疑似断源列表（共 ${fmt(d.stale_count)} 部）`};
   if(titleEl)titleEl.textContent=titles[_mcView]||titles.all;
   const listEl=document.getElementById('mcList');
   const items=_mcView==='stale'?(d.stale_items||[]):_mcView==='unmatched'?(d.unmatched_items||[]):_mcView==='missing'?(d.items||[]):(d.all_items||d.items||[]);
   if(!items.length){
-    const empty={all:'太棒了！当前视角下暂无缺源或待匹配作品。',missing:'太棒了！当前视角下所有已探测作品均有可用播放线路，暂无缺源橙点作品。',unmatched:'太棒了！当前视角下没有无 TMDB/IMDb 的待匹配作品。',stale:'当前视角下没有主服疑似断源作品。'};
+    const empty={all:'太棒了！当前视角下暂无缺源或待匹配作品。',missing:'太棒了！当前视角下所有已探测作品均有可用播放线路，暂无缺源作品。',unmatched:'太棒了！当前视角下没有无 TMDB/IMDb 的待匹配作品。',stale:'当前视角下没有主服疑似断源作品。'};
     listEl.innerHTML=`<div class="note" style="padding:14px 0">${empty[_mcView]||empty.all}</div>`;
     return;
   }
   const mpOk=d.mp_configured!==false;
   listEl.innerHTML=items.map((w,idx)=>{
-    const safeT=String(w.title||'').replace(/\\/g,'\\\\').replace(/'/g,"\\'");
+    const safeT=escJs(w.title);
     const mpBtn=(w.mp_subscribed||_mpPushState[w.work_id]?.state==='done')
       ?'<button class="btn ghost sm" disabled style="border-color:rgba(52,211,153,.45);color:#6ee7b7;cursor:default">已在MP订阅中</button>'
       :(mpOk?mpPushBtnHtml(w.work_id):'');
     return `
       <div class="vm-row" style="margin-bottom:8px">
         <div style="display:flex;align-items:center;gap:12px;min-width:0;flex:1;cursor:pointer" onclick="openDetail('${w.work_id}')">
-          <div style="position:relative;flex-shrink:0">
-            <img class="tl-thumb" src="${w.poster_url}" loading="lazy">
-            ${(w.issue_types||[]).includes('missing')?'<span class="missing-dot" style="width:10px;height:10px;top:3px;right:3px;border-width:1.5px" title="缺源：源池全无资源"></span>':''}
+          <div class="thumb-wrap">
+            <img class="tl-thumb" src="${safeUrl(w.poster_url)}" loading="lazy">
+            ${showPlayedTick(w)?playedTickHtml('sm'):''}${favHeartHtml(w.work_id,w.title,w.is_favorite,'sm')}
           </div>
           <div style="min-width:0">
             <div style="font-size:14px;font-weight:600;color:var(--text);display:flex;align-items:center;gap:6px;flex-wrap:wrap">
               <span>${esc(w.title)}</span>
-              ${w.year?`<span class="note">${w.year}</span>`:''}
+              ${yearTypeLine(w.year,w.media_type)?`<span class="note">${esc(yearTypeLine(w.year,w.media_type))}</span>`:''}
               <span class="mt">${esc(w.top_group||w.category)}</span>
               ${w.rating?`<span class="mt" style="color:var(--gold)">★ ${Number(w.rating).toFixed(1)}</span>`:''}
-              ${w.asset_status&&w.asset_status!=='owned'?'<span class="mt" title="主库未入库">未入库</span>':''}
+              ${w.asset_status&&w.asset_status!=='owned'?unlibBadgeHtml(true,'mt','VL 未入库 · 已记账计入总数 · 基本盘没有资源',w.work_id):''}
               ${(w.issue_types||[]).includes('missing')?'<span class="mt" style="color:#fb923c">缺源</span>':''}
               ${(w.issue_types||[]).includes('unmatched')?'<span class="mt" style="color:#facc15">待匹配</span>':''}
               ${(w.issue_types||[]).includes('stale')?'<span class="mt" style="color:#f87171">疑似断源</span>':''}
@@ -5246,12 +5798,12 @@ async function searchTmdbCandidates(){
     const cs=d.candidates||[];const locals=d.local_candidates||[];
     const localHtml=locals.length?('<div class="note" style="margin-bottom:8px;color:var(--text)"><b>库内同名已绑定作品</b>（多为重复版本，确认同一部可合并资源）</div>'+locals.map(c=>`
       <div class="vm-row" style="margin-bottom:8px;align-items:flex-start">
-        <img class="tl-thumb" src="${c.poster_url}" loading="lazy">
+        <img class="tl-thumb" src="${safeUrl(c.poster_url)}" loading="lazy">
         <div style="flex:1;min-width:0">
           <div style="font-weight:600;color:var(--text)">${esc(c.title)} ${c.year?`<span class="note">${c.year}</span>`:''} ${c.tmdb_id?`<span class="mt">TMDB:${esc(c.tmdb_id)}</span>`:''}</div>
           <div class="note" style="margin-top:3px">${esc((c.reasons||[]).join(' / '))} · 本地资源 ${c.local_resource_count||0} 条</div>
         </div>
-        <button class="btn sm" onclick="mergeTmdbLocal('${c.work_id}','${String(c.title||'').replace(/'/g,"\\'")}')">合并到此作品</button>
+        <button class="btn sm" onclick="mergeTmdbLocal('${c.work_id}','${escJs(c.title)}')">合并到此作品</button>
       </div>`).join('')):'';
     if(!cs.length){el.innerHTML=localHtml+'<div class="note">TMDB 没搜到候选。可改片名/年份重试，或手动填 ID；保持待匹配也不影响本地播放。</div>';return;}
     el.innerHTML=localHtml+cs.map(c=>`
@@ -5356,10 +5908,10 @@ async function saveWatchSettings(){
 async function runWatchProbeNow(){
   const btn=document.getElementById('mcWatchBtn');
   if(btn)btn.disabled=true;
-  toast('正在温和巡检活跃范围（待观看/观看中/订阅未入库/缺源橙点），请稍候…');
+  toast('正在温和巡检活跃范围（待观看/观看中/订阅未入库/缺源），请稍候…');
   try{
     const r=await api('/api/v1/providers/watch-probe?force=true&max_items=80',{method:'POST'});
-    toast(`巡检完成：核查 ${r.checked||0} 部 · 新上架消橙点 ${r.newly_available||0} 部 · 仍缺源 ${r.still_missing||0} 部`);
+    toast(`巡检完成：核查 ${r.checked||0} 部 · 新上架恢复 ${r.newly_available||0} 部 · 仍缺源 ${r.still_missing||0} 部`);
     await loadDashboard();await loadMissingCenter();
   }catch(e){toast('巡检失败：'+e.message);}
   if(btn)btn.disabled=false;
@@ -5369,7 +5921,7 @@ async function reprobeSingleWork(workId,title){
   try{
     const r=await api(`/api/v1/works/${workId}/streams?refresh=true`);
     const cnt=(r.streams||[]).length;
-    toast(cnt>0?`太好了！「${title}」找到 ${cnt} 条可用线路，橙点已自动清除`:`「${title}」当前全服仍暂无可用片源`);
+    toast(cnt>0?`太好了！「${title}」找到 ${cnt} 条可用线路，已恢复可用`:`「${title}」当前全服仍暂无可用片源`);
     await loadDashboard();await loadMissingCenter();
   }catch(e){toast('探测失败：'+e.message);}
 }
@@ -5409,7 +5961,7 @@ async function probeMissingWorks(fromCenter){
   toast('正在全服并发探测非自建影片可用性，请稍候…');
   try{
     const r=await api('/api/v1/providers/probe-missing?force=true&limit=150',{method:'POST'});
-    toast(`探测完成：检查 ${r.checked} 部 · 有源 ${r.available} 部 · 全服缺源(标橙点) ${r.missing} 部`);
+    toast(`探测完成：检查 ${r.checked} 部 · 有源 ${r.available} 部 · 全服缺源 ${r.missing} 部`);
     await loadDashboard();
     if(state.tab==='missing')await loadMissingCenter();
     else await loadWorks();
@@ -5521,12 +6073,15 @@ async function loadProviderStats(prefix,manual){
   const _PVST_TTL=6*60*60*1000;
   if(P==='board'&&!manual){
     try{const c=JSON.parse(localStorage.getItem(_ck)||'null');
-      if(c&&c.html){_hasCache=true;el.innerHTML=c.html;
+      const _fresh=c&&c.ts&&(Date.now()-c.ts<_PVST_TTL);
+      const _mine=c&&c.user&&c.user===_pvCacheUser();
+      if(c&&c.html&&_fresh&&_mine){_hasCache=true;el.innerHTML=sanitizeCachedHtml(c.html);
         const b=document.getElementById('boardPvStatsBadge');if(b&&c.badge)b.textContent=c.badge;
-        const a=document.getElementById('boardProviderStatsAlerts');if(a)a.innerHTML=c.alerts||'';
+        const a=document.getElementById('boardProviderStatsAlerts');if(a)a.innerHTML=sanitizeCachedHtml(c.alerts||'');
         pvStatsStatus('done','已更新 '+(c.at||''));
-        if(c.ts&&Date.now()-c.ts<_PVST_TTL)return;}
-    }catch(e){}
+        return;}
+      if(c)localStorage.removeItem(_ck); /* 过期/串用户/旧格式无用户绑定：不回放并清掉 */
+    }catch(e){try{localStorage.removeItem(_ck);}catch(_){}}
   }
   if(P==='board'){if(_pvStatsLoading)return;_pvStatsLoading=true;if(manual||!_hasCache)pvStatsStatus('loading',manual?'正在逐线测速（每服串行、限流防刷）…':'正在刷新统计…');}
   try{
@@ -5534,7 +6089,7 @@ async function loadProviderStats(prefix,manual){
       try{const tr=await api('/api/v1/providers/test-all',{method:'POST'});
         if(tr.providers){_providers=tr.providers;try{renderProviderList();}catch(e){}}
         pvStatsStatus('loading',`测速完成 ${tr.ok_servers}/${tr.total_servers} 台连通，正在刷新统计…`);
-      }catch(e){pvStatsStatus('loading','测速失败（'+e.message+'），继续刷新统计…');}
+      }catch(e){pvStatsStatus('loading','测速失败（'+esc(e.message)+'），继续刷新统计…');}
     }
     const d=await api('/api/v1/providers/stats?hours='+hours+(manual?'&fresh=1':''));applyReloginBad(d.sources);
     const badge=document.getElementById(P==='board'?'boardPvStatsBadge':'pvStatsBadge');
@@ -5575,7 +6130,7 @@ async function loadProviderStats(prefix,manual){
         ${open?`<div style="margin-top:10px"><button class="btn ghost sm" onclick="resetProviderCircuit('${x.source_id}','${escJs(x.name)}')">换好 token 后重置熔断</button></div>`:''}
       </div>`;
     }).join('')+'</div><div class="note" style="margin-top:10px">'+esc(d.scope_note||'')+' · 生成于 '+esc((d.generated_at||'').replace('T',' ').slice(0,19))+'</div>';
-    if(P==='board'){try{localStorage.setItem(_ck,JSON.stringify({html:el.innerHTML,badge:(document.getElementById('boardPvStatsBadge')||{}).textContent||'',alerts:(document.getElementById('boardProviderStatsAlerts')||{}).innerHTML||'',at:new Date().toLocaleTimeString('zh-CN',{hour12:false}),ts:Date.now()}));}catch(e){}
+    if(P==='board'){try{localStorage.setItem(_ck,JSON.stringify({html:el.innerHTML,badge:(document.getElementById('boardPvStatsBadge')||{}).textContent||'',alerts:(document.getElementById('boardProviderStatsAlerts')||{}).innerHTML||'',user:_pvCacheUser(),at:new Date().toLocaleTimeString('zh-CN',{hour12:false}),ts:Date.now()}));}catch(e){}
       _pvStatsLoading=false;pvStatsStatus('done','已更新 '+new Date().toLocaleTimeString('zh-CN',{hour12:false}));}
   }catch(e){if(!_hasCache)el.innerHTML='<div class="note">统计加载失败：'+esc(e.message)+'</div>';if(P==='board'){_pvStatsLoading=false;pvStatsStatus('fail','刷新失败：'+esc(e.message)+' <button class="btn ghost sm" onclick="loadProviderStats(\'board\')">重试</button>');}}
 }
@@ -5629,14 +6184,10 @@ function renderProviderList(){
         </div>
       </div>
       <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">
-        <button class="btn ghost sm" ${i===0?'disabled':''} onclick="moveProvider(${i},-1)" title="提高优先级">↑</button>
-        <button class="btn ghost sm" ${i===_providers.length-1?'disabled':''} onclick="moveProvider(${i},1)" title="降低优先级">↓</button>
-        <button class="btn ghost sm" ${i===0?'disabled':''} onclick="topProvider(${i})" title="设为主线路">置顶</button>
         <button class="btn ghost sm" onclick="openScopeModal('${p.source_id}')">适用范围</button>
         <button class="btn ghost sm" onclick="testProvider('${p.source_id}','${escJs(p.name)}')">测速</button>
         <button class="btn ghost sm" onclick="editProviderPublicUrl('${p.source_id}','${escJs(p.name)}','${escJs(p.public_url||p.effective_public_url||'')}')">对外直链</button>
         <button class="btn ${p.provider_enabled?'':'ghost'} sm" onclick="toggleProvider('${p.source_id}',${!p.provider_enabled})">${p.provider_enabled?'已加入线路':'未加入'}</button>
-        ${p.kind!=='emby'?`<button class="btn danger sm" onclick="deleteSource('${p.source_id}','${escJs(p.name)}')">移除</button>`:''}
       </div>
     </div>`;
   }).join('');
@@ -5709,9 +6260,8 @@ function updateStreamModeUi(){
   if(!smEl)return;
   const mode=smEl.value||'smart';
   if(tsEl)tsEl.style.display=mode==='smart'?'':'none';
-  const color=mode==='redirect_302'?'#f87171':'#34d399';
-  smEl.style.color=color;smEl.style.borderColor=color;
-  if(tsEl){const tc=tsEl.value==='redirect_302'?'#f87171':'#34d399';tsEl.style.color=tc;tsEl.style.borderColor=tc;}
+  smEl.style.color='';smEl.style.borderColor='';
+  if(tsEl){tsEl.style.color='';tsEl.style.borderColor='';}
   if(note)note.textContent=mode==='smart'?'按来源判定：局域网IP在家走代理，公网302；Tailscale看同设备近期是否在局域网出现分在家/外地':(mode==='proxy'?'全部经虚拟服转发':'全部302直连上游');
 }
 async function saveProviderSettings(){
@@ -5863,8 +6413,8 @@ async function loadWorkStreams(workId,forceRefresh){
           <div class="note" style="font-size:11.5px;margin-top:3px;word-break:break-all">${esc(st.file_name||'')}${st.audio_summary?' · 音轨：'+esc(st.audio_summary):''}${st.subtitle_summary?' · 字幕：'+esc(st.subtitle_summary):''}</div>
         </div>
         <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap">
-          <button class="btn ${st.is_preferred?'':'ghost'} sm" onclick="setWorkPrefStream('${workId}','${st.is_preferred?'':st.stream_key}')">${st.is_preferred?'★ 当前首选':'设为首选'}</button>
-          <button class="btn ghost sm" onclick="copyStreamPlayUrl('${location.origin}${st.play_url}')">复制302链接</button>
+          <button class="btn ${st.is_preferred?'':'ghost'} sm" onclick="setWorkPrefStream('${escJs(workId)}','${st.is_preferred?'':escJs(st.stream_key)}')">${st.is_preferred?'★ 当前首选':'设为首选'}</button>
+          <button class="btn ghost sm" onclick="copyStreamPlayUrl('${escJs(location.origin+String(st.play_url||''))}')">复制302链接</button>
           ${st.is_custom_backup&&st.backup_id?`<button class="btn danger sm" onclick="delWorkBackup('${workId}','${st.backup_id}')">删除</button>`:''}
         </div>
       </div>`).join('');
@@ -5927,21 +6477,152 @@ async function delWorkBackup(workId,bid){
   toast('已删除自定义备用线路');
   await loadWorkStreams(workId,true);
 }
+/* ··· 菜单点外/Esc 关闭、同时只开一个（v2.5.49） */
+document.addEventListener('click',e=>{
+  document.querySelectorAll('details.src-menu[open]').forEach(d=>{
+    if(!e.target.closest||!e.target.closest('details.src-menu')||e.target.closest('details.src-menu')!==d)d.open=false;
+  });
+});
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape')document.querySelectorAll('details.src-menu[open]').forEach(d=>d.open=false);
+});
+/* 外部 Emby 同步进度（v2.5.49 哥哥定）：点同步后卡片显同步中，
+   百分比/阶段/已处理步数以后端真实进度为准；后端无真实进度
+   （percent=null）只显转圈+已用时，不假报百分比。完成显完成时间，
+   失败显原因。 */
+let _psPoll=null,_psStartedAt=0,_psLastState=null;
+function _fmtElapsed(sec){sec=Math.max(0,Math.floor(sec||0));const m=Math.floor(sec/60),s=sec%60;return m>0?`${m}分${String(s).padStart(2,'0')}秒`:`${s}秒`;}
+function _fmtClock(v){if(!v)return '';const d=new Date(v);return isNaN(d)?'':d.toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'});}
+function _applyPsState(st){
+  _psLastState=st;
+  /* v2.5.83 单服/状态串台修：详情单作品轮次(scope=detail)不贴到服卡片；
+     单服轮次只贴该服，其他服不跟着显同步中。 */
+  const _scope=st.scope||'';
+  const per=(_scope==='detail')?{}:(st.sources||{});
+  /* v2.5.64 哥哥定：排队等待与正在同步区分——按钮「同步中…」
+     只显真在跑的服，排队的显「排队中…」。 */
+  const _qIds=st.queued_source_ids||[];
+  document.querySelectorAll('[data-sync-txt]').forEach(el=>{
+    const sid=el.getAttribute('data-sync-txt');const one=per[sid];
+    const btn=document.querySelector(`[data-sync-btn="${sid}"]`);
+    const _src=(state.dash&&state.dash.sources||[]).find(x=>x.source_id===sid);
+    const _qIdx=_qIds.indexOf(sid);
+    const _isQueued=_qIdx>=0||(st.queued_all&&_scope!=='single'&&_src&&_src.progress_sync);
+    const _isRunning=!!(st.running&&one&&one.state==='running');
+    if(_isQueued&&!_isRunning){
+      const _ahead=_qIdx>=0?_qIdx+(st.running?1:0):null;
+      el.innerHTML=`<span class="src-sync-spin"></span>同步排队等待${_ahead!==null?` · 前面还有 ${_ahead} 台`:''}${st.current_source_name?` · 正在同步「${esc(st.current_source_name)}」`:' · 等当前同步完成'}`;
+      if(btn){btn.disabled=true;btn.textContent='排队中…';}
+    }else if(st.running&&_scope!=='detail'&&(_scope!=='single'||st.scope_source_id===sid)&&one&&(one.state==='running'||one.state==='pending')){
+      /* v2.5.73 哥哥定：已用时按该服真实用时（该服 started_at 起算），
+         不算排队等待；还没轮到的不显已用时。 */
+      const started=one.started_at?new Date(one.started_at).getTime():0;
+      const elapsed=started?(Date.now()-started)/1000:0;
+      const stage=(one&&one.stage_label)||'';
+      const cur=st.current_source_id===sid;
+      /* v2.5.64：全量每台 2 阶段（拉收藏/历史→拉进度），分发只在
+         详情页针对这部做；只显本台阶段，不显全局步数 */
+      let html;
+      if(one.state==='pending'){
+        html=`<span class="src-sync-spin"></span>${(one.done_steps||0)>0?`已完成 ${one.done_steps}/${one.total_steps||2} 阶段 · 等待下一阶段`:'等待同步 · 还没轮到这台'}`;
+      }else{
+        const dn=one.done_steps||0;
+        const _tot=one.total_steps||2;html=`<span class="src-sync-spin"></span>同步中 · 正在${esc(stage||'准备')}（第 ${Math.min(_tot,dn+1)}/${_tot} 阶段）`;
+        html+=`<span class="src-sync-bar"><i style="width:${Math.round(100*dn/_tot)}%"></i></span>`;
+      }
+      if(one.state==='running')html+=` · 已用时 ${_fmtElapsed(elapsed)}`;
+      el.innerHTML=html;
+      if(btn){btn.disabled=true;btn.textContent=one.state==='pending'?'排队中…':'同步中…';}
+    }else if(_scope!=='detail'&&(_scope!=='single'||st.scope_source_id===sid)&&one&&one.state==='done'&&one.finished_at){
+      const _used=(one.started_at&&one.finished_at)?` · 用时 ${_fmtElapsed((new Date(one.finished_at)-new Date(one.started_at))/1000)}`:'';
+      el.innerHTML=`同步完成 ${_fmtClock(one.finished_at)}${_used}`;
+      if(btn){const _s2=(state.dash&&state.dash.sources||[]).find(x=>x.source_id===sid);const _off=_s2&&!_s2.progress_sync&&_s2.kind!=='emby';btn.disabled=!!_off;btn.style.opacity=_off?'.35':'';btn.style.cursor=_off?'not-allowed':'';btn.style.filter=_off?'grayscale(.6)':'';btn.textContent='同步';}
+    }else if(_scope!=='detail'&&(_scope!=='single'||st.scope_source_id===sid)&&one&&one.state==='error'){
+      el.innerHTML=`<span style="color:#ff6961">同步失败：${esc(one.error||st.error||'未知原因')}</span>${one.finished_at?' · '+_fmtClock(one.finished_at):''}`;
+      if(btn){btn.disabled=false;btn.textContent='同步';}
+    }else if(btn&&btn.disabled&&['同步中…','排队中…','启动中…'].includes(btn.textContent)){
+      btn.disabled=false;btn.textContent='同步';
+    }
+  });
+}
+async function _pollPsOnce(){
+  try{const st=await api('/api/v1/sources/progress-sync/status');_applyPsState(st);return st;}catch(_){return null;}
+}
+function startPsSyncPoll(){
+  if(_psPoll)return;
+  const tick=async()=>{
+    const st=await _pollPsOnce();
+    if(st&&!st.running&&!st.queued){
+      clearInterval(_psPoll);_psPoll=null;
+      if(st.ok===false||st.partial)toast('同步部分失败：'+(st.error||'详见各服卡片'));
+      else if(st.finished_at)toast('同步完成 '+_fmtClock(st.finished_at));
+      await loadDashboard();
+      _pollPsOnce(); /* 刷新后把完成时间/失败原因重新贴回卡片 */
+    }
+  };
+  _psPoll=setInterval(tick,2000);tick();
+}
+let _srcDragId=null;
+function _srcDragStart(e,sid){_srcDragId=sid;e.dataTransfer.effectAllowed='move';try{e.dataTransfer.setData('text/plain',sid);}catch(_){}}
+function _srcDragOver(e,sid){
+  e.preventDefault();if(!_srcDragId||_srcDragId===sid)return;
+  const list=document.getElementById('srcList');
+  const drag=list.querySelector(`[data-src-card="${_srcDragId}"]`);
+  const over=list.querySelector(`[data-src-card="${sid}"]`);
+  if(!drag||!over)return;
+  const r=over.getBoundingClientRect();
+  list.insertBefore(drag,(e.clientY-r.top)>r.height/2?over.nextSibling:over);
+}
+async function _srcDragEnd(e){
+  if(!_srcDragId)return;_srcDragId=null;
+  const order=[...document.querySelectorAll('#srcList [data-src-card]')]
+    .map(x=>x.getAttribute('data-src-card'));
+  try{
+    const r=await api('/api/v1/providers/reorder',{method:'POST',body:JSON.stringify({order})});
+    if(r.providers){_providers=r.providers;renderProviderList();}
+    toast('排序已保存，多 Emby 供源池已自动同步此顺序');
+  }catch(err){toast('排序保存失败：'+err.message);await loadDashboard();}
+}
 async function syncSource(id,name,kind){
-  if(kind==='emby'){await triggerAsyncSync();return;}
+  const _el=document.querySelector(`[data-sync-txt="${id}"]`);
+  const _btn=document.querySelector(`[data-sync-btn="${id}"]`);
+  _psStartedAt=Date.now();
+  if(_el)_el.innerHTML='<span class="src-sync-spin"></span>正在启动同步…';
+  if(_btn){_btn.disabled=true;_btn.textContent='启动中…';}
+  if(kind==='emby'){try{await triggerAsyncSync();}catch(e){toast('同步启动失败：'+(e.message||e));if(_btn){_btn.disabled=false;_btn.textContent='同步';}}return;}
   // v2.5.37 旧同步按钮改走新同步：收藏/历史单向进虚拟库、进度双向
   try{
     const r=await api(`/api/v1/sources/${id}/sync`,{method:'POST'});
-    toast(r.message||(r.started?`已启动「${name}」同步`:'同步已排队'));
-  }catch(e){toast('同步启动失败：'+(e.message||e));}
+    if(r&&r.started===false&&!r.queued){
+      toast(r.message||'同步未启动');
+      if(_el)_el.textContent=r.message||'同步未启动';
+      if(_btn){_btn.disabled=false;_btn.textContent='同步';}
+      return;
+    }
+    if(r.queued){
+      if(_el)_el.innerHTML='<span class="src-sync-spin"></span>同步排队等待 · 等当前同步完成';
+      if(_btn){_btn.disabled=true;_btn.textContent='排队中…';}
+      toast(`「${name}」同步已排队，当前同步完成后自动开始`);
+    }else{
+      if(_el)_el.innerHTML='<span class="src-sync-spin"></span>同步中 · 已用时 0秒';
+      if(_btn){_btn.disabled=true;_btn.textContent='同步中…';}
+      toast(r.message||`已启动「${name}」同步`);
+    }
+    startPsSyncPoll();
+  }catch(e){
+    toast('同步启动失败：'+(e.message||e));
+    if(_el)_el.innerHTML='<span style="color:#ff6961">同步失败：'+esc(e.message||String(e))+'</span>';
+    if(_btn){_btn.disabled=false;_btn.textContent='同步';}
+  }
 }
 async function toggleProgressSync(id,name,el){
   const enabled=!!el.checked;el.disabled=true;
   try{
     const r=await api(`/api/v1/sources/${id}/progress-sync`,{method:'POST',body:JSON.stringify({enabled})});
     if(!r||r.progress_sync!==enabled)throw new Error('保存后回读不一致');
-    const _src=(state.dash&&state.dash.sources||[]).find(x=>x.source_id===id);if(_src)_src.progress_sync=enabled;
+    const _src=(state.dash&&state.dash.sources||[]).find(x=>x.source_id===id);if(_src)_src.progress_sync=enabled;const _sb=document.querySelector(`[data-sync-btn="${id}"]`);if(_sb&&!(_src&&_src.kind==='emby')){_sb.disabled=!enabled;_sb.style.opacity=enabled?'':'.35';_sb.style.cursor=enabled?'':'not-allowed';_sb.style.filter=enabled?'':'grayscale(.6)';_sb.title=enabled?'收藏/历史/进度拉进虚拟库（分发在详情页）':'同步开关未开启，先打开右侧同步开关';if(!enabled)_sb.textContent='同步';}
     toast(enabled?`「${name}」同步已开启，正在后台拉取收藏/历史/进度（收藏历史单向进虚拟库）`:`「${name}」同步已关闭`);
+    if(enabled){_psStartedAt=Date.now();const _el=document.querySelector(`[data-sync-txt="${id}"]`);const _qb=document.querySelector(`[data-sync-btn="${id}"]`);if(r.sync_state==='queued'){if(_el)_el.innerHTML='<span class="src-sync-spin"></span>同步排队等待 · 等当前同步完成';if(_qb){_qb.disabled=true;_qb.textContent='排队中…';}}else{if(_el)_el.innerHTML='<span class="src-sync-spin"></span>同步中 · 已用时 0秒';if(_qb){_qb.disabled=true;_qb.textContent='同步中…';}}setTimeout(startPsSyncPoll,600);}
   }catch(e){el.checked=!enabled;toast('同步开关保存失败：'+(e.message||e));}
   el.disabled=false;
 }
@@ -5950,12 +6631,13 @@ async function syncProgressNow(){
   if(btn){btn.disabled=true;btn.textContent='同步启动中…';}
   try{
     const r=await api('/api/v1/sources/progress-sync/run',{method:'POST'});
-    if(r&&r.started)toast(`已启动立即同步（${(r.enabled_sources||[]).length} 台开启的服）：收藏/历史单向进虚拟库、播放进度双向，后台运行不影响浏览`);
+    if(r&&r.started)toast(`已启动立即同步（${(r.enabled_sources||[]).length} 台开启的服）：收藏/历史/进度拉进虚拟库（分发在详情页），后台运行不影响浏览`);
     else if(r&&r.queued)toast('同步正在运行，已排队补跑一轮（新开启的服不会漏）');
     else if(r&&r.running)toast('同步正在运行中');
     else toast((r&&r.message)||'没有开启同步的服务器');
   }catch(e){toast('立即同步启动失败：'+(e.message||e));}
   if(btn){setTimeout(()=>{btn.disabled=false;btn.textContent='立即同步';},3000);}
+  _psStartedAt=Date.now();startPsSyncPoll();
 }
 async function deleteSource(id,name){
   if(!confirm(`确认移除外部 Emby 服务器「${name}」？移除后不可恢复（已同步的收藏作品永久保留）。`))return;
@@ -5985,19 +6667,40 @@ function startSyncPoll(){
 
 async function saveTmdbKey(){
   const api_key=document.getElementById('tmdbKey').value.trim();
-  if(!api_key&&!confirm('确认清空已保存的 TMDB API Key？'))return;
+  if(!api_key&&!confirm('确认清空已保存的 TMDB 接口密钥？'))return;
   await api('/api/v1/settings/tmdb',{method:'POST',body:JSON.stringify({api_key})});
   document.getElementById('tmdbKey').value='';
-  toast(api_key?'TMDB API Key 已保存':'已清空 TMDB API Key');await loadDashboard();
+  toast(api_key?'TMDB 接口密钥 已保存':'已清空 TMDB 接口密钥');await loadDashboard();
+}
+let _tmdbPoll=null;
+function _applyTmdbMissing(d){
+  const el=document.getElementById('tmdbMissingInfo');const btn=document.getElementById('enrichBtn');
+  if(!el||!d)return;
+  const st=d.state||{};const running=d.running||st.running;
+  const reasons=Object.values(d.reasons||{}).map(x=>`${x.label} ${x.count} 部`).join(' · ');
+  let html=`未补全 <b>${d.remaining}</b> 部（缺 TMDB ${d.no_tmdb_id} 部：IMDb ${d.no_tmdb_with_imdb||0} 部；真缺 ${d.no_tmdb_no_imdb||0} 部 · 缺评分 ${d.no_rating} · 缺简介 ${d.no_overview} · 缺海报 ${d.no_poster}）`;
+  if(running){const pct=st.percent!=null?st.percent:(st.total?Math.round(1000*(st.checked||0)/st.total)/10:0);html+=`<br>自动补全中 ${pct}%：已检查 ${st.checked||0}/${st.total||d.remaining} 部，已补好 ${st.enriched||0} 部，剩余 ${d.remaining} 部<span class="src-sync-bar" style="display:block;width:100%;margin-top:6px"><i style="width:${Math.min(100,pct)}%"></i></span>`;}
+  else if(st.finished_at)html+=`<br>上次补全本轮结束（剩余见上，含 TMDB 暂无数据/退避重试） ${new Date(st.finished_at).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})}：检查 ${st.checked||0} 部，补好 ${st.enriched||0} 部`;
+  if(reasons&&d.remaining)html+=`<br>补不上原因：${esc(reasons)}（后台自动重试）`;
+  if(!d.configured)html+='<br>未配置 TMDB 接口密钥，自动补全未开启';
+  el.innerHTML=html;
+  if(btn){btn.disabled=!!running;btn.textContent=running?'自动补全中…':`立即补全全部（剩余 ${d.remaining} 部）`;}
+}
+async function loadTmdbMissing(){
+  try{const d=await api('/api/v1/works/enrich-tmdb/status');_applyTmdbMissing(d);return d;}catch(_){return null;}
+}
+function startTmdbPoll(){
+  if(_tmdbPoll)return;
+  _tmdbPoll=setInterval(async()=>{const d=await loadTmdbMissing();
+    if(d&&!d.running&&!(d.state||{}).running){clearInterval(_tmdbPoll);_tmdbPoll=null;toast(d.remaining?`TMDB 本轮补全结束，剩余 ${d.remaining} 部（已分类，退避后自动重试）`:'TMDB 自动补全全部完成');await loadWorks();}},2000);
 }
 async function runTmdbEnrich(){
-  const btn=document.getElementById('enrichBtn');btn.disabled=true;toast('正在批量刮削 TMDB 元数据…');
+  const btn=document.getElementById('enrichBtn');btn.disabled=true;
   try{
-    const r=await api('/api/v1/works/enrich-tmdb?limit=30',{method:'POST'});
-    toast(r.ok?`补全完成：检查 ${r.checked} 部，成功 ${r.enriched} 部`:r.error);
-    if(r.ok){await loadDashboard();await loadWorks();}
-  }catch(e){toast('刮削失败：'+e.message);}
-  btn.disabled=false;
+    const r=await api('/api/v1/works/enrich-tmdb',{method:'POST'});
+    _applyTmdbMissing(r);toast(`已启动自动补全全部剩余 ${r.remaining} 部，后台限流进行`);
+    startTmdbPoll();
+  }catch(e){toast('补全启动失败：'+e.message);btn.disabled=false;}
 }
 
 async function saveTraktCfg(silent){
@@ -6031,7 +6734,7 @@ async function startTraktAuth(){
     box.innerHTML=`<div style="display:flex;gap:16px;flex-wrap:wrap;align-items:center">${qr}<div style="min-width:220px;flex:1">`+
       `<div class="note">验证码就在下面（8 位）。先记住/复制，再点按钮打开 Trakt 授权页，用 Apple 登录后输入验证码：</div>`+
       `<div style="font-size:32px;font-weight:800;letter-spacing:5px;color:var(--gold);margin:8px 0">${esc(r.user_code)}</div>`+
-      `<a class="btn sm" href="${esc(r.verification_url)}" target="_blank" rel="noopener">打开 Trakt 授权页</a> `+
+      `<a class="btn sm" href="${safeUrl(r.verification_url)}" target="_blank" rel="noopener">打开 Trakt 授权页</a> `+
       `<button class="btn ghost sm" onclick="copyTraktCode('${escJs(r.user_code)}')">复制验证码</button> `+
       `<span class="note" id="traktDevWait">等待授权中…确认后自动同步</span></div></div>`;
     box.scrollIntoView({behavior:'smooth',block:'center'});
@@ -6056,26 +6759,67 @@ async function startTraktAuth(){
   }catch(e){box.innerHTML='<span style="color:var(--red)">获取验证码失败：'+esc(e.message)+'，请重试。</span>';toast(e.message);}
   btn.disabled=false;btn.textContent='一键授权 Trakt';
 }
+/* Trakt 立即同步进度（v2.5.49，与外部 Emby 同步一致）：真实阶段
+   步数/百分比为准，无真实进度 percent=null 只显转圈+已用时；
+   完成显完成时间+推拉计数，失败显原因。 */
+let _traktStartedAt=0;
+function _applyTraktState(st){
+  const box=document.getElementById('traktSyncProgress');
+  const btn=document.getElementById('traktSyncBtn');
+  if(!box)return;
+  const ss=(st&&st.sync_state)||{};
+  const lr=(st&&st.last_result)||ss.last_result||{};
+  if(ss.running){
+    const started=ss.started_at?new Date(ss.started_at).getTime():_traktStartedAt;
+    const elapsed=started?(Date.now()-started)/1000:0;
+    let html=`<span class="src-sync-spin"></span>同步中${ss.stage_label?' · '+esc(ss.stage_label):''}`;
+    if(ss.percent!=null&&ss.total_steps){
+      html+=`<span class="src-sync-bar"><i style="width:${Math.min(100,Math.max(0,ss.percent))}%"></i></span>${ss.percent}% · 已处理 ${ss.done_steps||0}/${ss.total_steps} 步`;
+    }
+    html+=` · 已用时 ${_fmtElapsed(elapsed)}`;
+    box.innerHTML=html;
+    if(btn){btn.disabled=true;btn.textContent='同步中…';}
+  }else if(ss.error||lr.error){
+    box.innerHTML=`<span style="color:#ff6961">同步失败：${esc(ss.error||lr.error)}</span>${ss.finished_at?' · '+_fmtClock(ss.finished_at):''}`;
+    if(btn){btn.disabled=false;btn.textContent='立即同步';}
+  }else if(ss.finished_at||(st&&st.last_sync_at)){
+    const fin=ss.finished_at||st.last_sync_at;
+    box.innerHTML=`同步完成 ${_fmtClock(fin)}`+(lr.ok?` · 新增 ${Number(lr.works_created)||0}、电影已看 +${Number(lr.movies_played_synced)||0}、单集已看 +${Number(lr.episodes_played_synced)||0}、Collection匹配已在库 ${Number(lr.collection_synced)||0}（不在库跳过 ${Number(lr.collection_skipped_not_in_vl)||0}）、评分拉入 ${Number(lr.ratings_from_trakt)||0} · 推出电影历史 ${Number(lr.history_movies_pushed)||0}/单集 ${Number(lr.history_episodes_pushed)||0}/收藏 ${Number(lr.collection_pushed)||0}${lr.collection_pruned?`（删最老 ${lr.collection_pruned} 部、推最新 ${lr.collection_pushed||0} 部）`:''}/评分 ${Number(lr.ratings_pushed)||0}`+(lr.push_errors?` · <span style="color:#ff6961">推出失败 ${lr.push_errors}：${esc(lr.push_error_detail||'')}</span>`:''):'');
+    if(btn){btn.disabled=false;btn.textContent='立即同步';}
+  }
+}
 async function triggerTraktSync(){
+  const btn=document.getElementById('traktSyncBtn');
+  const box=document.getElementById('traktSyncProgress');
+  _traktStartedAt=Date.now();
+  if(btn){btn.disabled=true;btn.textContent='同步中…';}
+  if(box)box.innerHTML='<span class="src-sync-spin"></span>同步中 · 已用时 0秒';
   try{
     const r=await api('/api/v1/trakt/sync',{method:'POST'});
-    toast(r.started?'已启动 Trakt 后台全量导入…':'Trakt 同步正在运行中');
-    await loadDashboard();startTraktSyncPoll();
-  }catch(e){toast('触发失败：'+e.message);}
+    toast(r.started?'已启动 Trakt 立即同步（双向）…':'Trakt 同步正在运行中');
+    startTraktSyncPoll();
+  }catch(e){
+    toast('同步启动失败：'+(e.message||e));
+    if(box)box.innerHTML='<span style="color:#ff6961">同步失败：'+esc(e.message||String(e))+'</span>';
+    if(btn){btn.disabled=false;btn.textContent='立即同步';}
+  }
 }
 function startTraktSyncPoll(){
   if(_traktSyncTimer)return;
-  _traktSyncTimer=setInterval(async()=>{
+  const tick=async()=>{
     try{
       const st=await api('/api/v1/trakt/status');
+      _applyTraktState(st);
       if(!(st.sync_state&&st.sync_state.running)){
         clearInterval(_traktSyncTimer);_traktSyncTimer=null;
         const lr=st.last_result||{};
-        toast(lr.ok?`Trakt 导入完成：新增 ${lr.works_created}、单集已看 +${lr.episodes_played_synced}`:'Trakt 导入失败：'+(lr.error||'未知'));
+        toast(lr.ok?`Trakt 同步完成：新增 ${lr.works_created||0}、单集已看 +${lr.episodes_played_synced||0}、推出收藏 ${lr.collection_pushed||0}/评分 ${lr.ratings_pushed||0}`:'Trakt 同步失败：'+(lr.error||(st.sync_state||{}).error||'未知'));
         await loadDashboard();await loadWorks();
+        _applyTraktState(st);
       }
     }catch(_){}
-  },3000);
+  };
+  _traktSyncTimer=setInterval(tick,2000);tick();
 }
 async function disconnectTrakt(){
   if(!confirm('确认解绑 Trakt 授权？（已导入作品永久保留）'))return;
@@ -6329,12 +7073,13 @@ async function importBackupFile(input){
 async function toggleVms(){
   const cur=!!(state.dash?.emby_mount?.virtual_media_source);
   await api('/api/v1/settings/virtual-media-source',{method:'POST',body:JSON.stringify({enabled:!cur})});
-  toast('虚拟 MediaSource 设置已更新');await loadDashboard();await loadRuntimeConfig();
+  toast('虚拟播放源设置已更新');await loadDashboard();await loadRuntimeConfig();
 }
 
 let _vmItems=[],_vmDirty=false,_vmMidnightMode='normal',_vmGranularity='fine',_vmDisplayModes={},_vmDisplayNames={};
 function markVmDirty(){_vmDirty=true;const e=document.getElementById('vmDirty');if(e)e.style.display='';}
 function _applyViewsResponse(d){
+  if(!d||!d.items){if(d&&d.midnight_mode)_vmMidnightMode=d.midnight_mode;return;}
   _vmItems=d.items||[];_vmDirty=false;
   _vmMidnightMode=d.midnight_mode||'normal';
   _vmGranularity=d.granularity||'fine';
@@ -6802,15 +7547,16 @@ async function loadRatingsWorks(){
     const btns=[1,2,3,4,5,6,7,8,9,10].map(n=>`<button class="rq-btn ${n===10?'ten':''} ${cur===n?'on':''}" onclick="doQuickRate('${it.work_id}',${n},this)">${n}</button>`).join('');
     return `<div class="rate-row" id="rrow_${it.work_id}">
       <div class="rate-thumb" onclick="openDetail('${it.work_id}')">
-        <img loading="lazy" decoding="async" src="${it.poster_url}" onerror="this.style.display='none'">
+        <img loading="lazy" decoding="async" src="${safeUrl(it.poster_url)}" onerror="this.style.display='none'">
+        ${showPlayedTick(it)?playedTickHtml('sm'):''}${favHeartHtml(it.work_id,it.title,it.is_favorite,'sm')}
       </div>
       <div class="rate-main">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           <span style="font-weight:700;font-size:14.5px;color:var(--text);cursor:pointer" onclick="openDetail('${it.work_id}')">${esc(it.title)}</span>
-          ${it.year?`<span class="note">${it.year}</span>`:''}
+          ${yearTypeLine(it.year,it.media_type)?`<span class="note">${esc(yearTypeLine(it.year,it.media_type))}</span>`:''}
           <span class="mt">${esc(it.category||it.top_group||'')}</span>
           ${it.rating?`<span class="note">TMDB ★ ${Number(it.rating).toFixed(1)}</span>`:''}
-          ${cur?`<span class="tl-badge myr" title="我的个人评分">♥ ${cur}/10</span>`:''}
+          ${watchBadgeHtml(it.watch_bucket)}${cur?`<span class="tl-badge myr" title="我的个人评分">${ratingHeartHtml}${cur}/10</span>`:''}
           ${diffHtml}
         </div>
         <div class="rate-btns">
@@ -6823,10 +7569,7 @@ async function loadRatingsWorks(){
     </div>`;
   }).join('');
   const pages=Math.max(1,Math.ceil(d.total/d.page_size));
-  document.getElementById('ratePager').innerHTML=
-    `<button class="btn ghost sm" ${state.ratePage<=1?'disabled':''} onclick="state.ratePage--;loadRatingsWorks();window.scrollTo({top:0,behavior:'smooth'})">上一页</button>`+
-    `<span class="note">第 ${state.ratePage} / ${pages} 页 · 共 ${fmt(d.total)} 部</span>`+
-    `<button class="btn ghost sm" ${state.ratePage>=pages?'disabled':''} onclick="state.ratePage++;loadRatingsWorks();window.scrollTo({top:0,behavior:'smooth'})">下一页</button>`;
+  document.getElementById('ratePager').innerHTML=pagerHtml(state.ratePage,pages,d.total,'部','goRatePage');
 }
 async function doQuickRate(wid,score,btn){
   const _row=document.getElementById('rrow_'+wid);
@@ -6841,6 +7584,7 @@ async function doQuickRate(wid,score,btn){
     favorites:(_r&&_r.is_favorite!=null)?((_r.is_favorite?1:0)-((_row&&[..._row.querySelectorAll('button')].some(b=>b.textContent.includes('★ 收藏')))?1:0)):0,
   });
   patchPosterRating(wid,score,_r?_r.is_favorite:null);
+  if(_r&&_r.is_favorite!=null)_syncFavHearts(wid,!!_r.is_favorite);
   if(state.rateMode==='unrated'){
     const row=document.getElementById('rrow_'+wid);
     if(row){row.style.opacity='0.2';setTimeout(()=>row.remove(),180);}
@@ -6855,7 +7599,7 @@ async function doQuickRewatch(wid,val){
   await api(`/api/v1/works/${wid}/quick-rate`,{method:'POST',body:JSON.stringify({rewatch_worthy:val})});
   toast(val?'已加入百看不厌':'已取消重刷标记');
   const _rrow=document.getElementById('rrow_'+wid);
-  if(!(_rrow&&_rrow.textContent.includes('♥ 10/10')))applyLocalCountDelta({rewatch:val?1:-1});
+  if(!(_rrow&&_rrow.textContent.includes('10/10')))applyLocalCountDelta({rewatch:val?1:-1});
   const [sum]=await Promise.all([
     api('/api/v1/ratings/summary?adult_mode='+currentAdultMode()).catch(()=>null),
     loadRatingsWorks()]);
@@ -6863,6 +7607,7 @@ async function doQuickRewatch(wid,val){
 }
 async function doQuickFavorite(wid,val){
   await api(`/api/v1/works/${wid}/favorite`,{method:'POST',body:JSON.stringify({value:val})});
+  _syncFavHearts(wid,val);
   toast(val?'已加入收藏':'已取消收藏');
   applyLocalCountDelta({favorites:val?1:-1});
   const [sum]=await Promise.all([
@@ -6900,6 +7645,9 @@ function renderUserChip(){
 async function loadMe(){
   try{const d=await api('/api/v1/auth/me');_authInfo=d;_me=d.user||null;}
   catch(_){_authInfo=null;_me=null;}
+  try{const _uid=_pvCacheUser();const _last=localStorage.getItem('vl_last_user')||'';
+    if(_uid&&_last&&_last!==_uid)clearVlClientCaches();
+    if(_uid)localStorage.setItem('vl_last_user',_uid);}catch(_){}
   renderUserChip();
   return _authInfo;
 }
@@ -6923,6 +7671,7 @@ async function doVlLogin(fromPage){
   const err=document.getElementById('pageLoginError');
   if(err)err.style.display='none';
   try{await api('/api/v1/auth/login',{method:'POST',body:JSON.stringify({username,password})});
+    clearVlClientCaches();try{localStorage.removeItem('vl_last_user');}catch(_){}
     location.reload();}
   catch(e){
     if(fromPage&&err){err.textContent='登录失败：'+e.message;err.style.display='block';}
@@ -7022,11 +7771,13 @@ async function deleteVlUser(uid,name){
 let _bootStarted=false;
 async function bootBackend(){
   if(_bootStarted)return;_bootStarted=true;
-  if(isVlAdmin())loadVlUsers();
+  if(isVlAdmin())setTimeout(()=>loadVlUsers(),1600); /* v2.5.85 用户列表不抢首屏 */
   const _restoredRoute=restoreRoute();
   if(state.tab==='board')loadProviderStats('board'); /* v2.4.68 刷新停留看板也要加载统计（此前漏触发，永远加载中） */
+  const _modeReady=(async()=>{
   try{
-    const _md=await api('/api/v1/settings/emby-views?adult_mode='+currentAdultMode());
+    /* v2.5.85 轻量模式接口：旧 boot 拉整份 emby-views 映射（数 KB+重算）只为读 midnight_mode */
+    const _md=await api('/api/v1/settings/view-mode?adult_mode='+currentAdultMode());
     const _pm=_md.midnight_mode||'normal';
     _vmMidnightMode=_pm;
     const _msel=document.getElementById('vmMidnightMode');if(_msel)_msel.value=_pm;
@@ -7035,13 +7786,16 @@ async function bootBackend(){
       if((VIEW_TO_PLAYER_MODE[state.viewMode]||'normal')!==_pm)await syncPlayerModeFromView();
     }else{
       /* 新打开页面：已保存的播放器模式为准，Web 三档跟随 */
-      const _target=PLAYER_TO_VIEW_MODE[_pm]||'all';
+      const _target=PLAYER_TO_VIEW_MODE[_pm]||'normal';
       if(state.viewMode!==_target){
         state.viewMode=_target;state.midnightMode=(_target==='midnight');state.hideAdult=(_target==='normal');
         syncMidnightBtn();updateNavActive();
       }
     }
   }catch(_){}
+  })();
+  /* 刷新恢复时模式已在 session 里，不等模式接口先拉首屏数据；新打开才等（防午夜串显） */
+  if(!_restoredRoute)await _modeReady;
   const _bootTasks=[loadDashboard()];
   if(state.tab==='library')_bootTasks.push(loadWorks());
   else if(state.tab==='subs')_bootTasks.push(loadSubsWall());
@@ -7057,12 +7811,15 @@ async function bootBackend(){
   Promise.allSettled(_bootTasks).then(async()=>{
     if(_routeDetailId){try{await openDetail(_routeDetailId);}catch(_){}}
     if(_routeScrollY>0)requestAnimationFrame(()=>window.scrollTo(0,_routeScrollY));
+    prefetchModeCaches();
   });
   api('/api/v1/persons/favorites?adult_mode='+currentAdultMode()).then(r=>{state.favPersons=r||[];}).catch(()=>{});
-  initHomeHero().then(()=>{
+  /* v2.5.85 焦点横幅延后空闲加载，不与首屏 grid/dashboard 抢请求 */
+  const _heroIdle=window.requestIdleCallback?cb=>requestIdleCallback(cb,{timeout:1800}):cb=>setTimeout(cb,700);
+  _heroIdle(()=>initHomeHero().then(()=>{
     const isPureHome=!state.midnightMode&&state.tab==='library'&&!state.category&&!state.collectionId&&!state.personName&&!state.smartPlaylistId&&!(document.getElementById('q')?.value||'').trim()&&!(document.getElementById('grpSel')?.value||'')&&!state.region&&!state.decade&&!state.qualityTier&&!state.only4k&&!state.onlyAnim&&!state.minRating&&(document.getElementById('stSel')?.value||'all')==='all'&&state.page===1;
     if(isPureHome)renderHomeHero(true);
-  }).catch(()=>{});
+  }).catch(()=>{}));
 }
 (async()=>{
   await loadMe();

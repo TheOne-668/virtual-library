@@ -61,7 +61,7 @@ _RE_HANGUL = re.compile(r"[\uac00-\ud7af\u1100-\u11ff]")
 _RE_KANA = re.compile(r"[\u3040-\u30ff]")
 _RE_CJK = re.compile(r"[\u4e00-\u9fff]")
 _RE_LATIN = re.compile(r"[A-Za-z]")
-_RE_EROTIC_WORD = re.compile(r"erotic|softcore|porn|hentai|adult|nsfw|情色|色情|伦理|成人|三级|里番|午夜", re.I)
+_RE_EROTIC_WORD = re.compile(r"erotic|softcore|porn|hentai|adult|nsfw|情色|色情|伦理|成人|三级|里番|露点|午夜", re.I)
 # 演唱会强信号（2026-12-17 修复）：TMDB 没有「演唱会」类型，只有「音乐」类型，
 # 而音乐类型指音乐题材电影（歌舞片/音乐人传记/乐队故事），不能等同演唱会实录。
 # 只认：标题/原名含演唱会等字样、源库名含演唱会、体裁明确写 concert/演唱会，
@@ -135,6 +135,7 @@ def classify_work(
     origin_country: Iterable[str] = (),
     original_title: str = "",
     official_rating: str = "",
+    tags: Iterable[str] = (),
     is_erotic: bool = False,
 ) -> Tuple[str, str]:
     """完全基于作品自身元数据的通用自动分类，返回 (primary_category, 'auto')。
@@ -148,11 +149,19 @@ def classify_work(
     def _has_genre(*keys: str) -> bool:
         return any(any(k in g for k in keys) for g in g_low)
 
+    # v2.5.93 与 assess_midnight 对齐：成人分级单独命中（如裸 III）、情色体裁
+    # 单独命中、通用成人库名都只是弱信号（待审核），绝不直接判午夜；
+    # 《灵笼》曾因 official_rating=III 被判午夜并写成持久强信号混入午夜。
+    # 强/中信号才判午夜：策展标记(is_erotic)/策展午夜库/露点标签/
+    # 里番等明确体裁/情色体裁+成人分级双命中。
+    _rating_adult = bool(_RE_EROTIC_RATING.match((official_rating or "").strip()))
+    _genre_erotic = any(_RE_EROTIC_WORD.search(g) for g in g_list)
     if (
         is_erotic
-        or _RE_EROTIC_RATING.match((official_rating or "").strip())
-        or any(_RE_EROTIC_WORD.search(g) for g in g_list)
-        or (library_name and _RE_EROTIC_WORD.search(library_name))
+        or (library_name and re.search(r"午夜剧场|午夜.*(?:精选|专区|库)|midnight\s*(?:theatre|theater|collection)", library_name, re.I))
+        or any(re.search(r"露点|裸露|nudity|nude", str(t or ""), re.I) for t in (tags or []))
+        or any(re.search(r"里番|hentai|色情|porn|softcore", g, re.I) for g in g_list)
+        or (_genre_erotic and _rating_adult)
     ):
         return "午夜剧场", "auto"
 
@@ -569,3 +578,182 @@ def midnight_subcategory(
         return REGION_CODE_LABELS[region_decision(work, midnight=True)["code"]]
     c_set = {str(c or "").strip().upper() for c in (origin_country or []) if c}
     return REGION_CODE_LABELS[_origin_region_code(c_set, midnight=True)]
+
+# ---------------------------------------------------------------- v2.5.77 两轴分类
+# 内容分类 classification_state: normal | midnight
+# 审核状态 review_status: confirmed | pending（低置信不进常规、全库可见）
+# REVIEW 不是 primary_category，避免污染展示分类/计数/虚拟服目录。
+CLASSIFIER_VERSION = "2577"
+_RE_NUDE_TAG = re.compile(r"露点|裸露|nudity|nude|explicit\s*nudity", re.I)
+_RE_CURATED_MIDNIGHT_LIBRARY = re.compile(r"午夜剧场|午夜.*(?:精选|专区|库)|midnight\s*(?:theatre|theater|collection)", re.I)
+_RE_GENERIC_ADULT_LIBRARY = re.compile(r"情色|伦理|成人|porn|adult|erotic|nsfw|三级", re.I)
+_RE_EXPLICIT_GENRE = re.compile(r"里番|hentai|色情|porn|softcore", re.I)
+
+def assess_midnight(*, genres=(), tags=(), official_rating="", library_name="",
+                    source_name="", is_erotic=False, curated_midnight=False,
+                    source_midnight=False) -> dict:
+    """信号分级评估（v2.5.77 独立审查六步之二）。
+
+    强：策展午夜库 / 露点标签 / nude_curated 等人工策展标记；
+    中：成人分级 + 情色体裁双命中、里番/色情等明确体裁；
+    弱：单体裁、单分级、通用成人库名、服名含 Porn/成人（服名绝不一刀切）；
+    无信号：normal/confirmed。弱信号只 pending，不自动午夜、不进常规。
+    """
+    g_list = [str(g or "").strip() for g in (genres or []) if str(g or "").strip()]
+    t_list = [str(t or "").strip() for t in (tags or []) if str(t or "").strip()]
+    signals = []
+    genre_erotic = any(_RE_EROTIC_WORD.search(g) for g in g_list)
+    genre_explicit = any(_RE_EXPLICIT_GENRE.search(g) for g in g_list)
+    tag_erotic = any(_RE_EROTIC_WORD.search(t) for t in t_list)
+    tag_nude = any(_RE_NUDE_TAG.search(t) for t in t_list) or any(_RE_NUDE_TAG.search(g) for g in g_list)
+    rating_adult = bool(_RE_EROTIC_RATING.match((official_rating or "").strip()))
+    lib = str(library_name or "").strip()
+    src = str(source_name or "").strip()
+    if curated_midnight or source_midnight or is_erotic:
+        signals.append({"kind": "curated_midnight", "level": "strong"})
+    if lib and _RE_CURATED_MIDNIGHT_LIBRARY.search(lib):
+        signals.append({"kind": "curated_library", "level": "strong", "value": lib[:80]})
+    if tag_nude:
+        signals.append({"kind": "nude_tag", "level": "strong"})
+    if genre_explicit:
+        signals.append({"kind": "explicit_genre", "level": "medium"})
+    if genre_erotic and rating_adult:
+        signals.append({"kind": "genre+rating", "level": "medium"})
+    # 弱信号（仅在无强/中时决定 pending；仍记录证据）
+    if genre_erotic and not genre_explicit:
+        signals.append({"kind": "erotic_genre", "level": "weak"})
+    if tag_erotic and not tag_nude:
+        signals.append({"kind": "erotic_tag", "level": "weak"})
+    if rating_adult and not genre_erotic:
+        signals.append({"kind": "adult_rating", "level": "weak", "value": str(official_rating)[:32]})
+    if lib and not _RE_CURATED_MIDNIGHT_LIBRARY.search(lib) and _RE_GENERIC_ADULT_LIBRARY.search(lib):
+        signals.append({"kind": "generic_adult_library", "level": "weak", "value": lib[:80]})
+    if src and _RE_GENERIC_ADULT_LIBRARY.search(src):
+        signals.append({"kind": "adult_source_name", "level": "weak", "value": src[:80]})
+    levels = {s["level"] for s in signals}
+    if "strong" in levels:
+        state, review, conf = "midnight", "confirmed", 0.95
+    elif "medium" in levels:
+        state, review, conf = "midnight", "confirmed", 0.8
+    elif "weak" in levels:
+        state, review, conf = "normal", "pending", 0.45
+    else:
+        state, review, conf = "normal", "confirmed", 0.9
+    return {"classification_state": state, "review_status": review,
+            "confidence": conf, "signals": signals,
+            "classifier_version": CLASSIFIER_VERSION}
+
+def category_lock_kind(work) -> str:
+    """v2.5.83 自动/手动锁区分，手动最高：
+    manual_single=单部手动锁（绝对优先）/ manual_bulk=批量手动锁 /
+    auto=自动锁（系统锁定，强信号与手动可纠正）/ none=未锁。"""
+    meta = getattr(work, "meta_json", None) or {}
+    trust = str(meta.get("lock_trust") or "") if isinstance(meta, dict) else ""
+    locked = bool(getattr(work, "category_locked", False))
+    src = str(getattr(work, "category_source", "") or "")
+    if trust == "single_manual" or (locked and src == "manual" and isinstance(meta, dict) and meta.get("manual_category_override")):
+        return "manual_single"
+    if locked and src == "manual":
+        return "manual_bulk"
+    if locked:
+        return "auto"
+    return "none"
+
+
+def category_lock_label(work) -> str:
+    return {"manual_single": "手动锁·最高优先", "manual_bulk": "批量手动锁",
+            "auto": "自动锁", "none": ""}.get(category_lock_kind(work), "")
+
+
+def apply_assessment(work, assessment: dict, *, manual_single: bool = False,
+                     bulk_lock: bool = False) -> bool:
+    """把评估落到 Work 两轴字段。单部人工锁定绝对优先（只记建议）；
+    批量未核实锁定遇强/中午夜信号可纠正。返回是否改了分类状态。
+    v2.5.83：手动最高在中央判定，调用方误传 bulk_lock=True 也不得
+    覆盖单部手动锁（此前 reclassify 按 category_locked 传 bulk_lock，
+    单部手动锁会被强信号纠正串台）。"""
+    ev = dict(assessment or {})
+    meta = dict(getattr(work, "meta_json", None) or {})
+    if category_lock_kind(work) == "manual_single":
+        manual_single = True
+        bulk_lock = False
+    elif category_lock_kind(work) == "auto":
+        bulk_lock = True  # 自动锁可被强/中信号纠正，不冒充手动
+    if manual_single:
+        meta["classification_suggestion"] = ev
+        work.meta_json = meta
+        return False
+    old_state = getattr(work, "classification_state", "") or ""
+    old_review = getattr(work, "review_status", "") or ""
+    state = ev.get("classification_state") or "normal"
+    review = ev.get("review_status") or "confirmed"
+    # 已确认午夜的存量不因一次弱/无信号评估被自动翻回常规（防翻转洪水）；
+    # 只有人工单部改分类或强普通证据流程才移出。此处无信号时保留现状态。
+    _midnight_provenance = bool(
+        meta.get("source_midnight") or meta.get("nude_curated")
+        or meta.get("midnight_intake") or meta.get("curated_list")
+        or meta.get("midnight精选"))
+    if state == "normal" and not ev.get("signals") and (
+            old_state == "midnight"
+            or getattr(work, "primary_category", "") == "午夜剧场"):
+        # v2.6.3 防误放回流：有策展/来源证据或已锁定的存量午夜，
+        # 无信号评估不翻出（防翻转洪水）；无任何午夜来源证据、未锁定
+        # 的误放（如《好女孩》2013、拆分继承午夜的同名异片）放行移回
+        # 常规，primary 按作品自身元数据重算，不再被旧 primary 强留。
+        if _midnight_provenance or getattr(work, "category_locked", False) \
+                or getattr(work, "category_source", "") == "manual":
+            state, review = "midnight", old_review or "confirmed"
+        elif getattr(work, "primary_category", "") == "午夜剧场":
+            work.primary_category, _src = classify_work(
+                getattr(work, "media_type", "movie") or "movie",
+                title=getattr(work, "canonical_title", "") or "",
+                genres=getattr(work, "genres", None) or [],
+                origin_country=getattr(work, "origin_country", None) or [],
+                original_title=getattr(work, "original_title", "") or "",
+                official_rating=str(meta.get("official_rating") or ""))
+            work.category_source = "auto"
+    work.classification_state = state
+    work.review_status = review
+    work.classification_evidence = ev
+    if state == "midnight":
+        work.primary_category = "午夜剧场"
+        if getattr(work, "category_source", "") != "manual" or bulk_lock:
+            work.category_source = "auto"
+    return old_state != state or old_review != review
+
+def is_midnight_visible(work) -> bool:
+    # 两轴为准，primary_category 兼容存量/手工构造对象
+    return (getattr(work, "classification_state", "") == "midnight"
+            or getattr(work, "primary_category", "") == "午夜剧场")
+
+def is_regular_visible(work) -> bool:
+    """常规模式可见：非午夜且已确认；pending 低置信不进常规、全库可见。"""
+    review = getattr(work, "review_status", "") or "confirmed"
+    return not is_midnight_visible(work) and review != "pending"
+
+def identity_fingerprint(media_type="", title="", year=None, tmdb_id="", imdb_id="") -> str:
+    """墓碑身份指纹：官方 ID 优先，其次规范化标题+年份+类型。"""
+    mt = "movie" if str(media_type or "").lower() in ("movie", "电影") else "tv"
+    tmdb = str(tmdb_id or "").strip()
+    imdb = str(imdb_id or "").strip().lower()
+    if tmdb:
+        return f"tmdb:{mt}:{tmdb}"
+    if imdb:
+        return f"imdb:{mt}:{imdb}"
+    norm = re.sub(r"[\s\-_:：·・'\"“”‘’()（）\[\]【】]+", "", str(title or "").strip().lower())
+    if norm:
+        return f"title:{mt}:{norm}:{int(year) if year else 0}"
+    return ""
+
+def identity_fingerprints(media_type="", title="", year=None, tmdb_id="", imdb_id="") -> list:
+    """全部可比指纹（TMDB/IMDb/标题年份），墓碑与导入两侧都生成后求交集。"""
+    out = []
+    mt = "movie" if str(media_type or "").lower() in ("movie", "电影") else "tv"
+    if str(tmdb_id or "").strip():
+        out.append(f"tmdb:{mt}:{str(tmdb_id).strip()}")
+    if str(imdb_id or "").strip():
+        out.append(f"imdb:{mt}:{str(imdb_id).strip().lower()}")
+    norm = re.sub(r"[\s\-_:：·・'\"“”‘’()（）\[\]【】]+", "", str(title or "").strip().lower())
+    if norm and year:
+        out.append(f"title:{mt}:{norm}:{int(year)}")
+    return out

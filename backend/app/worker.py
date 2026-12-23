@@ -1,5 +1,6 @@
 """Virtual Library 后台 Worker：心跳 + 定时礼貌同步（有人播放自动让路）+ 定时全量 JSONL 资产备份。"""
 import json
+import logging
 import os
 import shutil
 import signal
@@ -26,6 +27,7 @@ from .db.session import (
 )
 from .models.schema import AppState, Collection, CollectionItem, Source, Tombstone, Work
 from .services.app_state import merge_state as _merge_state
+from .services.classifier import identity_fingerprint
 from .services.mp_sync import sync_mp_subscriptions
 from .services.runtime_config import apply_runtime_config
 from .services.stream_resolver import run_targeted_watch_probe, run_today_airing_probe
@@ -34,6 +36,7 @@ from .services.progress_sync import sync_progress_all
 from .services.trakt_sync import effective_trakt_credentials, get_trakt_settings_raw, sync_trakt_account
 
 STOP = False
+logger = logging.getLogger(__name__)
 
 
 def _stop(*_):
@@ -164,6 +167,10 @@ def distribute_backup(fp, destinations, max_keep: int = 3) -> list:
                     raise ValueError("本地目的地须填容器内绝对路径（如 /data/backups2，需在 compose 挂载）")
                 dest_dir.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dest_dir / src.name)
+                try:
+                    os.chmod(dest_dir / src.name, 0o600)
+                except Exception:
+                    pass
                 _prune_dir(dest_dir, max_keep)
                 results.append({"id": d.get("id"), "name": name, "ok": True, "detail": f"已复制到 {dest_dir}"})
             elif d.get("type") == "webdav":
@@ -176,19 +183,47 @@ def distribute_backup(fp, destinations, max_keep: int = 3) -> list:
                     pw = decrypt_password(d["password_enc"]) if d.get("password_enc") else ""
                     auth = (d["username"], pw)
                 url = f"{base}/{src.name}"
-                with src.open("rb") as fh:
-                    r = httpx.put(url, content=fh, auth=auth, timeout=120)
-                if r.status_code not in (200, 201, 204):
-                    raise RuntimeError(f"WebDAV 上传失败 HTTP {r.status_code}")
-                # 清理网盘旧快照（PROPFIND 列目录，失败不算备份失败）
+                # P0-5 原子上传：先 PUT 临时名，校验远端大小与本地一致，
+                # 再 MOVE 成正式名，成功后才 prune。半截/截断上传不冒充
+                # 正式备份、不挤掉旧备份名额；失败清理临时文件。
+                import re as _re
+                _size = src.stat().st_size
+                _tmp_name = f"{src.name}.tmp-{uuid.uuid4().hex[:12]}"
+                _tmp_url = f"{base}/{_tmp_name}"
                 try:
-                    pr = httpx.request("PROPFIND", base + "/", auth=auth, headers={"Depth": "1"}, timeout=30)
+                    with src.open("rb") as fh:
+                        r = httpx.put(_tmp_url, content=fh, auth=auth, timeout=600)
+                    if r.status_code not in (200, 201, 204):
+                        raise RuntimeError(f"WebDAV 上传失败 HTTP {r.status_code}")
+                    pr0 = httpx.request("PROPFIND", _tmp_url, auth=auth,
+                                        headers={"Depth": "0"}, timeout=60)
+                    _m = _re.search(r"getcontentlength[^>]*>\s*(\d+)\s*<",
+                                    pr0.text or "", _re.I)
+                    if pr0.status_code not in (200, 207) or not _m \
+                            or int(_m.group(1)) != _size:
+                        raise RuntimeError(
+                            f"WebDAV 上传大小校验失败（本地 {_size} 字节，"
+                            f"远端 {_m.group(1) if _m else '未知'}），已放弃本次上传")
+                    mr = httpx.request("MOVE", _tmp_url, auth=auth,
+                                       headers={"Destination": url,
+                                                "Overwrite": "T"}, timeout=180)
+                    if mr.status_code not in (200, 201, 204):
+                        raise RuntimeError(f"WebDAV MOVE 失败 HTTP {mr.status_code}")
+                except BaseException:
+                    try:
+                        httpx.request("DELETE", _tmp_url, auth=auth, timeout=30)
+                    except Exception:
+                        pass
+                    raise
+                # 清理网盘旧快照（MOVE 成功后才 prune；PROPFIND 失败不算备份失败）
+                try:
+                    pr = httpx.request("PROPFIND", base + "/", auth=auth, headers={"Depth": "1"}, timeout=60)
                     # 便携与全量（明文+旧加密）分别轮换，修全量只增不删
                     for pat in (r"vl-assets-[0-9-]+\.jsonl",
                                 r"vl-full-[0-9-]+\.jsonl(?:\.enc)?"):
                         names = sorted(set(__import__("re").findall(pat, pr.text)), reverse=True)
                         for old in names[max(1, int(max_keep or 3)):]:
-                            httpx.request("DELETE", f"{base}/{old}", auth=auth, timeout=30)
+                            httpx.request("DELETE", f"{base}/{old}", auth=auth, timeout=60)
                 except Exception:
                     pass
                 results.append({"id": d.get("id"), "name": name, "ok": True, "detail": "已上传 WebDAV 网盘"})
@@ -341,15 +376,24 @@ def restore_portable_backup(filename: str) -> dict:
                 except Exception:
                     w = None
             if w is None and obj.get("tmdb_id"):
-                w = s.scalar(select(Work).where(Work.tmdb_id == str(obj["tmdb_id"]),
-                                                Work.media_type == (obj.get("media_type") or "movie")))
+                w = s.scalars(select(Work).where(Work.tmdb_id == str(obj["tmdb_id"]),
+                                                Work.media_type == (obj.get("media_type") or "movie"))).first()
             if w is None and obj.get("imdb_id"):
-                w = s.scalar(select(Work).where(Work.imdb_id == str(obj["imdb_id"])))
-            if w is None:
-                q = select(Work).where(Work.canonical_title == obj.get("title"))
-                if obj.get("year"):
-                    q = q.where(Work.year == obj["year"])
-                w = s.scalar(q)
+                w = s.scalars(select(Work).where(Work.imdb_id == str(obj["imdb_id"]))).first()
+            if w is None and obj.get("year"):
+                # v2.5.48：恢复标题回退须同类型+同年且官方 ID 不冲突，
+                # 同名异 ID 绝不把个人标注串到另一部。
+                q = select(Work).where(
+                    Work.canonical_title == obj.get("title"),
+                    Work.media_type == (obj.get("media_type") or "movie"),
+                    Work.year == obj["year"],
+                    Work.merged_into_work_id.is_(None))
+                for cand in s.scalars(q).all():
+                    if obj.get("tmdb_id") and cand.tmdb_id and str(cand.tmdb_id) != str(obj["tmdb_id"]):
+                        continue
+                    if obj.get("imdb_id") and cand.imdb_id and str(cand.imdb_id).lower() != str(obj["imdb_id"]).lower():
+                        continue
+                    w = cand; break
             if w is None:
                 continue
             if old_id:
@@ -400,8 +444,8 @@ def restore_portable_backup(filename: str) -> dict:
                 except Exception:
                     col = None
             if col is None:
-                col = s.scalar(select(Collection).where(Collection.name == col_obj["name"],
-                                                       Collection.owner_user_id.is_(None)))
+                col = s.scalars(select(Collection).where(Collection.name == col_obj["name"],
+                                                       Collection.owner_user_id.is_(None))).first()
             if col is None:
                 col = Collection(name=str(col_obj["name"]),
                                  description=str(col_obj.get("description") or ""))
@@ -422,13 +466,22 @@ def restore_portable_backup(filename: str) -> dict:
             wid = id_map.get(str(tb.get("work_id") or ""))
             if not wid:
                 continue
-            exists = s.scalar(select(Tombstone).where(
+            exists = s.scalars(select(Tombstone).where(
                 Tombstone.work_id == wid, Tombstone.scope == (tb.get("scope") or "work"),
-                Tombstone.active.is_(True)))
+                Tombstone.active.is_(True))).first()
             if not exists:
+                _w = s.get(Work, wid)
                 s.add(Tombstone(scope=str(tb.get("scope") or "work"), work_id=wid,
                                 reason=str(tb.get("reason") or "快照恢复"), actor="backup_restore",
-                                active=True))
+                                active=True,
+                                media_type=_w.media_type if _w else "",
+                                title_snapshot=_w.canonical_title if _w else "",
+                                year_snapshot=_w.year if _w else None,
+                                tmdb_snapshot=(_w.tmdb_id or "") if _w else "",
+                                imdb_snapshot=(_w.imdb_id or "") if _w else "",
+                                identity_fingerprint=identity_fingerprint(
+                                    _w.media_type, _w.canonical_title, _w.year,
+                                    _w.tmdb_id, _w.imdb_id) if _w else ""))
                 tombstones_restored += 1
         # app_state：collections_order 走只补空缺合并，其余维持整体恢复
         states_restored = 0
@@ -545,6 +598,10 @@ def export_portable_backup() -> str:
                     fh.write(
                         json.dumps({"kind": "app_state", "key": st_key, "value": st_val}, ensure_ascii=False) + "\n"
                     )
+            try:
+                os.chmod(tmp_fp, 0o600)  # 便携快照含个人数据，与全量同口径收紧
+            except Exception:
+                pass
             os.replace(tmp_fp, fp)  # 原子落盘：半截文件不进备份列表、不占保留名额
             # 真全量明文备份（无需密钥）与便携快照同轮产出（失败不拖垮便携快照）
             full_fp = None
@@ -554,23 +611,36 @@ def export_portable_backup() -> str:
                 full_fp = export_full_backup(encrypt=False)
                 prune_full_backups(get_backup_settings(s, public=False).get("max_keep", 3))
             except Exception as _fe:
-                print(f"[backup] 真全量备份失败（便携快照已成）：{type(_fe).__name__}")
+                logger.warning("[backup] 真全量备份失败（便携快照已成）：%s", type(_fe).__name__)
             cfg = get_backup_settings(s, public=False)
-            cfg["last_backup_at"] = datetime.now(timezone.utc).isoformat()
-            cfg["last_backup_file"] = fp.name
+            _attempt_at = datetime.now(timezone.utc).isoformat()
             prune_old_backups(cfg.get("max_keep", 3))
             results = distribute_backup(fp, cfg.get("destinations"), cfg.get("max_keep", 3))
             if full_fp:
                 results = results + distribute_backup(
                     full_fp, cfg.get("destinations"), cfg.get("max_keep", 3))
-                cfg["last_full_backup_file"] = full_fp.rsplit("/", 1)[-1]
             cfg["last_results"] = results
+            # P0-5：任一目的地失败或真全量未产出，不推进 last_backup_at/
+            # last_backup_file（worker 计时认它，推进了失败也要等满周期）；
+            # 只记尝试时间与错误，下轮短退避重试。
+            _all_ok = bool(full_fp) and all(r.get("ok") for r in results)
+            if _all_ok:
+                cfg["last_backup_at"] = _attempt_at
+                cfg["last_backup_file"] = fp.name
+                cfg["last_full_backup_file"] = full_fp.rsplit("/", 1)[-1]
+                cfg.pop("last_backup_error", None)
+            else:
+                cfg["last_backup_attempt_at"] = _attempt_at
+                cfg["last_backup_error"] = (
+                    "真全量备份未产出" if not full_fp else
+                    "；".join(f"{r.get('name')}：{r.get('detail')}"
+                              for r in results if not r.get("ok"))[:300])
             by_id = {r.get("id"): r for r in results}
             for d in cfg.get("destinations") or []:
                 r = by_id.get(d.get("id"))
                 if r:
                     d["last_status"] = ("成功：" if r["ok"] else "失败：") + r["detail"]
-                    d["last_at"] = cfg["last_backup_at"]
+                    d["last_at"] = _attempt_at
             _merge_state(s, "backup_settings", cfg)
             s.commit()
     except BaseException:
@@ -580,12 +650,47 @@ def export_portable_backup() -> str:
     return str(fp)
 
 
+def _bump_cache_epoch() -> None:
+    """worker 写库后递增 cache_epoch，vl-app 请求前感知清缓存（v2.5.48）。"""
+    try:
+        from .services.cache_epoch import bump_cache_epoch
+        bump_cache_epoch()
+    except Exception:
+        pass
+
+
+def _daily_full_window(now=None) -> bool:
+    """每日/每月全量固定凌晨 2 点开始（哥哥 2026-12-23 定，Asia/Shanghai）：
+    到期后只在 02:00–02:59 窗口内启动，手动立即同步不受限。"""
+    try:
+        from zoneinfo import ZoneInfo
+        local = (now or datetime.now(timezone.utc)).astimezone(ZoneInfo("Asia/Shanghai"))
+    except Exception:
+        local = datetime.now()
+    return local.hour == 2
+
+
 def main() -> None:
+    # v2.5.47：worker 此前无 logging 配置，logger.warning 靠 lastResort
+    # 裸输出无时间/级别；统一格式与 app 一致，docker logs 可定位。
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # v2.5.81 URL 含 api_key 不进日志
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     from .services.base_filter import _enabled as _bf_enabled
     _bf_enabled.set(False)  # worker 同步/备份豁免初始源隐藏过滤
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
     init_db()
+    try:  # 启动回收僵尸 running（进程重启打断残留，不等前端查询触发）
+        from .services.sync_engine import recover_stale_sync_runs
+
+        _recovered = recover_stale_sync_runs()
+        if _recovered:
+            logger.warning("[sync] 回收僵尸 running 同步任务 %s 条", _recovered)
+    except Exception:
+        pass
     apply_runtime_config()
     try:  # 基本盘补登记（v2.4.34，同 app 启动口径）
         from .services.base_sources import ensure_base_sources
@@ -598,7 +703,7 @@ def main() -> None:
     last_backup_ts = 0.0
     with Session() as s:
         from .models.schema import Source
-        src = s.scalar(select(Source).where(Source.name == config.SOURCE_NAME))
+        src = s.scalars(select(Source).where(Source.name == config.SOURCE_NAME)).first()
         if src and src.last_success_at:
             last_sync = src.last_success_at.timestamp()
         bcfg0 = get_backup_settings(s)
@@ -611,10 +716,11 @@ def main() -> None:
     # MP 订阅中心：每小时同步（事件触发走 webhook 及时同步，见 mp_sync）
     last_mp_sync = 0.0
     with Session() as s:
-        mp_src = s.scalar(select(Source).where(Source.name == "MoviePilot订阅中心"))
+        mp_src = s.scalars(select(Source).where(Source.name == "MoviePilot订阅中心")).first()
         if mp_src and mp_src.last_success_at:
             last_mp_sync = mp_src.last_success_at.timestamp()
     mp_interval_sec = config.MP_SYNC_INTERVAL_MINUTES * 60
+    last_trakt_attempt = 0.0  # v2.5.54 Trakt 每日自动同步失败退避
 
     while not STOP:
       try:
@@ -630,26 +736,33 @@ def main() -> None:
               bcfg = get_backup_settings(s)
               s.commit()
 
-          # 全局同步每月一次（v2.5.41 哥哥定，取代每日对账；各服 progress 请求上千太频）：
+          # 全局同步每月一次（v2.5.41 哥哥定；v2.5.73 到期后固定凌晨 2 点开始）：
           # 开开关服拉收藏/历史/进度 + 分发进度，独立 30 天计时（读上次完成时间，重启不重复刷）
           try:
               from .services.app_state import read_state as _read_state
               with Session() as s:
                   _ps_last, _ = _read_state(s, "progress_sync_last_run")
-              _ps_ts = 0.0
-              if _ps_last.get("finished_at"):
+              # P1-6：成功认 finished_at 走 30 天；partial（失败/守卫中止）
+              # 不写 finished_at，认 partial_at + 短退避到期重试，不等满月
+              _ps_due = True
+              _ps_when = _ps_last.get("finished_at") or _ps_last.get("partial_at")
+              if _ps_when:
                   try:
                       _ps_ts = datetime.fromisoformat(
-                          str(_ps_last["finished_at"]).replace("Z", "+00:00")).timestamp()
+                          str(_ps_when).replace("Z", "+00:00")).timestamp()
+                      _ps_wait = (30 * 24 * 3600 if _ps_last.get("finished_at")
+                                  else int(_ps_last.get("retry_after_seconds") or 6 * 3600))
+                      _ps_due = (time.time() - _ps_ts) >= _ps_wait
                   except Exception:
-                      _ps_ts = 0.0
-              if (time.time() - _ps_ts) >= 30 * 24 * 3600:
+                      _ps_due = True
+              if _ps_due and _daily_full_window(now):
                   sync_progress_all(trigger="monthly")
+                  _bump_cache_epoch()
           except Exception:
               pass
 
           # 礼貌定时同步：每 N 小时跑一次；若 Emby 有人播放则推迟 10 分钟让路
-          if config.EMBY_NEW_APIKEY and (time.time() - last_sync) >= interval_sec:
+          if config.EMBY_NEW_APIKEY and (time.time() - last_sync) >= interval_sec and _daily_full_window(now):
               busy = 0
               try:
                   conn = EmbyConnector()
@@ -661,15 +774,18 @@ def main() -> None:
                   busy = 0
               if busy == 0:
                   sync_res = sync_emby_source(source_name=config.SOURCE_NAME, trigger="scheduled")
+                  _bump_cache_epoch()
                   # 集信息补全：连载剧未播集/播出日/简介/标题（TMDB，限量防打爆）
                   try:
-                      from .services.tmdb_enricher import backfill_all_episode_metadata, backfill_chinese_metadata
+                      from .services.tmdb_enricher import backfill_all_episode_metadata, backfill_chinese_metadata, enrich_missing_works
+                      # v2.5.50 TMDB 未补全自动全部补齐（限流+退避重试，
+                      # 补不上的记原因），不靠手动逐批点
                       backfill_chinese_metadata(limit=200)
                       backfill_all_episode_metadata(limit=120)
                   except Exception:
                       pass
-                  # v2.5.41 哥哥定：Trakt 月度手动双向，worker 不再自动同步
-                  # （手动点 Trakt 同步时拉取+历史/收藏/评分差集推出）
+                  # v2.5.54 哥哥定：Trakt 真定时每日同步（见下方独立计时，
+                  # 不再绑基本盘周期；手动立即同步照常）
                   # v2.4.47：失败/被跳过不当成功——10 分钟后重试，不吞掉整个同步周期
                   if isinstance(sync_res, dict) and (sync_res.get("error") or sync_res.get("status") == "skipped"):
                       last_sync = time.time() - interval_sec + 600
@@ -678,11 +794,45 @@ def main() -> None:
               else:
                   last_sync = time.time() - interval_sec + 600
 
+          # TMDB 独立连续补全（哥哥定）：不绑基本盘周期，worker 每轮
+          # 触发异步线程分批限流补完为止；已在跑则跳过，补不上退避重试。
+          try:
+              from .services.tmdb_enricher import trigger_tmdb_enrich_async
+              trigger_tmdb_enrich_async(trigger="worker")
+          except Exception:
+              pass
+
+          # v2.5.54 Trakt 真定时每日同步：开关 auto_sync 生效，
+          # 距上次成功满 24 小时且到凌晨 2 点窗口跑一轮双向；失败次日 2 点重试。
+          try:
+              with Session() as s:
+                  _tcfg = get_trakt_settings_raw(s)
+              _tauth = bool(str(_tcfg.get("access_token") or "").strip()
+                            or str(_tcfg.get("username") or "").strip())
+              if _tcfg.get("auto_sync", True) and _tauth:
+                  _tlast = 0.0
+                  if _tcfg.get("last_sync_at"):
+                      try:
+                          _tlast = datetime.fromisoformat(
+                              str(_tcfg["last_sync_at"]).replace("Z", "+00:00")).timestamp()
+                      except Exception:
+                          _tlast = 0.0
+                  if (time.time() - _tlast >= 24 * 3600
+                          and time.time() - last_trakt_attempt >= 3600
+                          and _daily_full_window(now)):
+                      last_trakt_attempt = time.time()
+                      _tres = sync_trakt_account()
+                      if isinstance(_tres, dict) and not _tres.get("error"):
+                          _bump_cache_epoch()
+          except Exception:
+              pass
+
           # MP 订阅每小时同步（轻量，不让路播放；失败下轮重试）
           if config.MP_API_TOKEN and (time.time() - last_mp_sync) >= mp_interval_sec:
               mp_res = None
               try:
                   mp_res = sync_mp_subscriptions(trigger="scheduled")
+                  _bump_cache_epoch()
               except Exception:
                   mp_res = None
               # MP 同步失败同样不当成功：10 分钟后重试
@@ -706,6 +856,7 @@ def main() -> None:
                   if (time.time() - last_wt) >= wt_hours * 3600:
                       with Session() as s:
                           run_targeted_watch_probe(s, max_items=60, force=False)
+                      _bump_cache_epoch()
           except Exception:
               pass
 
@@ -726,6 +877,7 @@ def main() -> None:
                       with Session() as s:
                           run_today_airing_probe(s, max_items=30,
                                                  fresh_skip_hours=max(0.5, min(4.0, td_hours - 1)) if td_hours > 1 else 0.5)
+                      _bump_cache_epoch()
           except Exception:
               pass
 
@@ -735,9 +887,23 @@ def main() -> None:
               if (time.time() - last_backup_ts) >= b_interval:
                   try:
                       export_portable_backup()
-                      last_backup_ts = time.time()
+                      # P0-5：last_backup_at 未推进（分发/全量失败）则
+                      # 30 分钟后重试，不按成功等满备份周期
+                      with Session() as s:
+                          _ba = get_backup_settings(s).get("last_backup_at")
+                      _ba_ts = 0.0
+                      if _ba:
+                          try:
+                              _ba_ts = datetime.fromisoformat(
+                                  str(_ba).replace("Z", "+00:00")).timestamp()
+                          except Exception:
+                              _ba_ts = 0.0
+                      if _ba_ts > last_backup_ts:
+                          last_backup_ts = _ba_ts
+                      else:
+                          last_backup_ts = time.time() - b_interval + 1800
                   except Exception:
-                      pass
+                      last_backup_ts = time.time() - b_interval + 1800
 
           for _ in range(30):
               if STOP:

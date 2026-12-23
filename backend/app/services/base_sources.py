@@ -25,6 +25,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from ..core import config
+from .classifier import identity_fingerprint
 from ..models.schema import (
     AppState,
     BaseSource,
@@ -686,8 +687,17 @@ def delete_initial(session: Session) -> dict:
         ).all()
     )
     for wid in soft_deleted - existing_tomb:
+        _w = session.get(Work, wid)
         session.add(
-            Tombstone(scope="work", work_id=wid, reason="初始源删除：只属初始源且无个人数据", actor="owner")
+            Tombstone(scope="work", work_id=wid, reason="初始源删除：只属初始源且无个人数据", actor="owner",
+                      media_type=_w.media_type if _w else "",
+                      title_snapshot=_w.canonical_title if _w else "",
+                      year_snapshot=_w.year if _w else None,
+                      tmdb_snapshot=(_w.tmdb_id or "") if _w else "",
+                      imdb_snapshot=(_w.imdb_id or "") if _w else "",
+                      identity_fingerprint=identity_fingerprint(
+                          _w.media_type, _w.canonical_title, _w.year,
+                          _w.tmdb_id, _w.imdb_id) if _w else "")
         )
     initial.visible = False
     initial.enabled = False

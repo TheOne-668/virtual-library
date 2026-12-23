@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import threading
 import time
 import uuid
@@ -34,6 +35,7 @@ from ..models.schema import (
     SourceLibrary,
     SyncLibraryRun,
     SyncRun,
+    SyncRunStatus,
     Tombstone,
     WatchState,
     Work,
@@ -41,8 +43,32 @@ from ..models.schema import (
 )
 
 _SYNC_LOCK = threading.Lock()
+_log = logging.getLogger(__name__)
+_ADVISORY_LOCK_KEY = 880971
+
+
+def _release_advisory_lock(lock_conn) -> None:
+    """释放会话级 advisory lock 并关连接（P1-3）：unlock 失败只记日志
+    不抛——否则 finally 里抛错会掩盖同步主体结果/原始异常；连接关闭
+    本身也会让 PG 释放会话锁，兜底不靠 unlock 成功。"""
+    if lock_conn is None:
+        return
+    try:
+        lock_conn.execute(text(f"SELECT pg_advisory_unlock({_ADVISORY_LOCK_KEY})"))
+        lock_conn.commit()
+    except Exception:
+        _log.warning("pg_advisory_unlock 失败，靠关连接释放会话锁", exc_info=True)
+    finally:
+        try:
+            lock_conn.close()
+        except Exception:
+            _log.warning("advisory lock 连接关闭失败", exc_info=True)
 from .base_filter import without_base_filter
+from .time_provenance import record_last_played
 from .classifier import (
+    apply_assessment,
+    assess_midnight,
+    identity_fingerprints,
     classify_work,
     dynamic_range_label,
     format_quality_summary,
@@ -151,6 +177,8 @@ def _extract_rich_meta(item: Dict[str, Any]) -> Dict[str, Any]:
         meta["status"] = str(item.get("Status"))
     if item.get("RunTimeTicks"):
         meta["runtime_ticks"] = int(item.get("RunTimeTicks"))
+    if item.get("Tags"):
+        meta["tags"] = [str(x) for x in item.get("Tags") or [] if x][:20]
     if item.get("Taglines"):
         meta["taglines"] = [str(x) for x in item.get("Taglines") if x][:3]
     if studios_out:
@@ -182,6 +210,8 @@ def _find_or_create_work(
     intake_label: str = "",
     asset_status: str = "owned",
     dead_work_ids: Optional[set] = None,
+    erotic_source_new_only: bool = False,
+    source_name: str = "",
 ) -> Tuple[Optional[Work], bool]:
     """按 TMDB > IMDb > EmbyItemId > (标题+年份+类型) 查找或新建永久 Work。
 
@@ -198,25 +228,42 @@ def _find_or_create_work(
             year = int(_prem[:4])
     work: Optional[Work] = None
 
+    def _id_conflict(cand: Work) -> bool:
+        """远程带 TMDB/IMDb 时与候选已有 ID 冲突（两边都有且不同）。"""
+        if tmdb_id and cand.tmdb_id and str(cand.tmdb_id).strip() != str(tmdb_id).strip():
+            return True
+        if imdb_id and cand.imdb_id and str(cand.imdb_id).strip().lower() != str(imdb_id).strip().lower():
+            return True
+        return False
+
+    # scalars().first()：存量同 TMDB/IMDb 多部不抛 MultipleResultsFound（P0-3）
     if tmdb_id:
-        work = session.scalar(
+        work = session.scalars(
             select(Work).where(Work.tmdb_id == tmdb_id, Work.media_type == media_type, Work.merged_into_work_id.is_(None))
-        )
+        ).first()
     if work is None and imdb_id:
-        work = session.scalar(
+        cand = session.scalars(
             select(Work).where(Work.imdb_id == imdb_id, Work.media_type == media_type, Work.merged_into_work_id.is_(None))
-        )
+        ).first()
+        # IMDb 命中但 TMDB 冲突：不是同一部，不合并（继续走标题/新建）
+        if cand is not None and not _id_conflict(cand):
+            work = cand
     if work is None and emby_item_id:
-        ext = session.scalar(
+        ext = session.scalars(
             select(ExternalId).where(
                 ExternalId.provider == "emby",
                 ExternalId.external_id == emby_item_id,
                 ExternalId.source_key == source_key,
             )
-        )
+        ).first()
         if ext:
-            work = session.get(Work, ext.work_id)
-    if work is None and title:
+            cand = session.get(Work, ext.work_id)
+            # v2.5.48 合并口径：EmbyItemId 命中也须校验官方 ID，
+            # 同条目 ID 被复用/错绑且 TMDB/IMDb 不同绝不合并。
+            if cand is not None and cand.merged_into_work_id is None \
+                    and not _id_conflict(cand):
+                work = cand
+    if work is None and title and year is not None:
         stmt = select(Work).where(
             Work.canonical_title == title,
             Work.media_type == media_type,
@@ -224,11 +271,24 @@ def _find_or_create_work(
         )
         if year is not None:
             stmt = stmt.where(Work.year == year)
-        work = session.scalar(stmt)
+        # P0-3 标题回退须校验 ID 不冲突：同名同年但 TMDB/IMDb 不同是
+        # 不同作品，跳过冲突候选（全冲突则新建），绝不误合并。
+        for cand in session.scalars(stmt).all():
+            if not _id_conflict(cand):
+                work = cand
+                break
 
     # 墓碑拦截：手动删除过的作品绝不自动加回
     if work is not None and dead_work_ids and work.work_id in dead_work_ids:
         return None, False
+    # v2.5.77 墓碑身份指纹：换服/无 TMDB 新身份重导入也拦截
+    _fps = identity_fingerprints(media_type, title, year, tmdb_id, imdb_id)
+    if _fps:
+        _hit = session.scalars(select(Tombstone.tombstone_id).where(
+            Tombstone.active.is_(True), Tombstone.scope == "work",
+            Tombstone.identity_fingerprint.in_(_fps))).first()
+        if _hit:
+            return None, False
 
     created = False
     now = utcnow()
@@ -240,11 +300,31 @@ def _find_or_create_work(
         origin_country=origin_country or [],
         original_title=original_title or title or "",
         official_rating=str((meta_json or {}).get("official_rating") or ""),
+        tags=list((meta_json or {}).get("tags") or []),
     )
-    if cat == "午夜剧场":
-        # 持久化午夜信号，TMDB 补全/重分类时不被改回普通分类
+    _assess = assess_midnight(
+        genres=genres or [], tags=list((meta_json or {}).get("tags") or []),
+        official_rating=str((meta_json or {}).get("official_rating") or ""),
+        library_name=library_name or "", source_name=source_name or "",
+        curated_midnight=bool((meta_json or {}).get("nude_curated") or (meta_json or {}).get("midnight_intake")),
+        source_midnight=bool((meta_json or {}).get("source_midnight")))
+    # v2.5.93 只持久化策展级强信号：策展午夜库/露点标签/人工策展标记才写
+    # source_midnight。分级单独命中（裸 III）、情色体裁单独命中、通用成人
+    # 库名只是弱信号待审核，绝不写成持久强信号（《灵笼》混午夜根因）。
+    if any(s.get("kind") in ("curated_library", "nude_tag", "curated_midnight")
+           and s.get("level") == "strong" for s in (_assess.get("signals") or [])):
         meta_json = dict(meta_json or {})
         meta_json["source_midnight"] = True
+    # 弱信号 pending 时展示分类仍按普通分类算（不进午夜正式库），
+    # 但模式过滤凭 review_status=pending 不进常规。
+    if _assess["classification_state"] != "midnight" and cat == "午夜剧场":
+        cat, cat_src = classify_work(
+            media_type=media_type, title=title or "", genres=genres or [],
+            origin_country=origin_country or [],
+            original_title=original_title or title or "",
+            official_rating=str((meta_json or {}).get("official_rating") or ""))
+        if cat == "午夜剧场":
+            cat = "其他电影" if media_type == "movie" else "其他剧集"
 
     if work is None:
         work = Work(
@@ -262,8 +342,11 @@ def _find_or_create_work(
             imdb_id=imdb_id,
             douban_id=douban_id,
             identity_status="confirmed" if tmdb_id else "provisional",
-            primary_category=cat,
+            primary_category=("午夜剧场" if _assess["classification_state"] == "midnight" else cat),
             category_source=cat_src,
+            classification_state=_assess["classification_state"],
+            review_status=_assess["review_status"],
+            classification_evidence=_assess,
             asset_status=asset_status,
             emby_primary_item_id=emby_item_id,
             intake_tags=[intake_label] if intake_label else [],
@@ -328,9 +411,21 @@ def _find_or_create_work(
             work.douban_id = douban_id
         if emby_item_id and not work.emby_primary_item_id:
             work.emby_primary_item_id = emby_item_id
-        if not work.category_locked and ((work.primary_category in ("未分类", "其他电影", "其他剧集") and cat not in ("未分类", "其他电影", "其他剧集")) or cat == "午夜剧场"):
+        _manual_override = bool((work.meta_json or {}).get("manual_category_override"))
+        _bulk_lock = bool(work.category_locked and work.category_source == "manual"
+                          and not _manual_override)
+        # v2.5.77 两轴：单部手动锁定绝对优先；批量未核实锁定遇强/中信号可纠正；
+        # 弱信号 pending 不进常规、不自动午夜；服名只是弱信号。
+        if _manual_override:
+            apply_assessment(work, _assess, manual_single=True)
+        elif _assess["classification_state"] == "midnight" or _assess["review_status"] == "pending":
+            apply_assessment(work, _assess, bulk_lock=_bulk_lock)
+        elif not work.category_locked and work.primary_category in ("未分类", "其他电影", "其他剧集") and cat not in ("未分类", "其他电影", "其他剧集"):
             work.primary_category = cat
             work.category_source = cat_src
+            work.classification_state = "normal"
+            work.review_status = "confirmed"
+            work.classification_evidence = _assess
         if asset_status == "owned":
             work.asset_status = "owned"
         if intake_label:
@@ -348,14 +443,14 @@ def _find_or_create_work(
     ):
         if not ext_val:
             continue
-        exists = session.scalar(
+        exists = session.scalars(
             select(ExternalId.id).where(
                 ExternalId.provider == prov,
                 ExternalId.provider_scope == scope,
                 ExternalId.external_id == ext_val,
                 ExternalId.source_key == skey,
             )
-        )
+        ).first()
         if not exists:
             session.add(
                 ExternalId(
@@ -369,13 +464,13 @@ def _find_or_create_work(
 
     # 登记来源轨迹
     ikey = f"{intake_kind}:{source_key or intake_label or 'default'}"
-    ir = session.scalar(
+    ir = session.scalars(
         select(IntakeRecord).where(
             IntakeRecord.work_id == work.work_id,
             IntakeRecord.intake_kind == intake_kind,
             IntakeRecord.intake_key == ikey,
         )
-    )
+    ).first()
     if ir:
         ir.last_seen_at = now
     else:
@@ -390,29 +485,85 @@ def _find_or_create_work(
     return work, created
 
 
+def _fav_optout(work: Work) -> bool:
+    """用户在 VL 手动取消过收藏（rating_fav_optout）：同步不强行加回（P1-4）。"""
+    meta = work.meta_json if isinstance(work.meta_json, dict) else {}
+    return bool(meta.get("rating_fav_optout"))
+
+
+def _played_clear_allowed(remote_last, vl_last) -> bool:
+    """Played ticks=0 清断点门控（P0-2）：仅远程 LastPlayedDate >=
+    VL last_played_at 才清；远程无时间不清，VL 无时间视为最旧。"""
+    if remote_last is None:
+        return False
+    if vl_last is None:
+        return True
+    vl = vl_last if vl_last.tzinfo else vl_last.replace(tzinfo=timezone.utc)
+    return remote_last >= vl
+
+
+
+def _is_blocked_fake_last(work, dt) -> bool:
+    """v2.5.74：已扫修的同步冒充假观看时间防回流（源服被污染后拉回）。"""
+    if dt is None or work is None:
+        return False
+    meta = getattr(work, "meta_json", None)
+    if not isinstance(meta, dict):
+        return False
+    for raw in meta.get("blocked_fake_last_played") or []:
+        try:
+            from datetime import datetime as _dt
+            b = _dt.fromisoformat(str(raw).replace("Z", "+00:00"))
+            if abs(((dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)) - (b if b.tzinfo else b.replace(tzinfo=timezone.utc))).total_seconds()) < 2:
+                return True
+        except Exception:
+            continue
+    return False
+
 def _apply_emby_userdata(session, work: Work, ud: Dict[str, Any]) -> None:
     """只增不减合并源 Emby 的历史收藏与观看状态（绝不覆盖掉本地已有的收藏/已看）。"""
     if not isinstance(ud, dict) or not ud:
         return
-    if ud.get("IsFavorite"):
+    if ud.get("IsFavorite") and not (_fav_optout(work) and not work.is_favorite):
         work.is_favorite = True
-        from .watch_queue import ensure_loved_intent
-        ensure_loved_intent(work)  # Emby 点收藏=真收藏（v2.5.29），空与旧 want 都升级
+        from .watch_queue import ensure_want_intent
+        ensure_want_intent(work)  # v2.5.90 外服播放器收藏=want 想看，不降级 loved
         if not session.get(Favorite, work.work_id):
             session.add(Favorite(work_id=work.work_id, note="同步自源 Emby 收藏"))
     if ud.get("Played"):
         work.is_played = True
-        work.playback_position_ticks = 0
         lp = _parse_iso_dt(ud.get("LastPlayedDate"))
-        if lp and (work.last_played_at is None or lp > work.last_played_at):
-            work.last_played_at = lp
-        session.merge(WatchState(work_id=work.work_id, status="watched", progress_seconds=0))
+        if _is_blocked_fake_last(work, lp):
+            lp = None
+        vl_last_before = work.last_played_at
+        ticks = int(ud.get("PlaybackPositionTicks") or 0)
+        if ticks <= 0:
+            # P0-2：远程已看不新于 VL 断点时不清断点/观看状态
+            if _played_clear_allowed(lp, vl_last_before):
+                work.playback_position_ticks = 0
+                session.merge(WatchState(work_id=work.work_id, status="watched", progress_seconds=0))
+        elif _played_clear_allowed(lp, vl_last_before):
+            # 已看完又重看中：远程更新才承接其断点，不清零
+            work.playback_position_ticks = ticks
+        _vl_aware = vl_last_before
+        if _vl_aware is not None and _vl_aware.tzinfo is None:
+            _vl_aware = _vl_aware.replace(tzinfo=timezone.utc)
+        if lp:
+            record_last_played(work, lp, "emby")
     else:
         ticks = int(ud.get("PlaybackPositionTicks") or 0)
         if ticks > 0 and ticks > int(work.playback_position_ticks or 0):
             work.playback_position_ticks = ticks
-            lp = _parse_iso_dt(ud.get("LastPlayedDate")) or utcnow()
-            work.last_played_at = lp
+            # 无 LastPlayedDate 绝不拿同步时刻冒充观看时间（v2.5.70 全历史扫修）：
+            # 有真实日期且更新才写 last_played_at，无日期保留原值/未知。
+            lp = _parse_iso_dt(ud.get("LastPlayedDate"))
+            if _is_blocked_fake_last(work, lp):
+                lp = None
+            _vl = work.last_played_at
+            if _vl is not None and _vl.tzinfo is None:
+                _vl = _vl.replace(tzinfo=timezone.utc)
+            if lp:
+                record_last_played(work, lp, "emby")
             session.merge(WatchState(work_id=work.work_id, status="watching", progress_seconds=ticks // 10_000_000))
 
 
@@ -446,7 +597,7 @@ def _connector_for_source(source_name: str, source_id: Optional[str] = None):
             except Exception:
                 src = None
         if src is None:
-            src = s.scalar(select(Source).where(Source.name == source_name))
+            src = s.scalars(select(Source).where(Source.name == source_name)).first()
         if src is None:
             if source_name == config.SOURCE_NAME:
                 return EmbyConnector()
@@ -474,9 +625,15 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
             # 跨进程互斥（使用独立连接持有 PG 咨询锁，finally 必然释放）
             if s.bind and s.bind.dialect.name == "postgresql":
                 lock_conn = s.bind.connect()
-                got = lock_conn.execute(text("SELECT pg_try_advisory_lock(880971)")).scalar()
+                got = lock_conn.execute(
+                    text(f"SELECT pg_try_advisory_lock({_ADVISORY_LOCK_KEY})")).scalar()
+                # P1-3：拿到（或没拿到）即 commit 脱离事务——会话级锁
+                # 不随事务结束释放，但连接不能整场同步挂 idle-in-transaction
+                # （占事务快照/挡 vacuum、连接池回收时还可能误杀）。
+                lock_conn.commit()
                 if not got:
                     lock_conn.close()
+                    lock_conn = None
                     conn.close()
                     return {"status": "skipped", "reason": "sync running in another process"}
             source = None
@@ -486,18 +643,17 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
                 except Exception:
                     source = None
             if source is None:
-                source = s.scalar(select(Source).where(Source.name == source_name))
+                source = s.scalars(select(Source).where(Source.name == source_name)).first()
             if not source:
                 source = Source(kind="emby", name=source_name, base_url=config.EMBY_NEW_HOST, enabled=True)
                 s.add(source)
                 s.commit()
             if not source.enabled:
-                if lock_conn is not None:
-                    lock_conn.execute(text("SELECT pg_advisory_unlock(880971)"))
-                    lock_conn.close()
+                _release_advisory_lock(lock_conn)
+                lock_conn = None
                 conn.close()
                 return {"status": "skipped", "reason": "source disabled"}
-            run = SyncRun(source_id=source.source_id, trigger=trigger, dry_run=False, status="running")
+            run = SyncRun(source_id=source.source_id, trigger=trigger, dry_run=False, status=SyncRunStatus.RUNNING.value)
             s.add(run)
             s.commit()
             run_id = run.run_id
@@ -505,15 +661,7 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
     except Exception:
         # v2.4.47：锁获取后、主体 try 前异常也必须 unlock+close，
         # 否则会话级咨询锁被连接池扣住，后续同步全 skipped 直到 pool_recycle
-        if lock_conn is not None:
-            try:
-                lock_conn.execute(text("SELECT pg_advisory_unlock(880971)"))
-            except Exception:
-                pass
-            try:
-                lock_conn.close()
-            except Exception:
-                pass
+        _release_advisory_lock(lock_conn)
         try:
             conn.close()
         except Exception:
@@ -556,11 +704,11 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
                 ctype = str(lib.get("CollectionType") or "")
                 if not lib_id:
                     continue
-                slib = s.scalar(
+                slib = s.scalars(
                     select(SourceLibrary).where(
                         SourceLibrary.source_id == source_id, SourceLibrary.emby_library_id == lib_id
                     )
-                )
+                ).first()
                 if not slib:
                     slib = SourceLibrary(
                         source_id=source_id, emby_library_id=lib_id, name=lib_name, collection_type=ctype
@@ -691,13 +839,13 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
                     enum = int(ep_raw.get("IndexNumber") if ep_raw.get("IndexNumber") is not None else 0)
                     if enum <= 0:
                         continue
-                    ep = s.scalar(
+                    ep = s.scalars(
                         select(Episode).where(
                             Episode.work_id == w.work_id,
                             Episode.season_number == snum,
                             Episode.episode_number == enum,
                         )
-                    )
+                    ).first()
                     met = _extract_media_metrics(ep_raw)
                     ep_ud = ep_raw.get("UserData") or {}
                     ep_played = bool(ep_ud.get("Played"))
@@ -751,11 +899,19 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
                             ep.best_quality = met["quality_summary"]
                         if ep_played:
                             ep.is_played = True
-                            ep.playback_position_ticks = 0
+                            if ep_ticks <= 0:
+                                # P0-2：远程已看不新于 VL 单集断点不清
+                                if _played_clear_allowed(ep_lp, ep.last_played_at):
+                                    ep.playback_position_ticks = 0
+                            elif _played_clear_allowed(ep_lp, ep.last_played_at):
+                                ep.playback_position_ticks = ep_ticks
                         elif ep_ticks > int(ep.playback_position_ticks or 0):
                             ep.playback_position_ticks = ep_ticks
-                        if ep_lp and (ep.last_played_at is None or ep_lp > ep.last_played_at):
-                            ep.last_played_at = ep_lp
+                        _ep_vl = ep.last_played_at
+                        if _ep_vl is not None and _ep_vl.tzinfo is None:
+                            _ep_vl = _ep_vl.replace(tzinfo=timezone.utc)
+                        if ep_lp:  # 出处规则内判新旧/可信度
+                            record_last_played(ep, ep_lp, "emby")
                     if met["quality_summary"] and not w.best_quality:
                         w.best_quality = met["quality_summary"]
                     rv = _upsert_resource(
@@ -763,12 +919,12 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
                     )
                     seen_resource_ids.add(rv.resource_id)
                     stats["resources_upserted"] += 1
-                    link_exists = s.scalar(
+                    link_exists = s.scalars(
                         select(ResourceEpisodeLink.id).where(
                             ResourceEpisodeLink.resource_id == rv.resource_id,
                             ResourceEpisodeLink.episode_id == ep.episode_id,
                         )
-                    )
+                    ).first()
                     if not link_exists:
                         s.add(ResourceEpisodeLink(resource_id=rv.resource_id, episode_id=ep.episode_id))
 
@@ -827,11 +983,7 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
         all_complete = False
     finally:
         conn.close()
-        if lock_conn is not None:
-            try:
-                lock_conn.execute(text("SELECT pg_advisory_unlock(880971)"))
-            finally:
-                lock_conn.close()
+        _release_advisory_lock(lock_conn)
 
     stats["seconds"] = round(time.time() - started, 2)
     stats["complete"] = all_complete
@@ -839,7 +991,7 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
     with Session() as s:
         run = s.get(SyncRun, run_id)
         if run:
-            run.status = "failed" if error else "succeeded"
+            run.status = (SyncRunStatus.FAILED if error else SyncRunStatus.SUCCEEDED).value
             run.complete = all_complete and not error
             run.finished_at = utcnow()
             run.counts = stats
@@ -883,13 +1035,13 @@ def _upsert_resource(
     raw_item: Dict[str, Any],
     now: datetime,
 ) -> ResourceVersion:
-    rv = session.scalar(
+    rv = session.scalars(
         select(ResourceVersion).where(
             ResourceVersion.source_id == source_id,
             ResourceVersion.emby_item_id == emby_item_id,
             ResourceVersion.media_source_id == met["media_source_id"],
         )
-    )
+    ).first()
     if rv is None:
         rv = ResourceVersion(
             source_id=source_id,
@@ -1005,7 +1157,10 @@ def batch_intake_items(
                 continue
             if raw.get("poster_path") and not w.poster_path:
                 w.poster_path = str(raw["poster_path"])
-            if add_to_watchlist or raw.get("mark_favorite"):
+            # P1-4：同步/导入加收藏查 optout（快照恢复是显式恢复，不拦）
+            if (add_to_watchlist or raw.get("mark_favorite")) and not (
+                    intake_kind != "backup_restore"
+                    and _fav_optout(w) and not w.is_favorite):
                 if not w.is_favorite:
                     w.is_favorite = True
                 from .watch_queue import ensure_loved_intent
@@ -1014,8 +1169,10 @@ def batch_intake_items(
                     s.add(Favorite(work_id=w.work_id, note=f"{intake_label} 收藏"))
             if raw.get("mark_played") and not w.is_played:
                 w.is_played = True
-                w.last_played_at = utcnow()
-                s.merge(WatchState(work_id=w.work_id, status="watched", progress_seconds=0))
+                # P0-2 同类：无远程时间证明更新时，有 VL 断点不清观看状态
+                if int(w.playback_position_ticks or 0) <= 0:
+                    # 导入/同步标记已看无真实观看日期：不编造时间，last_played_at 保持原值/未知
+                    s.merge(WatchState(work_id=w.work_id, status="watched", progress_seconds=0))
             if is_new:
                 created += 1
             else:
@@ -1023,12 +1180,12 @@ def batch_intake_items(
             work_ids.append(str(w.work_id))
 
             if col is not None:
-                ci = s.scalar(
+                ci = s.scalars(
                     select(CollectionItem).where(
                         CollectionItem.collection_id == col.collection_id,
                         CollectionItem.work_id == w.work_id,
                     )
-                )
+                ).first()
                 if not ci:
                     s.add(CollectionItem(collection_id=col.collection_id, work_id=w.work_id))
 
@@ -1084,16 +1241,17 @@ _ASYNC_SYNC_STATE: Dict[str, Any] = {
 }
 
 
-def recover_stale_sync_runs(max_age_hours: float = 6.0) -> int:
+def recover_stale_sync_runs(max_age_hours: float = 0.75) -> int:  # v2.5.81 部署重启残留 45 分钟回收（原 6 小时太久）
     """回收僵尸同步任务：running 超时未结束标 failed（进程重启打断的残留，v2.4.47）。"""
     cutoff = utcnow() - timedelta(hours=max_age_hours)
     recovered = 0
     try:
         with Session() as s:
-            rows = s.scalars(select(SyncRun).where(SyncRun.status == "running",
-                                                   SyncRun.started_at < cutoff)).all()
+            rows = s.scalars(select(SyncRun).where(
+                SyncRun.status == SyncRunStatus.RUNNING.value,
+                SyncRun.started_at < cutoff)).all()
             for run in rows:
-                run.status = "failed"
+                run.status = SyncRunStatus.FAILED.value
                 run.finished_at = utcnow()
                 run.error = run.error or "同步被进程重启打断（僵尸任务回收）"
                 recovered += 1
@@ -1112,10 +1270,10 @@ def get_async_sync_state() -> Dict[str, Any]:
         try:
             recover_stale_sync_runs()
             with Session() as s:
-                run = s.scalar(select(SyncRun).where(~SyncRun.trigger.like("mp_%")).order_by(SyncRun.started_at.desc()))
+                run = s.scalars(select(SyncRun).where(~SyncRun.trigger.like("mp_%")).order_by(SyncRun.started_at.desc())).first()
                 if run is not None:
                     counts = dict(run.counts or {})
-                    if run.status == "failed":
+                    if run.status == SyncRunStatus.FAILED.value:
                         counts.setdefault("error", run.error or "同步失败")
                     counts.setdefault("status", run.status)
                     state["last_result"] = counts
@@ -1261,8 +1419,8 @@ def _match_source_library(s, source_id, libs: List[Dict[str, Any]], item: Dict[s
         return None, ""
     lib = best[1]
     lib_id = str(lib.get("ItemId") or "")
-    slib = s.scalar(select(SourceLibrary).where(
-        SourceLibrary.source_id == source_id, SourceLibrary.emby_library_id == lib_id))
+    slib = s.scalars(select(SourceLibrary).where(
+        SourceLibrary.source_id == source_id, SourceLibrary.emby_library_id == lib_id)).first()
     if slib is None and lib_id:
         slib = SourceLibrary(source_id=source_id, emby_library_id=lib_id,
                              name=str(lib.get("Name") or ""),
@@ -1312,7 +1470,7 @@ def sync_emby_items_incremental(batch: Dict[str, str]) -> Dict[str, Any]:
         libs = conn.libraries()
         now = utcnow()
         with Session() as s:
-            source = s.scalar(select(Source).where(Source.name == config.SOURCE_NAME))
+            source = s.scalars(select(Source).where(Source.name == config.SOURCE_NAME)).first()
             if source is None:
                 stats["error"] = "basic source not found"
                 return stats
@@ -1378,9 +1536,9 @@ def sync_emby_items_incremental(batch: Dict[str, str]) -> Dict[str, Any]:
                         stats["skipped"] += 1
                         continue
                     met = _extract_media_metrics(item)
-                    ep = s.scalar(select(Episode).where(
+                    ep = s.scalars(select(Episode).where(
                         Episode.work_id == w.work_id, Episode.season_number == snum,
-                        Episode.episode_number == enum))
+                        Episode.episode_number == enum)).first()
                     ep_ud = item.get("UserData") or {}
                     ep_played = bool(ep_ud.get("Played"))
                     ep_ticks = int(ep_ud.get("PlaybackPositionTicks") or 0)
@@ -1398,7 +1556,7 @@ def sync_emby_items_incremental(batch: Dict[str, str]) -> Dict[str, Any]:
                                      overview=str(item.get("Overview") or ""), meta_json=ep_meta,
                                      best_quality=met["quality_summary"], is_played=ep_played,
                                      playback_position_ticks=0 if ep_played else ep_ticks,
-                                     last_played_at=ep_lp, identity_status=w.identity_status,
+                                     last_played_at=ep_lp, last_played_source=("emby" if ep_lp else ""), identity_status=w.identity_status,
                                      first_seen_at=now, last_seen_at=now)
                         s.add(ep)
                         s.flush()
@@ -1411,18 +1569,26 @@ def sync_emby_items_incremental(batch: Dict[str, str]) -> Dict[str, Any]:
                             ep.best_quality = met["quality_summary"]
                         if ep_played:
                             ep.is_played = True
-                            ep.playback_position_ticks = 0
+                            if ep_ticks <= 0:
+                                # P0-2：远程已看不新于 VL 单集断点不清
+                                if _played_clear_allowed(ep_lp, ep.last_played_at):
+                                    ep.playback_position_ticks = 0
+                            elif _played_clear_allowed(ep_lp, ep.last_played_at):
+                                ep.playback_position_ticks = ep_ticks
                         elif ep_ticks > int(ep.playback_position_ticks or 0):
                             ep.playback_position_ticks = ep_ticks
-                        if ep_lp and (ep.last_played_at is None or ep_lp > ep.last_played_at):
-                            ep.last_played_at = ep_lp
+                        _ep_vl = ep.last_played_at
+                        if _ep_vl is not None and _ep_vl.tzinfo is None:
+                            _ep_vl = _ep_vl.replace(tzinfo=timezone.utc)
+                        if ep_lp:  # 出处规则内判新旧/可信度
+                            record_last_played(ep, ep_lp, "emby")
                     if met["quality_summary"] and not w.best_quality:
                         w.best_quality = met["quality_summary"]
                     rv = _upsert_resource(s, source_id, slib_id, w.work_id, item_id, series_id, met, item, now)
                     stats["resources_upserted"] += 1
-                    if not s.scalar(select(ResourceEpisodeLink.id).where(
+                    if not s.scalars(select(ResourceEpisodeLink.id).where(
                             ResourceEpisodeLink.resource_id == rv.resource_id,
-                            ResourceEpisodeLink.episode_id == ep.episode_id)):
+                            ResourceEpisodeLink.episode_id == ep.episode_id)).first():
                         s.add(ResourceEpisodeLink(resource_id=rv.resource_id, episode_id=ep.episode_id))
                 else:
                     stats["skipped"] += 1

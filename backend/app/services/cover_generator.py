@@ -290,6 +290,41 @@ REGION_EN: Dict[str, str] = {
 }
 
 
+# 字体口径（后续项 4，量化后保留全字体）：NotoSansSC 全字体 17.8MB
+# （gzip 后 11.3MB，覆盖 30890 码点）；衬线子集仅 136KB/236 字，标题含
+# 子集外字整题回退黑体全字体。子集化测算：GB2312 子集 3.8MB（gzip
+# 2.6MB）但玥/祎/璟/龘/麤等影视人名生僻字不在 GB2312 内必出豆腐块；
+# GBK 子集 12.6MB（gzip 8.0MB）仍缺䶮等 GBK 外字且不含假名/谚文；
+# 双字体（常用子集+生僻余集）合计≈全字体、无体积收益只增复杂度。
+# 故保留全字体作唯一回退，镜像多付的约 3–9MB 换生僻字零豆腐块；
+# 全字体也无字形的极罕见字（扩展 B 等）由 sanitize_cover_text 换「·」。
+_COVERAGE_CACHE: Dict[str, bool] = {}
+
+
+def _char_covered(ch: str) -> bool:
+    """全字体是否有该字字形（与 .notdef 豆腐块掩码比对，结果缓存）。"""
+    if not ch.strip() or ord(ch) < 128:
+        return True
+    hit = _COVERAGE_CACHE.get(ch)
+    if hit is not None:
+        return hit
+    covered = True
+    try:
+        f = _load_font(32, weight=900)
+        covered = bytes(f.getmask(ch)) != bytes(f.getmask("\uffff"))
+    except Exception:
+        covered = True  # 探测失败不误删标题字
+    if len(_COVERAGE_CACHE) > 8192:
+        _COVERAGE_CACHE.clear()
+    _COVERAGE_CACHE[ch] = covered
+    return covered
+
+
+def sanitize_cover_text(text: str) -> str:
+    """封面文字兜底：全字体无字形的字换「·」，绝不渲染豆腐块。"""
+    return "".join(ch if _char_covered(ch) else "·" for ch in (text or ""))
+
+
 def _load_serif(size: int, text: str):
     """衬线子集字体；标题含子集外生僻字时整题回退黑体，避免豆腐块。"""
     if SERIF_FONT.is_file():
@@ -751,6 +786,9 @@ def render_collection_cover_bytes(
     W, H = cover_size_for_key(smart_key, level=lv)
     theme = _pick_theme(title, smart_key=smart_key)
     accent, _top, _bottom, en_label, _motif = theme
+    # 显示文字过生僻字兜底（主题匹配仍用原标题）：无字形字换「·」不豆腐
+    title = sanitize_cover_text(title)
+    subtitle = sanitize_cover_text(subtitle)
     parent, main = _split_title(title)
     if smart_key and parent:
         main = parent if main in ("10分殿堂",) else main

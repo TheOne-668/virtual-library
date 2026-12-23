@@ -31,6 +31,7 @@ from ..models.schema import (
     Source,
     SubscriptionIntent,
     SyncRun,
+    SyncRunStatus,
     Tombstone,
     Work,
     utcnow,
@@ -306,7 +307,7 @@ def _sync_once(trigger: str) -> Dict[str, Any]:
                          secret_ref="env:MP_API_TOKEN", enabled=True)
             s.add(src)
             s.flush()
-        run = SyncRun(source_id=src.source_id, trigger=f"mp_{trigger}", status="running")
+        run = SyncRun(source_id=src.source_id, trigger=f"mp_{trigger}", status=SyncRunStatus.RUNNING.value)
         s.add(run)
         s.flush()
 
@@ -455,7 +456,7 @@ def _sync_once(trigger: str) -> Dict[str, Any]:
         src.health_status = "ok"
         src.last_success_at = utcnow()
         src.last_error = ""
-        run.status = "success"
+        run.status = SyncRunStatus.SUCCEEDED.value
         run.complete = True
         run.finished_at = utcnow()
         run.counts = counts
@@ -669,6 +670,8 @@ def _get_mp_subscriptions_uncached() -> Dict[str, Any]:
                 "vl_scope": _scope,
                 "vl_adult_mode": "only" if _scope == "midnight" else "exclude",
                 "provider_availability": str(((w.meta_json or {}).get("provider_availability") or "")) if w and isinstance(w.meta_json, dict) else "",
+                "is_favorite": bool(w.is_favorite) if w else False,
+                "favorite_intent": (str((w.meta_json or {}).get("favorite_intent") or "").lower() if w and isinstance(w.meta_json, dict) else ""),
             })
             sh = wall_shows.get(str(d.get("mp_subscribe_id")))
             if sh:  # 海报墙口径覆盖：已播缺集/待播/播出日/上映日期与联动一致

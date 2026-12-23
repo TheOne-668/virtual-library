@@ -22,20 +22,30 @@ ul{line-height:1.9;color:#d4d4d8;padding-left:20px}
 const TITLES=['部署检查','网络代理','连 Emby','连 MoviePilot','TMDB','Trakt','媒体库映射','首次同步','完成'];
 let step=0;const V={};
 const $=id=>document.getElementById(id);
-async function api(path,body){const r=await fetch(path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
- const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.detail||('请求失败 '+r.status));return d;}
+const esc=s=>String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const safeUrl=u=>{const x=String(u||'').trim();return /^https?:\/\//i.test(x)?esc(x):'';};
+function fmtDetail(d,st){if(Array.isArray(d))return d.map(x=>typeof x==='string'?x:((x&&x.loc?x.loc.join('.')+': ':'')+(x&&x.msg?x.msg:JSON.stringify(x)))).join('；')||('请求失败 '+st);
+ if(d&&typeof d==='object')return d.msg||d.message||JSON.stringify(d);return d?String(d):('请求失败 '+st);}
+async function api(path,body){const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),30000);
+ let r;try{const hd={'Content-Type':'application/json'};if(V.setup_token)hd['X-Setup-Token']=V.setup_token;r=await fetch(path,{method:body?'POST':'GET',headers:hd,body:body?JSON.stringify(body):undefined,signal:ctl.signal});}
+ catch(e){throw new Error(e&&e.name==='AbortError'?'请求超时（30 秒），请重试':(e.message||'网络错误'));}
+ finally{clearTimeout(timer);}
+ const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(fmtDetail(d.detail||d.error,r.status));return d;}
+window.addEventListener('unhandledrejection',e=>{const m=e&&e.reason&&(e.reason.message||String(e.reason));if(m)msg('操作失败：'+m);});
 function dots(){$('dots').innerHTML=TITLES.map((t,i)=>`<div class="dot ${i===step?'on':i<step?'done':''}">${i+1}. ${t}</div>`).join('');}
 function msg(t,ok){const m=$('msg');if(m){m.textContent=t;m.className='msg '+(ok?'ok':'err');}}
 function nav(back,next,nextLabel,skip){return `<div class="row">${back?'<button onclick="go(step-1)">上一步</button>':''}
  ${skip?'<button onclick="go(step+1)">跳过此步</button>':''}<button class="primary" id="nextBtn" onclick="${next}">${nextLabel||'下一步'}</button></div><div class="msg" id="msg"></div>`;}
-function field(id,label,ph,type){return `<label>${label}</label><input id="${id}" type="${type||'text'}" placeholder="${ph||''}" value="${(V[id]||'').replace(/"/g,'&quot;')}">`;}
+function field(id,label,ph,type){return `<label>${label}</label><input id="${id}" type="${type||'text'}" placeholder="${ph||''}" value="${esc(V[id]||'')}">`;}
 function grab(ids){ids.forEach(id=>{const e=$(id);if(e)V[id]=e.value.trim();});}
 async function go(n){step=Math.max(0,Math.min(8,n));dots();await render();window.scrollTo({top:0});}
 async function render(){
  const c=$('card');
  if(step===0){c.innerHTML=`<h2>部署检查</h2><div class="hint" id="dep">正在检查服务与数据库…</div>
-  <ul><li>数据库密码、API Token 已由 compose 自动生成（.env 里可改）</li><li>默认：全量同步 6 小时、排序混合推荐、午夜常规隔离、映射一级 12 项</li><li>请勿把本服务直接暴露公网</li></ul>${nav(false,'go(1)','开始配置')}`;
-  try{const s=await api('/api/v1/setup/status');$('dep').innerHTML=`服务正常 · 版本 ${s.version} · 当前库内 ${s.works||0} 部影视资源 · API Token ${s.configured.api_token_generated?'已生成':'未生成（内网免登）'}`;}
+  <label>首次安装 token（防同网段他人抢占配置）</label><input id="setup_token" type="password" placeholder="粘贴容器日志里的 token" value="${esc(V.setup_token||'')}">
+  <div class="hint" style="margin-top:8px">在部署机器上看容器日志 <code>docker logs vl-app</code>，或文件 <code>secrets/setup-token.txt</code>；72 小时内有效、完成向导后自动销毁。已登录管理员可留空。</div>
+  <ul><li>数据库密码、API Token 已由 compose 自动生成（.env 里可改）</li><li>默认：全量同步 6 小时、排序混合推荐、午夜常规隔离、映射一级 12 项</li><li>请勿把本服务直接暴露公网</li></ul>${nav(false,'startSetup()','开始配置')}`;
+  try{const s=await api('/api/v1/setup/status');$('dep').innerHTML=`服务正常 · 版本 ${esc(s.version)} · 当前库内 ${Number(s.works)||0} 部影视资源 · API Token ${s.configured.api_token_generated?'已生成':'未生成（内网免登）'}`;}
   catch(e){$('dep').textContent='检查失败：'+e.message;}}
  if(step===1){c.innerHTML=`<h2>网络代理<span class="tag opt">可选</span></h2><div class="hint">TMDB 元数据、海报、Trakt 等外网请求走代理；国内直连不通时在这里填。填了先测试连通并立即保存生效，后面的 TMDB 测试与首次同步直接走代理。局域网 Emby/MoviePilot 会自动绕过代理（NO_PROXY 留空自动绕过本机/局域网/Tailscale）。没有代理可跳过，之后在「设置与维护 → 同步与配置 → 网络代理」补。<b>没填的影响：TMDB 元数据、海报、Trakt 等外网资源信息获取可能失败或很慢，海报墙补图会受影响。</b></div>
   ${field('http_proxy','代理地址（HTTP 代理）','http://192.168.1.10:7899')}
@@ -60,10 +70,15 @@ async function render(){
   <div class="bar"><i id="bar"></i></div><div class="hint" id="syncMsg">尚未开始</div>
   ${nav(true,'finishSync()',hasEmby?'保存并开始同步':'保存并完成（跳过同步）')}`;}
  if(step===8){const o=location.origin;c.innerHTML=`<h2>完成 🎉</h2><div class="hint">在 Vidora / SenPlayer / Infuse 添加 Emby 服务器，三档各一个地址：</div>
-  <ul><li>常规（隐藏午夜）：<code>${o}/regular</code></li><li>全库（含午夜）：<code>${o}/full</code></li>
-  <li>午夜剧场：<code>${o}/midnight</code></li><li>用户名：<code>${V.emby_username||'TheOne'}</code>，密码：${V.emby_password?'你刚设置的密码':'留空'}</li></ul>
+  <ul><li>常规（隐藏午夜）：<code>${o}/常规</code></li><li>全库（含午夜）：<code>${o}/全库</code></li>
+  <li>午夜剧场：<code>${o}/午夜</code></li><li>用户名：<code>${esc(V.emby_username||'TheOne')}</code>，密码：${V.emby_password?'你刚设置的密码':'留空'}</li></ul>
   <div class="row"><button class="primary" onclick="location.href='/'">进入管理台</button></div>`;}
 }
+async function startSetup(){grab(['setup_token']);
+ try{const s=await api('/api/v1/setup/status');
+  if(s.setup_token_required&&!V.setup_token)return msg('请先填首次安装 token（容器日志 docker logs vl-app 或 secrets/setup-token.txt）');
+  if(s.setup_token_expired)return msg('安装 token 已过期：请重启 Virtual Library 容器换发新 token，再看日志填入');}catch(e){}
+ go(1);}
 async function testProxy(){grab(['http_proxy','https_proxy','no_proxy']);
  if(!V.http_proxy&&!V.https_proxy)return go(2);
  $('nextBtn').disabled=true;msg('正在测试代理连通（探测 TMDB）…',true);
@@ -92,7 +107,7 @@ async function traktStart(){grab(['trakt_client_id']);const b=$('traktBox');
  b.textContent='正在发起授权…';
  try{await api('/api/v1/trakt/config',{client_id:V.trakt_client_id,client_secret:'',username:'',auto_sync:true});
   const d=await api('/api/v1/trakt/device/start',{});
-  b.innerHTML=`打开 <a href="${d.verification_url}" target="_blank" style="color:#0a84ff">${d.verification_url}</a> 输入验证码 <b style="font-size:20px;color:#fff">${d.user_code}</b><br>授权后后台自动完成同步，可直接下一步。`;}
+  const _vu=safeUrl(d.verification_url);b.innerHTML=_vu?`打开 <a href="${safeUrl(d.verification_url)}" target="_blank" rel="noopener noreferrer" style="color:#0a84ff">${esc(d.verification_url)}</a> 输入验证码 <b style="font-size:20px;color:#fff">${esc(d.user_code)}</b><br>授权后后台自动完成同步，可直接下一步。`:`验证码 <b style="font-size:20px;color:#fff">${esc(d.user_code)}</b>（授权地址异常，请到 Trakt 官网手动输入）`;}
  catch(e){b.textContent='发起失败：'+e.message;}}
 function saveMapping(){grab(['emby_server_name','emby_username','emby_password']);go(7);}
 async function finishSync(){$('nextBtn').disabled=true;const values={};

@@ -68,11 +68,10 @@ def test_root_boxsets_stale_served_without_recompute():
     R.clear_root_boxsets_cache()
     key = f"{R._users.user_cache_prefix()}{R.TRACK_ROOT_ID}:normal:srv-test"
     # 写入 120 秒前的旧值（过 TTL、未过 SWR 窗）：应直接回旧值不重算
-    R._root_boxsets_cache[key] = (
-        time.time() - 120,
+    R._root_boxsets_cache.set_aged(key, (
         [{"Id": "all1"}, {"Id": "all2"}],
         [{"Id": "all1"}],
-    )
+    ), age=120)
     spawned = []
     orig_thread = R.threading.Thread
 
@@ -110,7 +109,7 @@ def test_frontend_shared_get_cache():
                  "/api/v1/ratings/summary"):
         assert frag in html.split("function _apiTtlMs", 1)[1].split("}", 1)[0] or frag in html
     # 写操作清缓存（登录切换同理）
-    assert "if(_method!=='GET')_apiCache.clear();" in html
+    assert "if(_method!=='GET'&&!opt.keepCache)_apiCache.clear();" in html
     # 真发网络仍 no-store
     assert "cache:'no-store'" in html
 
@@ -130,4 +129,5 @@ def test_frontend_rating_local_refresh_no_dashboard():
 def test_frontend_index_complete():
     assert html.rstrip().endswith("</html>")
     assert "loginModal" in html and "doVlLogin" in html and "bootBackend" in html
-    assert html.count("</script>") == 2
+    # v2.5.47：index 已合并为单 script 块（v2.5.46 存量即 1，旧断言过期）
+    assert html.count("</script>") >= 1

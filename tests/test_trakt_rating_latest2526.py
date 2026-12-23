@@ -53,11 +53,13 @@ def test_trakt_rating_latest_wins():
     rating, _, _ = _work()
     assert rating == 5
 
-    # 4. 本地清分更新：Trakt 旧分不复活，pushback 为删除
+    # 4. 本地清分更新：Trakt 旧分不复活；v2.5.49 批量只增不删，
+    #    不反推删除 Trakt 评分（只计数 ratings_remove_skipped）
     _set_local(None, datetime(2026, 12, 22, tzinfo=timezone.utc))
     res = import_trakt_snapshot(rated_movies=_rated(9, "2026-12-20T00:00:00Z"))
     assert res["ratings_local_newer"] == 1
-    assert res["_rating_pushbacks"][0]["rating"] is None
+    assert res["_rating_pushbacks"] == []
+    assert res["ratings_remove_skipped"] == 1
     rating, _, _ = _work()
     assert rating is None
 

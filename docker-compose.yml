@@ -62,6 +62,12 @@ services:
       - "host.docker.internal:host-gateway"
     ports:
       - "18097:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 40s
+      retries: 3
 
   vl-worker:
     image: virtual-library:latest
@@ -100,3 +106,5 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     command: ["python", "-m", "app.worker"]
+    healthcheck:
+      disable: true  # worker 无 HTTP，禁用镜像 HEALTHCHECK（心跳走 DB）

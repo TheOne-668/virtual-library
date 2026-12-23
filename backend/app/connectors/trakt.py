@@ -1,6 +1,7 @@
-"""Trakt API v2 只读连接器：支持官方 Device Code 授权（无需回调域名）与公开用户名直连。
+"""Trakt API v2 连接器：支持官方 Device Code 授权（无需回调域名）与公开用户名直连。
 
-绝不写/删用户的 Trakt 数据，仅做只读拉取：
+拉取全部列表端点分页拉全（v2.5.49：Trakt 已对 watched/collection 等分页，
+不带 page/limit 只回前 100 条）；回写只增不删由 services.trakt_sync 安全口径约束：
 - watched/movies & watched/shows（含逐季逐集观看历史）
 - watchlist/movies & watchlist/shows（想看 -> 自动入「待观看」）
 - collection/movies & collection/shows（个人收藏）
@@ -106,6 +107,37 @@ class TraktConnector:
         r.raise_for_status()
         return r.json()
 
+    def _get_paginated(self, path: str, page_size: int = 250,
+                       max_pages: int = 200, **params: Any) -> List[Dict[str, Any]]:
+        """分页拉全列表端点（v2.5.49）。
+
+        Trakt 对 watched/collection/ratings/watchlist 等已分页：不带
+        page/limit 只回前 100 条（实证 watched_movies/collection_movies
+        均截断在 100）。优先认 X-Pagination-Page-Count 头；无头时以
+        空页或短页结束。max_pages 防失控。
+        """
+        out: List[Dict[str, Any]] = []
+        page = 1
+        while page <= max_pages:
+            r = self.client.get(path, params={**params, "page": page, "limit": page_size})
+            r.raise_for_status()
+            data = r.json()
+            if not isinstance(data, list) or not data:
+                break
+            out.extend(data)
+            page_count_raw = r.headers.get("x-pagination-page-count") or r.headers.get("X-Pagination-Page-Count")
+            try:
+                page_count = int(page_count_raw) if page_count_raw else 0
+            except (TypeError, ValueError):
+                page_count = 0
+            if page_count:
+                if page >= page_count:
+                    break
+            elif len(data) < page_size:
+                break
+            page += 1
+        return out
+
     def get_me(self) -> Dict[str, Any]:
         return self._get("/users/settings")
 
@@ -116,12 +148,13 @@ class TraktConnector:
         return f"/users/{u}" if u else "/users/me"
 
     def watched_movies(self, username: str = "") -> List[Dict[str, Any]]:
-        data = self._get(f"{self._user_prefix(username)}/watched/movies")
-        return data if isinstance(data, list) else []
+        return self._get_paginated(f"{self._user_prefix(username)}/watched/movies")
 
     def watched_shows(self, username: str = "") -> List[Dict[str, Any]]:
-        data = self._get(f"{self._user_prefix(username)}/watched/shows", extended="full")
-        return data if isinstance(data, list) else []
+        # v2.5.49：extended=full,progress——full 给 aired_episodes 等元信息，
+        # progress 才回逐季逐集 seasons（只 full 时 seasons 为空、逐集已看全丢，实证）
+        return self._get_paginated(f"{self._user_prefix(username)}/watched/shows",
+                                   extended="full,progress")
 
     def history(self, username: str = "", limit: int = 0) -> List[Dict[str, Any]]:
         """拉取精确到单次观看时间戳的观影历史日志（电影与单集）。
@@ -130,41 +163,25 @@ class TraktConnector:
         很快占满，观看历史只剩最近两个月、年份只显示当年。
         limit>0 时截断到该条数，limit=0 拉全部（上限 200 页防失控）。
         """
-        page_size = 250  # Trakt 服务端每页上限 250（传 500 也只回 250）
-        out: List[Dict[str, Any]] = []
-        page = 1
-        while page <= 200:
-            data = self._get(f"{self._user_prefix(username)}/history",
-                             limit=page_size, page=page)
-            if not isinstance(data, list) or not data:
-                break
-            out.extend(data)
-            if limit and len(out) >= limit:
-                return out[:limit]
-            if len(data) < page_size:
-                break
-            page += 1
-        return out
+        out = self._get_paginated(f"{self._user_prefix(username)}/history",
+                                  page_size=250, max_pages=200)
+        return out[:limit] if limit and len(out) > limit else out
 
     def watchlist(self, media: str, username: str = "") -> List[Dict[str, Any]]:
-        data = self._get(f"{self._user_prefix(username)}/watchlist/{media}")
-        return data if isinstance(data, list) else []
+        return self._get_paginated(f"{self._user_prefix(username)}/watchlist/{media}")
 
     def collection(self, media: str, username: str = "") -> List[Dict[str, Any]]:
-        data = self._get(f"{self._user_prefix(username)}/collection/{media}")
-        return data if isinstance(data, list) else []
+        return self._get_paginated(f"{self._user_prefix(username)}/collection/{media}")
 
     def ratings(self, media: str, username: str = "") -> List[Dict[str, Any]]:
-        data = self._get(f"{self._user_prefix(username)}/ratings/{media}")
-        return data if isinstance(data, list) else []
+        return self._get_paginated(f"{self._user_prefix(username)}/ratings/{media}")
 
     def lists(self, username: str = "") -> List[Dict[str, Any]]:
-        data = self._get(f"{self._user_prefix(username)}/lists")
-        return data if isinstance(data, list) else []
+        return self._get_paginated(f"{self._user_prefix(username)}/lists")
 
     def list_items(self, list_slug_or_id: str, username: str = "") -> List[Dict[str, Any]]:
-        data = self._get(f"{self._user_prefix(username)}/lists/{list_slug_or_id}/items")
-        return data if isinstance(data, list) else []
+        return self._get_paginated(
+            f"{self._user_prefix(username)}/lists/{list_slug_or_id}/items")
 
     # -------- 可选双向静默回写（已授权用户观看完成 / 打 1~10 分同步回 Trakt） --------
 
@@ -187,6 +204,9 @@ class TraktConnector:
 
     def add_collection(self, payload: Dict[str, Any]) -> Any:
         return self._post("/sync/collection", payload)
+
+    def remove_collection(self, payload: Dict[str, Any]) -> Any:
+        return self._post("/sync/collection/remove", payload)
 
 
 def parse_trakt_dt(raw: Any) -> Optional[datetime]:

@@ -466,11 +466,25 @@ def clear_resolve_cache(work_id_hex: str = "") -> None:
         _RESOLVE_CACHE.pop(k, None)
 
 
-def _register_stream_url(stream_key: str, direct_url: str, meta: Dict[str, Any]) -> None:
+def _register_stream_url(stream_key: str, direct_url: str, meta: Dict[str, Any]) -> bool:
+    """登记代理键（P1-1）：上游为云元数据/链路本地/内嵌账号密码
+    一律不登记（返回 False，调用方 lookup 落空自动跳过该候选）；
+    meta.proxy_url 是实际取流地址，同样校验。"""
+    from .outbound import validate_stream_upstream_url
+
+    try:
+        validate_stream_upstream_url(direct_url)
+        _proxy_url = str((meta or {}).get("proxy_url") or "")
+        if _proxy_url:
+            validate_stream_upstream_url(_proxy_url)
+    except ValueError:
+        _STREAM_URL_REGISTRY.pop(stream_key, None)
+        return False
     _prune_caches()
     # 重登记同一键时移到队尾，配合 _prune_caches 的队首淘汰即 LRU
     _STREAM_URL_REGISTRY.pop(stream_key, None)
     _STREAM_URL_REGISTRY[stream_key] = (_now_ts() + TOKEN_TTL_SECONDS, direct_url, meta)
+    return True
 
 
 def _touch_stream_key(stream_key: str) -> Optional[Tuple[float, str, Dict[str, Any]]]:
@@ -504,9 +518,16 @@ def lookup_stream_meta(stream_key: str) -> Dict[str, Any]:
 
 
 def register_proxy_url(upstream_url: str, meta: Optional[Dict[str, Any]] = None, prefix: str = "px") -> str:
-    """把供源真实地址（含凭据）登记为不透明代理键，播放器只拿到虚拟服地址。"""
+    """把供源真实地址（含凭据）登记为不透明代理键，播放器只拿到虚拟服地址。
+
+    P1-1：云元数据/链路本地/内嵌账号密码的上游抛 ValueError 拒绝登记，
+    调用方（HLS 改写/302 护栏）须处理，不得回退直连原地址。"""
+    from .outbound import validate_stream_upstream_url
+
+    validate_stream_upstream_url(upstream_url)
     key = f"{prefix}_" + uuid.uuid4().hex[:24]
-    _register_stream_url(key, upstream_url, dict(meta or {}))
+    if not _register_stream_url(key, upstream_url, dict(meta or {})):
+        raise ValueError("上游地址指向云元数据/链路本地或内嵌凭据，已拒绝登记")
     return key
 
 
@@ -2162,6 +2183,22 @@ def test_all_providers_latency(session, only_source_id=None) -> Dict[str, Any]:
         if lines:
             jobs.append((str(r.source_id), tok, uid or "", lines))
 
+    def _probe_once(url: str, lmode: str, _rkey: str, tok: str, uid: str):
+        # v2.5.47 P0：无 uid = API Key 型凭据（基本盘 TheOne(New)），
+        # API Key 不是用户 token，打 /Users/Me 必 401 误判 degraded；
+        # 改打 /System/Info（API Key 可用且 token 失效仍 401，真验凭据）。
+        if uid:
+            return _route.routed_request(
+                "GET", url.rstrip("/") + f"/emby/Users/{uid}/Items",
+                route_mode=lmode, route_key=_rkey,
+                params={"Recursive": "true", "IncludeItemTypes": "Movie", "Limit": 1, "Fields": "ProviderIds"},
+                headers={"X-Emby-Token": tok, "Accept": "application/json"}, timeout=5.5,
+            )
+        return _route.routed_request(
+            "GET", url.rstrip("/") + "/emby/System/Info",
+            route_mode=lmode, route_key=_rkey,
+            headers={"X-Emby-Token": tok, "Accept": "application/json"}, timeout=5.5)
+
     def _probe_source(sid: str, tok: str, uid: str, lines: List[Tuple[str, str, str, str]]):
         out: Dict[str, Tuple[bool, int, str, str]] = {}
         for lid, url, lname, lmode in lines:
@@ -2169,18 +2206,7 @@ def test_all_providers_latency(session, only_source_id=None) -> Dict[str, Any]:
             _rkey = line_route_key(sid, url)
             _used = ""
             try:
-                if uid:
-                    resp, _used = _route.routed_request(
-                        "GET", url.rstrip("/") + f"/emby/Users/{uid}/Items",
-                        route_mode=lmode, route_key=_rkey,
-                        params={"Recursive": "true", "IncludeItemTypes": "Movie", "Limit": 1, "Fields": "ProviderIds"},
-                        headers={"X-Emby-Token": tok, "Accept": "application/json"}, timeout=5.5,
-                    )
-                else:
-                    resp, _used = _route.routed_request(
-                        "GET", url.rstrip("/") + "/emby/Users/Me",
-                        route_mode=lmode, route_key=_rkey,
-                        headers={"X-Emby-Token": tok}, timeout=5.5)
+                resp, _used = _probe_once(url, lmode, _rkey, tok, uid)
                 lat = int((time.monotonic() - t0) * 1000)
                 _pstats.record_request(sid, "test", int(resp.status_code), lat,
                                        "" if resp.status_code < 400 else f"HTTP {resp.status_code}",
@@ -2194,12 +2220,7 @@ def test_all_providers_latency(session, only_source_id=None) -> Dict[str, Any]:
                         tok = str(_res["token"])
                         uid = str(_res.get("user_id") or uid)
                         t0 = time.monotonic()  # v2.4.71 重测单次计时，不累计首次+重登
-                        resp, _used = _route.routed_request(
-                            "GET", url.rstrip("/") + f"/emby/Users/{uid}/Items",
-                            route_mode=lmode, route_key=_rkey,
-                            params={"Recursive": "true", "IncludeItemTypes": "Movie", "Limit": 1, "Fields": "ProviderIds"},
-                            headers={"X-Emby-Token": tok, "Accept": "application/json"}, timeout=5.5,
-                        )
+                        resp, _used = _probe_once(url, lmode, _rkey, tok, uid)
                         lat = int((time.monotonic() - t0) * 1000)
                         _pstats.record_request(sid, "test", int(resp.status_code), lat,
                                                "" if resp.status_code < 400 else f"HTTP {resp.status_code}",
@@ -2337,10 +2358,14 @@ def sanitize_media_streams(raw_streams: List[Dict[str, Any]], provider_base_url:
                 upstream = provider_base_url.rstrip("/") + "/emby/" + upstream.lstrip("/")
             if upstream.startswith(("http://", "https://")):
                 ext = str(item.get("Codec") or "srt").lower()
-                key = register_proxy_url(upstream, {"kind": "subtitle"}, prefix="sub")
-                item["DeliveryUrl"] = f"/emby/StreamProxy/{key}/subtitle.{ext}"
-                item["DeliveryMethod"] = item.get("DeliveryMethod") or "External"
-                item["IsExternal"] = True
+                try:
+                    key = register_proxy_url(upstream, {"kind": "subtitle"}, prefix="sub")
+                except ValueError:
+                    item.pop("DeliveryUrl", None)  # P1-1 拒绝登记且不外露原地址
+                else:
+                    item["DeliveryUrl"] = f"/emby/StreamProxy/{key}/subtitle.{ext}"
+                    item["DeliveryMethod"] = item.get("DeliveryMethod") or "External"
+                    item["IsExternal"] = True
             else:
                 item.pop("DeliveryUrl", None)
         out.append(item)

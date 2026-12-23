@@ -38,7 +38,13 @@ def strip_credentials(url: str) -> str:
 
 def redirect_target(target_url: str, *, ext: str = "mkv",
                     mode_slug: Optional[str] = None) -> str:
-    """算 302 Location：无凭据直连；含凭据换不透明代理键（保留三档前缀）。"""
+    """算 302 Location：无凭据直连；含凭据换不透明代理键（保留三档前缀）。
+
+    P1-1：云元数据/链路本地/内嵌账号密码一律抛 ValueError 拒绝，
+    无凭据也不直连（否则 302 就是把播放器指去打元数据端点）。"""
+    from .outbound import validate_stream_upstream_url
+
+    validate_stream_upstream_url(target_url)
     if not url_has_credentials(target_url):
         return target_url
     from .stream_resolver import register_proxy_url

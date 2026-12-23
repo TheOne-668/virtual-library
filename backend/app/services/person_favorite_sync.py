@@ -1,10 +1,11 @@
 """人物收藏 → 自动纳入相关影视作品（v2.3.4，老板 2026-12-14 定）。
 
-口径：
-- 收藏某位人物时，拉 TMDB combined_credits 全部相关作品（cast 全部 +
-  crew 主要职位 Director/Writer/Screenplay/Creator），逐部登记进影视库。
-- 已存在的只补关联/元信息不重复建；不存在的新建 intent（意向，非已入库），
-  来源轨迹 intake_kind="person_favorite"，人物-作品关联写 meta_json.people。
+口径（v2.5.83 哥哥新口径）：
+- 人物收藏只在「查看全部作品」显示 TMDB 全部作品，未入库只标记、
+  不加入 VL 库；已入库不标。
+- 本同步不再新建 intent 作品（此前误加意向已清理）；只给库内已
+  存在作品补人物关联/元信息，created 恒 0。用户手动点「收藏想看」
+  才登记意向（intake_kind=person_want，与自动误加区分）。
 - 手动删除墓碑作品严格拦截不加回（复用 _find_or_create_work）。
 - 只记 ID 与元信息不存文件；不触发下载/转存/MP 订阅/扣积分。
 - 取消收藏人物不删除已纳入作品（只增不减）。
@@ -150,25 +151,15 @@ def sync_person_works(person: Dict[str, Any], trigger: str = "favorite") -> Dict
                               if str(gid).isdigit() and int(gid) in genre_maps[e["media_type"]]]
                     if item.get("adult") and "情色" not in genres:
                         genres.append("情色")  # 成人作品归午夜剧场隔离
-                    w, is_new = _find_or_create_work(
-                        s,
-                        media_type=e["media_type"],
-                        title=e["title"],
-                        original_title=str(item.get("original_title") or item.get("original_name") or ""),
-                        year=year,
-                        overview=str(item.get("overview") or ""),
-                        rating=round(float(item["vote_average"]), 1) if item.get("vote_average") else None,
-                        genres=genres,
-                        origin_country=[str(x) for x in (item.get("origin_country") or []) if x],
-                        tmdb_id=e["tmdb_id"],
-                        intake_kind="person_favorite",
-                        intake_label=f"人物收藏:{name}",
-                        source_key=str(pid),
-                        asset_status="intent",
-                        dead_work_ids=dead,
-                    )
+                    # v2.5.83 不再新建：只找库内已有（TMDB ID 精确）
+                    from ..models.schema import Work as _Work
+                    w = s.scalar(select(_Work).where(
+                        _Work.media_type == e["media_type"],
+                        _Work.tmdb_id == e["tmdb_id"],
+                        _Work.merged_into_work_id.is_(None)))
+                    is_new = False
                     if w is None:
-                        counts["skipped_tombstone"] += 1
+                        counts["skipped_not_in_library"] = counts.get("skipped_not_in_library", 0) + 1
                         continue
                     counts["created" if is_new else "existing"] += 1
                     if item.get("poster_path") and not w.poster_path:
@@ -200,6 +191,18 @@ def sync_person_works(person: Dict[str, Any], trigger: str = "favorite") -> Dict
                     log.exception("person_favorite_sync 单部跳过 %s %s", name, e.get("title"))
             s.add(AuditEvent(kind="person_favorite_sync", actor="system", detail=dict(counts)))
             s.commit()
+        # v2.5.82 回写 TMDB 全部作品数，人物卡显示库内/TMDB 全部
+        try:
+            with Session() as s:
+                favs = get_favorite_persons(s)
+                for p in favs:
+                    if str(p.get("name") or "").strip().lower() == name.lower():
+                        p["tmdb_work_count"] = counts["total_credits"]
+                        if pid:
+                            p["tmdb_person_id"] = int(pid)
+                save_favorite_persons(s, favs)
+        except Exception:
+            pass
 
     try:
         from .perf_cache import invalidate_all_read_caches, warm_startup_caches
