@@ -110,6 +110,34 @@ def get_emby_mode_override():
     return _emby_mode_override.get()
 
 
+# v2.6.4 播放地址必须带模式前缀：无前缀协议请求被中间件 410（旧地址停用），
+# PlaybackInfo/列表下发的 DirectStreamUrl 等相对地址不带前缀，Vidora 用绝对
+# 地址点播必挂。对外统一拼中文后缀（指南显示地址），英文兼容入站不变。
+EMBY_MODE_CN_SLUGS = {"living_room": "常规", "normal": "全库", "midnight_only": "午夜"}
+_EMBY_URL_ROOTS = ("/emby/", "/Videos/", "/Items/", "/Users/", "/System/",
+                   "/Sessions/", "/Library/", "/Persons")
+_EMBY_PREFIXED = tuple(
+    f"/{slug}/" for slug in list(EMBY_MODE_CN_SLUGS.values()) + list(EMBY_MODE_SLUGS.values())
+) + tuple(f"/emby/{slug}/" for slug in list(EMBY_MODE_CN_SLUGS.values())
+          + list(EMBY_MODE_SLUGS.values()))
+
+
+def emby_mode_url_prefix(mode=None) -> str:
+    """模式对应的 URL 前缀（如 /全库）；无模式上下文返回空串。"""
+    mode = _valid_mapping_mode(mode) or get_emby_mode_override()
+    slug = EMBY_MODE_CN_SLUGS.get(mode or "")
+    return f"/{slug}" if slug else ""
+
+
+def prefix_emby_url(url, mode=None) -> str:
+    """给虚拟服相对地址补模式前缀；已带前缀/非协议根/无模式上下文原样返回。"""
+    url = str(url or "")
+    if not url.startswith(_EMBY_URL_ROOTS) or url.startswith(_EMBY_PREFIXED):
+        return url
+    prefix = emby_mode_url_prefix(mode)
+    return prefix + url if prefix else url
+
+
 def get_server_id(session) -> str:
     row = session.get(AppState, "emby_server_id")
     if row and isinstance(row.value, dict) and row.value.get("id"):

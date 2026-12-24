@@ -43,6 +43,7 @@ from ...db.session import (
     get_collections_order,
     get_emby_views_settings,
     mapping_mode_for_adult,
+    prefix_emby_url,
     save_collections_order,
     get_favorite_persons,
     person_fav_scope,
@@ -5102,7 +5103,9 @@ def probe_work_streams(
         clean_streams = []
         for st in res.get("streams") or []:
             item = {k: v for k, v in st.items() if k != "media_streams"}
-            item["play_url"] = f"/emby/Videos/{emby_target_id}/stream.{st.get('container') or 'mkv'}?Static=true&MediaSourceId={st['stream_key']}"
+            item["play_url"] = prefix_emby_url(
+                f"/emby/Videos/{emby_target_id}/stream.{st.get('container') or 'mkv'}?Static=true&MediaSourceId={st['stream_key']}",
+                get_emby_views_settings(s).get("midnight_mode"))
             clean_streams.append(item)
         res["streams"] = clean_streams
         return res

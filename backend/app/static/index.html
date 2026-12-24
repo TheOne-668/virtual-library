@@ -1977,7 +1977,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
     <section id="tab-guide" style="display:none">
       <div class="bar-header">
         <div>
-          <h2 class="page-title">Virtual Library v2.6.3 设计理念、终极效果与规则图解</h2>
+          <h2 class="page-title">Virtual Library v2.6.4 设计理念、终极效果与规则图解</h2>
           <div class="page-sub">全站三态视角（常规/全库/午夜）· 8 大一级形态 + 港台/年代/全画质切片 · 智能片单推荐与参数引擎 · 独立评分中心 · 30 天缓存四级自愈</div>
         </div>
       </div>
@@ -2286,7 +2286,7 @@ button.pvst-loading{opacity:.65;pointer-events:none}
       </div>
 
       <div class="card">
-        <h2>五、核心机制与设计规则速查表（v2.6.3）</h2>
+        <h2>五、核心机制与设计规则速查表（v2.6.4）</h2>
         <div style="overflow-x:auto">
           <table class="g-table">
             <thead>
@@ -2406,7 +2406,7 @@ const REGION_CATS=['大陆','港台','欧美','韩国','日本','东南亚','其
 function catOptions(top,cur){return (TOP_CATS[top]||CATS).map(c=>`<option value="${c}" ${c===cur?'selected':''}>${c}</option>`).join('');}
 function onCatTopChange(){const top=document.getElementById('catTopSel').value;document.getElementById('catSel').innerHTML=catOptions(top,'');}
 const TOP_GROUPS=['电影','电视剧','动漫','综艺','纪录片','演唱会','儿童片','午夜剧场'];
-const VL_PAGE_VERSION='2.6.3'; /* v2.5.91 页面版本：与 dashboard 版本不一致说明吃到旧缓存页，自动刷新一次自愈（防个人评分等新节点看不到） */
+const VL_PAGE_VERSION='2.6.4'; /* v2.5.91 页面版本：与 dashboard 版本不一致说明吃到旧缓存页，自动刷新一次自愈（防个人评分等新节点看不到） */
 const state={tab:'library',category:'',subGroup:'',region:'',decade:'',midnightTier:'',midnightRegion:'',only4k:false,qualityTier:'',onlyAnim:false,excludeAnim:false,minRating:0,smartPlaylistId:'',smartPlaylistName:'',personalTag:'',midnightFilter:'all',viewMode:'normal',midnightMode:false,collectionId:'',collectionName:'',personName:'',sortOrder:'desc',hideAdult:true,histHideAdult:false,histPage:1,rateMode:'unrated',rateTier:'all',rateScore:0,ratePage:1,rateSummary:null,batchMode:false,selected:new Set(),collections:[],favPersons:[],page:1,dash:null,syncPoll:null,closedGroups:{special:true},subsFilter:'all',subsQuery:'',subsItems:[],wqFilter:'all',heroPool:[],heroIdx:0};
 function currentAdultMode(){return state.viewMode==='midnight'?'only':(state.viewMode==='all'?'all':'exclude');}
 /* Web 三档与播放器模式双向同步（v2.3.79）：常规=客厅安全、全库=共存、午夜=纯午夜，切换即保存 */

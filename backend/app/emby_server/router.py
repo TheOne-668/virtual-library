@@ -49,6 +49,7 @@ from ..db.session import (
     person_fav_scope,
     get_provider_settings,
     get_server_id,
+    prefix_emby_url,
     get_smart_playlists,
     get_virtual_media_source_enabled,
     save_favorite_persons,
@@ -1012,7 +1013,9 @@ def _request_base_url(request: Optional[Request]) -> str:
 def _absolutize(request: Optional[Request], url: str) -> str:
     url = str(url or "")
     if url.startswith("/") and request is not None:
-        return _request_base_url(request) + url
+        # v2.6.4 播放/转码/字幕地址补模式前缀，否则无前缀请求被 410 拦下。
+        mode = request.scope.get("vl_emby_mode") if request.scope else None
+        return _request_base_url(request) + prefix_emby_url(url, mode)
     return url
 
 
@@ -1322,7 +1325,7 @@ def _virtual_media_sources(item_id: str, title: str, quality: str = "", runtime_
     if playable:
         # 真实直链（虚拟服代理）：列表接口也给，播放时按推荐序解析+故障切换；
         # 不再只有 /virtual 占位让 SenPlayer/Infuse 无链可播。
-        ms["DirectStreamUrl"] = (
+        ms["DirectStreamUrl"] = prefix_emby_url(
             f"/emby/Videos/{stream_item_id}/stream.{container}?Static=true&MediaSourceId={ms_id}")
         ms["TranscodingSubProtocol"] = "hls"
         ms["TranscodingContainer"] = "ts"
@@ -5776,7 +5779,7 @@ async def playback_info(request: Request, item_id: str, user_id: str = EMBY_USER
                 except ValueError:
                     ms.pop("TranscodingUrl", None)  # P1-1 拒绝登记不外露
                 else:
-                    ms["TranscodingUrl"] = f"/emby/StreamProxy/{key}/master.m3u8"
+                    ms["TranscodingUrl"] = prefix_emby_url(f"/emby/StreamProxy/{key}/master.m3u8")
                     ms["SupportsTranscoding"] = True
                     ms["TranscodingSubProtocol"] = info.get("transcoding_sub_protocol") or "hls"
                     ms["TranscodingContainer"] = info.get("transcoding_container") or "ts"
@@ -5837,8 +5840,8 @@ def _rewrite_hls_playlist(text: str, upstream_url: str) -> str:
         except ValueError:
             # P1-1：分片指向元数据/链路本地/内嵌凭据，换成不存在的代理键，
             # 绝不把原地址写回清单让播放器直连
-            return "/emby/StreamProxy/blocked/segment.ts"
-        return f"/emby/StreamProxy/{key}/{urllib.parse.quote(name)}"
+            return prefix_emby_url("/emby/StreamProxy/blocked/segment.ts")
+        return prefix_emby_url(f"/emby/StreamProxy/{key}/{urllib.parse.quote(name)}")
 
     out_lines: List[str] = []
     for line in text.splitlines():

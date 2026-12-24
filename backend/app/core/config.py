@@ -4,7 +4,7 @@ from pathlib import Path
 
 # 版本号进位口径（2026-12-15 老板定）：末位不再无限增长，2.3.107 起进位 2.4.0；
 # 后续小版本 2.4.1、2.4.2 递增，末位满 99 进位中位（2.4.99 -> 2.5.0），中位满 9 进位大位。
-VERSION = "2.6.3"
+VERSION = "2.6.4"
 SCHEMA_VERSION = 3
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "sqlite:///./virtual_library.db")

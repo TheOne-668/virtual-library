@@ -26,7 +26,7 @@ import httpx
 from sqlalchemy import select
 
 from ..core import config
-from ..db.session import get_provider_settings, get_sync_policy_settings, save_provider_settings, save_sync_policy_settings
+from ..db.session import get_provider_settings, get_sync_policy_settings, prefix_emby_url, save_provider_settings, save_sync_policy_settings
 from ..models.schema import CollectionItem, Episode, ProviderLineStatus, Source, Tombstone, Work, utcnow
 from .base_sources import display_source_name, line_source_name, plain_line_source_name, source_custom_name
 from . import provider_stats as _pstats
@@ -2350,6 +2350,12 @@ def sanitize_media_streams(raw_streams: List[Dict[str, Any]], provider_base_url:
             continue
         item = {k: v for k, v in st.items() if k not in ("Path",)}
         delivery = str(item.get("DeliveryUrl") or "").strip()
+        if "/emby/StreamProxy/" in delivery:
+            # 已是虚拟服代理地址（缓存回放）：只按当前模式重拼前缀，不再当供源地址登记。
+            item["DeliveryUrl"] = prefix_emby_url(
+                "/emby/StreamProxy/" + delivery.split("/emby/StreamProxy/", 1)[1])
+            out.append(item)
+            continue
         if delivery:
             upstream = delivery
             if upstream.startswith("/") and provider_base_url:
@@ -2363,7 +2369,7 @@ def sanitize_media_streams(raw_streams: List[Dict[str, Any]], provider_base_url:
                 except ValueError:
                     item.pop("DeliveryUrl", None)  # P1-1 拒绝登记且不外露原地址
                 else:
-                    item["DeliveryUrl"] = f"/emby/StreamProxy/{key}/subtitle.{ext}"
+                    item["DeliveryUrl"] = prefix_emby_url(f"/emby/StreamProxy/{key}/subtitle.{ext}")
                     item["DeliveryMethod"] = item.get("DeliveryMethod") or "External"
                     item["IsExternal"] = True
             else:
@@ -2428,7 +2434,7 @@ def build_emby_media_sources(item_id: str, resolved_streams: List[Dict[str, Any]
             "SupportsTranscoding": supports_tc,
             "SupportsDirectStream": True,
             "SupportsDirectPlay": True,
-            "DirectStreamUrl": f"/emby/Videos/{item_id}/stream.{container}?Static=true&MediaSourceId={skey}",
+            "DirectStreamUrl": prefix_emby_url(f"/emby/Videos/{item_id}/stream.{container}?Static=true&MediaSourceId={skey}"),
             "Bitrate": int(st.get("bitrate") or 12_000_000),
             "MediaStreams": raw_streams,
             "DefaultAudioStreamIndex": d_audio,
