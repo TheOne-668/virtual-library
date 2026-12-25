@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Virtual Library · 首次配置向导</title>
+<title>Virtual Library · 首次配置向导</title><link rel="icon" href="/favicon.ico" sizes="any"><link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <style>
 :root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#0b0b0f;color:#f5f5f7;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC",sans-serif}
 .wrap{max-width:760px;margin:0 auto;padding:40px 20px 80px}h1{font-size:30px;margin:0 0 6px}.sub{color:#a1a1aa;margin-bottom:24px}
@@ -16,7 +16,7 @@ button.primary{background:#0a84ff}button:disabled{opacity:.45;cursor:default}.ms
 .bar{height:8px;background:#2c2c2e;border-radius:99px;overflow:hidden;margin:14px 0}.bar i{display:block;height:100%;background:#0a84ff;width:0;transition:width .4s}
 ul{line-height:1.9;color:#d4d4d8;padding-left:20px}
 </style></head><body><div class="wrap">
-<h1>Virtual Library</h1><div class="sub">首次配置向导 · 基本盘 Emby 与网络代理都不强制填，可跳过、之后在设置页补</div>
+<div style="display:flex;align-items:center;gap:14px;margin-bottom:6px"><img src="/logo.png" alt="Virtual Library" style="width:56px;height:56px;border-radius:50%;object-fit:cover;box-shadow:0 8px 24px rgba(124,58,237,.35)"><h1 style="margin:0">Virtual Library</h1></div><div class="sub">首次配置向导 · 基本盘 Emby 与网络代理都不强制填，可跳过、之后在设置页补</div>
 <div class="steps" id="dots"></div><div class="card" id="card"></div>
 </div><script>
 const TITLES=['部署检查','网络代理','连 Emby','连 MoviePilot','TMDB','Trakt','媒体库映射','首次同步','完成'];
@@ -48,8 +48,8 @@ async function render(){
   try{const s=await api('/api/v1/setup/status');$('dep').innerHTML=`服务正常 · 版本 ${esc(s.version)} · 当前库内 ${Number(s.works)||0} 部影视资源 · API Token ${s.configured.api_token_generated?'已生成':'未生成（内网免登）'}`;}
   catch(e){$('dep').textContent='检查失败：'+e.message;}}
  if(step===1){c.innerHTML=`<h2>网络代理<span class="tag opt">可选</span></h2><div class="hint">TMDB 元数据、海报、Trakt 等外网请求走代理；国内直连不通时在这里填。填了先测试连通并立即保存生效，后面的 TMDB 测试与首次同步直接走代理。局域网 Emby/MoviePilot 会自动绕过代理（NO_PROXY 留空自动绕过本机/局域网/Tailscale）。没有代理可跳过，之后在「设置与维护 → 同步与配置 → 网络代理」补。<b>没填的影响：TMDB 元数据、海报、Trakt 等外网资源信息获取可能失败或很慢，海报墙补图会受影响。</b></div>
-  ${field('http_proxy','代理地址（HTTP 代理）','http://192.168.1.10:7899')}
-  ${field('https_proxy','HTTPS 代理（留空与上面相同）','http://192.168.1.10:7899')}
+  ${field('http_proxy','代理地址（HTTP 代理）','http://192.168.1.66:7899')}
+  ${field('https_proxy','HTTPS 代理（留空与上面相同）','http://192.168.1.66:7899')}
   ${field('no_proxy','不走代理 NO_PROXY（可留空，自动绕过局域网）','localhost,127.0.0.1,192.168.0.0/16')}
   ${nav(true,'testProxy()','测试代理并继续',true)}`;}
  if(step===2){c.innerHTML=`<h2>连接基本盘 Emby<span class="tag opt">可选</span></h2><div class="hint">你的主 Emby 服务器，填了自动登记为基本盘源并同步你的库。API Key 在 Emby 后台 → 高级 → API 密钥新建。同机部署地址可用 <code>http://host.docker.internal:8096</code>。<b>不强制填，可跳过</b>：跳过后只能看内置初始源的影视资源，之后在设置页补填基本盘再同步。<b>没填的影响：海报墙与资源信息获取会受影响——没有你自己库的海报、播放线路与新片同步。</b></div>
