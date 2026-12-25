@@ -61,7 +61,7 @@ PREFLIGHT_CACHE_SECONDS = 90
 PROVIDER_RATE_WINDOW = 60.0
 PROVIDER_RATE_LIMIT = 30
 
-ALL_SCOPE_KEYS: Tuple[str, ...] = ("movie", "tv", "anime", "doc_variety", "midnight")
+ALL_SCOPE_KEYS: Tuple[str, ...] = ("movie", "tv", "anime", "doc_variety", "midnight", "av")
 CATEGORY_TO_SCOPE: Dict[str, str] = {
     "华语电影": "movie",
     "日韩电影": "movie",
@@ -80,6 +80,7 @@ CATEGORY_TO_SCOPE: Dict[str, str] = {
     "儿童片": "doc_variety",
     "演唱会": "doc_variety",
     "午夜剧场": "midnight",
+    "AV": "av",
 }
 
 
@@ -151,9 +152,11 @@ def normalize_category_scope(raw_scope: Any) -> List[str]:
 
 def work_matches_provider_scope(work: Work, scope: List[str]) -> bool:
     norm = normalize_category_scope(scope)
+    is_av = str(getattr(work, "classification_state", "") or "") == "av" or str(work.primary_category or "") == "AV"
     if "all" in norm:
-        return True
-    sc = CATEGORY_TO_SCOPE.get(work.primary_category or "", "movie" if work.media_type == "movie" else "tv")
+        # 默认 "all" 仅覆盖常规与午夜影视，绝不自动把常规影视供源池串到 AV 独立域
+        return not is_av
+    sc = "av" if is_av else CATEGORY_TO_SCOPE.get(work.primary_category or "", "movie" if work.media_type == "movie" else "tv")
     return sc in norm
 
 
@@ -225,6 +228,16 @@ def _probe_stream_url_status(
     return ok, code
 
 
+def _stream_qs(ms_id: str, tok: str, uid: str = "") -> str:
+    """上游取流 query：带 UserId（v3.5.9 修复——飞牛 AV/影视上游代理
+    要求请求含 Emby User ID，缺失直接 403「播放被拒绝」，Vidora 全线
+    502；实测带 UserId 后 206）。"""
+    params = {"Static": "true", "MediaSourceId": ms_id, "api_key": tok}
+    if uid:
+        params["UserId"] = uid
+    return urllib.parse.urlencode(params)
+
+
 def _same_provider_alt_urls(
     session,
     source_id: str,
@@ -244,12 +257,12 @@ def _same_provider_alt_urls(
     if not src:
         return []
     cfg = src.config_json if isinstance(src.config_json, dict) else {}
-    _, tok, _, _ = _source_credentials(src)
+    _, tok, _uid_alt, _ = _source_credentials(src)
     if not tok:
         return []
     cur = (current_base or "").strip().rstrip("/")
     ms_id = remote_ms_id or remote_item_id
-    qs = urllib.parse.urlencode({"Static": "true", "MediaSourceId": ms_id, "api_key": tok})
+    qs = _stream_qs(ms_id, tok, _uid_alt)
     out: List[Tuple[str, str]] = []
     for ln in normalize_source_lines(cfg, src.base_url or ""):
         if not ln.get("enabled"):
@@ -1200,7 +1213,7 @@ def _query_single_emby_provider(
                     summary = _extract_ms_summary(ms)
                     ms_id = summary["media_source_id"] or remote_item_id
                     container = summary["container"] or "mkv"
-                    qs = urllib.parse.urlencode({"Static": "true", "MediaSourceId": ms_id, "api_key": token})
+                    qs = _stream_qs(ms_id, token, user_id)
                     direct_url = f"{pub_api_base}/Videos/{remote_item_id}/stream.{container}?{qs}"
                     # 代理取流走查询时实际连通的线路地址（本地服即局域网/host.docker.internal），
                     # 播放器只连虚拟服，供源地址与凭据不外露（本地 302 同样被代理吞掉）。
@@ -1516,7 +1529,7 @@ def _try_hydrate_from_db_cache(
         container = str(ent.get("container") or "mkv")
         if not rid:
             continue
-        qs = urllib.parse.urlencode({"Static": "true", "MediaSourceId": ms_id, "api_key": tok})
+        qs = _stream_qs(ms_id, tok, _uid)
         direct_url = f"{(pub or base).rstrip('/')}/emby/Videos/{rid}/stream.{container}?{qs}"
         proxy_url = f"{base.rstrip('/')}/emby/Videos/{rid}/stream.{container}?{qs}"
         skey = "pvs_" + hashlib.sha256(f"{sid}|{rid}|{ms_id}".encode("utf-8")).hexdigest()[:20]
@@ -1939,11 +1952,11 @@ def build_remote_direct_url(session, source_id: str, remote_item_id: str, remote
         return None
     if not src:
         return None
-    base, tok, _, pub = _source_credentials(src)
+    base, tok, _uid_rd, pub = _source_credentials(src)
     if not base or not tok or not remote_item_id:
         return None
     ms_id = remote_ms_id or remote_item_id
-    qs = urllib.parse.urlencode({"Static": "true", "MediaSourceId": ms_id, "api_key": tok})
+    qs = _stream_qs(ms_id, tok, _uid_rd)
     return f"{(pub or base).rstrip('/')}/emby/Videos/{remote_item_id}/stream.{container or 'mkv'}?{qs}"
 
 
@@ -2303,6 +2316,28 @@ def media_source_display_path(display_name: str, container: str = "mkv") -> str:
     return f"/virtual/{name[:220]}"
 
 
+def filter_exposed_resources(rvs):
+    """v2.6.5 线路暴露口径：只暴露 availability=current；无 current 兜底最近一条
+    （last_seen_at 最新）；再同大小同码率去重（两者均>0才判同文件）。
+    台账记账保留不动，仅过滤暴露。输入 ResourceVersion 列表，返回过滤后列表。"""
+    rows=list(rvs or [])
+    if not rows:
+        return []
+    current=[r for r in rows if getattr(r,"availability","")=="current"]
+    if current:
+        rows=current
+    else:
+        rows=[max(rows,key=lambda r:(getattr(r,"last_seen_at",None) is not None, getattr(r,"last_seen_at",None)))]
+    seen=set(); out=[]
+    for r in rows:
+        size=int(getattr(r,"size_bytes",0) or 0); br=int(getattr(r,"bitrate",0) or 0)
+        if size>0 and br>0:
+            key=(size,br)
+            if key in seen: continue
+            seen.add(key)
+        out.append(r)
+    return out
+
 def local_resource_display_name(source_name: str, rv) -> str:
     """本地归档资源展示名：服名 · 画质 · 体积 · 码率 | 资源文件名（v2.4.49 去方括号与基本盘描述）。"""
     fname = urllib.parse.unquote(str(getattr(rv, "file_name", "") or "")).strip()
@@ -2488,8 +2523,7 @@ def build_local_upstream_url(session, source_id: str, remote_item_id: str,
     job = prepare_local_transcode_job(session, source_id, remote_item_id, remote_media_source_id)
     if not job:
         return None
-    qs = urllib.parse.urlencode({
-        "Static": "true", "MediaSourceId": job["remote_media_source_id"], "api_key": job["token"]})
+    qs = _stream_qs(job["remote_media_source_id"], job["token"], job.get("user_id") or "")
     return f"{job['base_url']}/emby/Videos/{remote_item_id}/stream.{container or 'mkv'}?{qs}"
 
 

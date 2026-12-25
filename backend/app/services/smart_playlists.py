@@ -489,7 +489,7 @@ def eval_smart_playlist_works(
                 continue
 
         if r["only_rewatch"]:
-            is_rw = bool(w.rewatch_worthy) or (int(w.personal_rating or 0) >= 10)
+            is_rw = bool(w.rewatch_worthy) or (int(w.personal_rating or 0) >= 9)
             if not is_rw:
                 continue
 

@@ -343,8 +343,8 @@ def public_runtime_config() -> Dict[str, Any]:
             _readonly("supported_players", "目前支持的播放器", "Vidora · SenPlayer · Infuse", "老板真机测试均可挂载播放；标准 Emby 协议播放器亦可尝试"),
         ]},
         {"title": "网络代理（出站请求）", "items": [
-            _item(overrides, "http_proxy", "HTTP 代理", "Trakt / TMDB / 海报走此代理；外部 Emby 按每条线路规则（默认直连，线路设为走代理/优先时才用此地址）", "http://192.168.1.10:7899"),
-            _item(overrides, "https_proxy", "HTTPS 代理", "通常与 HTTP 代理填同一个", "http://192.168.1.10:7899"),
+            _item(overrides, "http_proxy", "HTTP 代理", "Trakt / TMDB / 海报走此代理；外部 Emby 按每条线路规则（默认直连，线路设为走代理/优先时才用此地址）", "http://192.168.1.66:7899"),
+            _item(overrides, "https_proxy", "HTTPS 代理", "通常与 HTTP 代理填同一个", "http://192.168.1.66:7899"),
             _item(overrides, "no_proxy", "不走代理（NO_PROXY）", "填了代理而此项留空时，自动绕过本机/局域网/Tailscale 地址"),
         ]},
         {"title": "部署级（改需动 compose 并重启容器）", "items": [

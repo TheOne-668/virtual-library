@@ -688,8 +688,8 @@ def import_trakt_snapshot(
                 # 无 rated_at 不伪造现在：保留原时间戳（可能为 None）
                 stats["ratings_from_trakt"] += 1
                 if score >= 8:
-                    _mark_fav(w, f"Trakt 高分 ({score}/10)")
-                if score == 10:
+                    _mark_fav(w, f"Trakt 高分 ({score} 分)")
+                if score >= 9:
                     w.rewatch_worthy = True
 
         # 6. Custom Lists（同步为自定义片单 -> Emby BoxSet）

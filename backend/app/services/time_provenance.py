@@ -8,7 +8,7 @@ last_played_source。跨出处按可信度：manual/vidora > emby/trakt > import
 from datetime import datetime, timezone
 
 TRUST = {"manual": 3, "vidora": 3, "emby": 2, "trakt": 2,
-         "import": 1, "derived": 1, "unknown": 0, "": 0}
+         "import": 1, "derived": 1, "sync": 1, "unknown": 0, "": 0}
 
 def _aware(dt):
     if dt is None:
@@ -60,6 +60,6 @@ def may_export_last_played(obj) -> bool:
     src = str(getattr(obj, "last_played_source", "") or "").strip().lower()
     if src in ("derived", "import"):
         return False
-    if src in ("manual", "vidora", "emby", "trakt"):
+    if src in ("manual", "vidora", "emby", "trakt", "sync"):  # v2.6.6 同步补时间可外推
         return True
     return not bool(getattr(dt, "microsecond", 0))

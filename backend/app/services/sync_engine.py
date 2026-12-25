@@ -524,10 +524,17 @@ def _apply_emby_userdata(session, work: Work, ud: Dict[str, Any]) -> None:
     """只增不减合并源 Emby 的历史收藏与观看状态（绝不覆盖掉本地已有的收藏/已看）。"""
     if not isinstance(ud, dict) or not ud:
         return
+    is_av_work = getattr(work, "classification_state", "") == "av" or work.primary_category == "AV"
     if ud.get("IsFavorite") and not (_fav_optout(work) and not work.is_favorite):
         work.is_favorite = True
-        from .watch_queue import ensure_want_intent
-        ensure_want_intent(work)  # v2.5.90 外服播放器收藏=want 想看，不降级 loved
+        if is_av_work:
+            # V3.5.2：AV 基本盘红心收藏直接进入「作品收藏（loved）」，不再标成 want 隐藏
+            mj = dict(work.meta_json or {}) if isinstance(work.meta_json, dict) else {}
+            mj["favorite_intent"] = "loved"
+            work.meta_json = mj
+        else:
+            from .watch_queue import ensure_want_intent
+            ensure_want_intent(work)  # v2.5.90 外服播放器收藏=want 想看，不降级 loved
         if not session.get(Favorite, work.work_id):
             session.add(Favorite(work_id=work.work_id, note="同步自源 Emby 收藏"))
     if ud.get("Played"):
@@ -648,11 +655,20 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
                 source = Source(kind="emby", name=source_name, base_url=config.EMBY_NEW_HOST, enabled=True)
                 s.add(source)
                 s.commit()
+            from ..infra.source_calibrator import enforce_phase1_porn_disabled
+
+            enforce_phase1_porn_disabled(s)
             if not source.enabled:
                 _release_advisory_lock(lock_conn)
                 lock_conn = None
                 conn.close()
                 return {"status": "skipped", "reason": "source disabled"}
+            if not getattr(source, "scan_enabled", True) or str(source.role or "") in ("provider_stream", "integration"):
+                _release_advisory_lock(lock_conn)
+                lock_conn = None
+                conn.close()
+                return {"status": "skipped", "reason": f"source role/scan disallowed ({source.role})"}
+            source_default_domain = str(getattr(source, "default_sync_domain", "film") or "film")
             run = SyncRun(source_id=source.source_id, trigger=trigger, dry_run=False, status=SyncRunStatus.RUNNING.value)
             s.add(run)
             s.commit()
@@ -716,6 +732,196 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
                     s.add(slib)
                     s.flush()
                 if not slib.enabled:
+                    continue
+
+                # V3.1 库级大域分流（film / av / ignore）：飞牛 AV 基本盘直进 av_store 四轨管道
+                from ..domain.auth.sync_domain import resolve_library_sync_domain
+                from ..domain.types import SyncDomain
+
+                eff_domain = resolve_library_sync_domain(
+                    source_default_domain, getattr(slib, "sync_domain", None)
+                )
+                if eff_domain == SyncDomain.IGNORE:
+                    continue
+                if eff_domain == SyncDomain.AV:
+                    from pathlib import PurePosixPath
+                    from ..domain.av.identity import is_emby_empty_shell
+                    from ..infra.av_store import AvIngestPayload, get_av_display_settings, ingest_av_item
+
+                    # 跳过 Emby 合集/播放列表虚拟库（防止 491 条 BoxSet/Folder 空壳误当影片入库）
+                    if str(ctype or "").strip().lower() in ("boxsets", "playlists", "collections"):
+                        continue
+
+                    _av_hide_cens = bool(get_av_display_settings(s).get("hide_censored_after_cracked"))
+                    av_items, _, ok_av = conn.iter_library_items(
+                        lib_id,
+                        "Movie,Video",
+                        fields="ProviderIds,MediaSources,Path,Tags,Studios,People,PremiereDate,RunTimeTicks,OriginalTitle,Overview,DateCreated,CommunityRating,ImageTags",
+                        user_id=emby_uid,
+                    )
+                    lib_ok = bool(ok_av)
+                    for item in av_items:
+                        raw_path = str(item.get("Path") or "")
+                        norm_p = raw_path.replace("\\", "/")
+                        pp = PurePosixPath(norm_p) if norm_p else None
+                        fname = (pp.name if pp and pp.name else str(item.get("Name") or "")).strip()
+                        folder = (pp.parent.name if pp and str(pp.parent) not in ("", ".") else "").strip()
+                        ms_list = item.get("MediaSources") or []
+                        ms0 = ms_list[0] if ms_list and isinstance(ms_list[0], dict) else {}
+                        ticks = int(item.get("RunTimeTicks") or ms0.get("RunTimeTicks") or 0)
+                        dur_sec = int(ticks // 10_000_000) if ticks > 0 else 0
+                        raw_people = tuple(
+                            p for p in (item.get("People") or [])
+                            if isinstance(p, dict) and str(p.get("Name") or "").strip()
+                        )
+                        studios = item.get("Studios") or []
+                        studio_name = str(studios[0].get("Name") or "") if studios and isinstance(studios[0], dict) else ""
+
+                        # V3.5 空壳拦截：过滤 Emby 合集/目录/无视频流伪条目
+                        if is_emby_empty_shell(
+                            fname or str(item.get("Name") or ""),
+                            path=raw_path,
+                            media_sources_count=len(ms_list),
+                            duration_seconds=dur_sec,
+                            is_folder=bool(item.get("IsFolder")),
+                            item_type=str(item.get("Type") or ""),
+                            has_code=False,
+                            has_actresses=bool(raw_people),
+                            has_studio=bool(studio_name),
+                            has_overview=bool(str(item.get("Overview") or "").strip()),
+                        ):
+                            continue
+
+                        sub_langs = tuple(
+                            str(st.get("Language") or "")
+                            for st in (ms0.get("MediaStreams") or [])
+                            if isinstance(st, dict) and str(st.get("Type") or "").lower() == "subtitle" and st.get("Language")
+                        )
+                        # 仅传 Actor 作为 actresses 兜底，同时把完整 raw_people（带 Type）交给 av_store 区分女优/导演
+                        actresses = tuple(
+                            str(p.get("Name") or "").strip()
+                            for p in raw_people
+                            if str(p.get("Type") or "Actor").strip().lower() in ("actor", "actress", "")
+                        )
+                        w_av, _ = ingest_av_item(
+                            s,
+                            AvIngestPayload(
+                                source_id=source_id,
+                                emby_item_id=str(item.get("Id") or ""),
+                                raw_name=fname or str(item.get("Name") or ""),
+                                title=str(item.get("Name") or ""),
+                                original_title=str(item.get("OriginalTitle") or ""),
+                                media_source_id=str(ms0.get("Id") or ""),
+                                folder_name=folder,
+                                library_name=lib_name,
+                                library_sync_domain=SyncDomain.AV.value,
+                                size_bytes=int(ms0.get("Size") or 0),
+                                duration_seconds=dur_sec,
+                                actresses=actresses,
+                                raw_people=raw_people,
+                                studio=studio_name,
+                                release_date=str(item.get("PremiereDate") or "")[:10],
+                                tags=tuple(str(t) for t in (item.get("Tags") or []) if t),
+                                emby_subtitle_langs=sub_langs,
+                                provider_ids=item.get("ProviderIds") if isinstance(item.get("ProviderIds"), dict) else None,
+                                image_tags=item.get("ImageTags") if isinstance(item.get("ImageTags"), dict) else None,
+                            ),
+                            hide_censored_after_cracked=_av_hide_cens,
+                        )
+                        # v3.4.8 补回 AV 基本盘简介、评分与 UserData（收藏 / 已看 / 在看进度 / 最近观看时间）
+                        _ov = str(item.get("Overview") or "").strip()
+                        if _ov and not (w_av.overview or "").strip():
+                            w_av.overview = _ov
+                        if item.get("CommunityRating") and w_av.rating is None:
+                            try:
+                                w_av.rating = float(item["CommunityRating"])
+                            except Exception:
+                                pass
+                        ud_av = item.get("UserData") or {}
+                        if ud_av.get("IsFavorite"):
+                            stats["favorites_synced"] += 1
+                        if ud_av.get("Played"):
+                            stats["played_synced"] += 1
+                        _apply_emby_userdata(s, w_av, ud_av)
+                        stats["works_seen"] += 1
+                        stats["resources_upserted"] += 1
+                    stats["libraries"].append({"name": lib_name, "domain": "av", "items": len(av_items), "complete": lib_ok})
+                    # V3.5.2 兜底专项拉取 AV 基本盘 Emby 红心收藏（防止主列表未返回 UserData 或遗漏）
+                    if emby_uid:
+                        try:
+                            fav_av_resp = conn._get(
+                                f"/Users/{emby_uid}/Items",
+                                params={
+                                    "ParentId": lib_id,
+                                    "IncludeItemTypes": "Movie,Video",
+                                    "Filters": "IsFavorite",
+                                    "Recursive": "true",
+                                    "Fields": "UserData",
+                                    "Limit": "1000",
+                                },
+                            ) or {}
+                            fav_iids = [
+                                str(x.get("Id") or "").strip()
+                                for x in (fav_av_resp.get("Items") or [])
+                                if isinstance(x, dict) and str(x.get("Id") or "").strip()
+                            ]
+                            if fav_iids:
+                                from ..models.schema import ResourceVersion as _RV
+                                matched_wids = set(
+                                    s.scalars(
+                                        select(_RV.work_id).where(
+                                            _RV.source_id == source_id,
+                                            _RV.emby_item_id.in_(fav_iids),
+                                        )
+                                    ).all()
+                                )
+                                for mw_id in matched_wids:
+                                    mw = s.get(Work, mw_id)
+                                    if mw and not mw.merged_into_work_id:
+                                        _apply_emby_userdata(s, mw, {"IsFavorite": True})
+                                        stats["favorites_synced"] += 1
+                        except Exception:
+                            pass
+                    # 同步 AV 基本盘 Emby 中已收藏的女优/人物至 AV 域人物收藏
+                    if emby_uid:
+                        try:
+                            from ..db.session import get_favorite_persons, save_favorite_persons
+                            fav_p_resp = conn._get(
+                                f"/Users/{emby_uid}/Items",
+                                params={"IncludeItemTypes": "Person", "Filters": "IsFavorite", "Recursive": "true", "Limit": "500"},
+                            ) or {}
+                            emby_fav_people = [
+                                str(p.get("Name") or "").strip()
+                                for p in (fav_p_resp.get("Items") or [])
+                                if isinstance(p, dict) and str(p.get("Name") or "").strip()
+                            ]
+                            if emby_fav_people:
+                                cur_all = get_favorite_persons(s, "all")
+                                existing_av = {
+                                    str(fp.get("name") or "").strip().lower()
+                                    for fp in cur_all
+                                    if str(fp.get("scope") or "regular") == "av"
+                                }
+                                added_fp = False
+                                for pname in emby_fav_people:
+                                    if pname.lower() not in existing_av:
+                                        cur_all.append({
+                                            "name": pname,
+                                            "role": "演员",
+                                            "note": f"同步自 {source_name}",
+                                            "known_for": [],
+                                            "scope": "av",
+                                        })
+                                        existing_av.add(pname.lower())
+                                        added_fp = True
+                                if added_fp:
+                                    save_favorite_persons(s, cur_all)
+                        except Exception:
+                            pass
+                    if lib_ok:
+                        complete_library_ids.add(slib.id)
+                    else:
+                        all_complete = False
                     continue
 
                 lib_ok = True

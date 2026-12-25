@@ -632,8 +632,17 @@ _REASON_LABELS = {"no_match": "TMDB 没搜到匹配", "no_rating": "TMDB 暂无�
                   "duplicate": "与库内已有作品重复（同 TMDB ID）"}
 
 
+def _film_only_clause():
+    """AV 独立域作品严禁进入 TMDB 刮削/缺元数据统计。"""
+    return (
+        Work.merged_into_work_id.is_(None),
+        (Work.classification_state.is_(None) | (Work.classification_state != "av")),
+        (Work.primary_category.is_(None) | (Work.primary_category != "AV")),
+    )
+
+
 def _missing_clause():
-    return (Work.merged_into_work_id.is_(None),
+    return (*_film_only_clause(),
             (((Work.tmdb_id == "") | (Work.tmdb_id.is_(None)))
              & ((Work.imdb_id == "") | (Work.imdb_id.is_(None))))
             | Work.rating.is_(None)
@@ -642,6 +651,8 @@ def _missing_clause():
 
 
 def _is_missing(w: Work) -> bool:
+    if getattr(w, "classification_state", "") == "av" or getattr(w, "primary_category", "") == "AV":
+        return False
     return ((not (w.tmdb_id or "").strip() and not (w.imdb_id or "").strip()) or w.rating is None
             or not (w.overview or "").strip()
             or not (w.poster_path or "").strip())
@@ -664,14 +675,14 @@ def tmdb_missing_stats() -> Dict[str, Any]:
     """真缺计数：剩余=缺 TMDB ID/评分/简介/海报任一的作品数。"""
     from sqlalchemy import func
     with Session() as s:
-        base = select(Work).where(Work.merged_into_work_id.is_(None))
+        base = select(Work).where(*_film_only_clause())
         total = s.scalar(select(func.count()).select_from(base.subquery())) or 0
         rows = s.scalars(select(Work).where(*_missing_clause())).all()
         reasons: Dict[str, int] = {}
         for w in rows:
             r = _missing_reason(w)
             reasons[r] = reasons.get(r, 0) + 1
-        _all = s.scalars(select(Work).where(Work.merged_into_work_id.is_(None))).all()
+        _all = s.scalars(select(Work).where(*_film_only_clause())).all()
         _no_tmdb = [w for w in _all if not (w.tmdb_id or "").strip()]
         stats = {
             "total": int(total), "remaining": len(rows),

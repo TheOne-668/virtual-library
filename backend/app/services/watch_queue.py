@@ -288,8 +288,18 @@ def resolve_bucket(
 
 
 def _last_played_at(work: Any, eps: List[Any]) -> Optional[datetime]:
+    # v2.6.7 进度观测时刻纳入最近观看排序（无日期进度补时间是保守
+    # 下界，只靠它真最近看的剧在观看中/继续播放里排不进前排）
     cands = [getattr(work, "last_played_at", None)]
     cands += [e.last_played_at for e in eps if getattr(e, "last_played_at", None)]
+    for o in [work, *eps]:
+        meta = getattr(o, "meta_json", None)
+        raw = meta.get("progress_observed_at") if isinstance(meta, dict) else None
+        if raw:
+            try:
+                cands.append(datetime.fromisoformat(str(raw).replace("Z", "+00:00")))
+            except Exception:
+                pass
     cands = [c for c in cands if c is not None]
     if not cands:
         return None
@@ -383,15 +393,19 @@ def filter_watch_queue_by_mode(
     infos: Dict[uuid.UUID, Dict[str, Any]],
     adult_mode: str = "exclude",
 ) -> Dict[uuid.UUID, Dict[str, Any]]:
-    """按三态视角过滤队列：exclude(仅常规，手加除外) | only(仅午夜) | all(全部包含)。"""
+    """按三空间视角过滤队列：exclude(仅常规，手加除外) | only(仅午夜) | av(仅AV) | all(非AV兼容)。"""
     mode = (adult_mode or "exclude").strip().lower()
+    if mode == "av":
+        return {wid: info for wid, info in infos.items() if info.get("is_av")}
     if mode == "all":
-        return infos
+        return {wid: info for wid, info in infos.items() if not info.get("is_av")}
     if mode == "only":
-        return {wid: info for wid, info in infos.items() if info.get("is_midnight")}
-    # exclude：常规模式默认隐藏午夜（仅手工显式加入的除外）
+        return {wid: info for wid, info in infos.items() if info.get("is_midnight") and not info.get("is_av")}
+    # exclude：常规模式默认隐藏午夜与 AV（仅手工显式加入的非 AV 除外）
     out: Dict[uuid.UUID, Dict[str, Any]] = {}
     for wid, info in infos.items():
+        if info.get("is_av"):
+            continue
         if info.get("is_midnight") and "manual" not in (info.get("sources") or []):
             cp = dict(info)
             cp["bucket"] = "none"
