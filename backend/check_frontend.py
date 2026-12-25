@@ -83,6 +83,19 @@ def check(path: pathlib.Path) -> list:
                 for e in dangerous_errors(setup.read_text(encoding="utf-8")))
         except (OSError, UnicodeDecodeError) as e:
             errors.append(f"setup.html 读取失败：{e}")
+    # 校验方案 C+ Vue 3 + TS 编译产物完整性（主入口 / 强依赖）
+    v3_dir = path.parent / "v3"
+    if path.name == "index.html" and v3_dir.exists():
+        v3_index = v3_dir / "index.html"
+        v3_assets = v3_dir / "assets"
+        if not v3_index.is_file():
+            errors.append("v3/index.html 缺失，Vue 3 主前端未编译")
+        else:
+            v3_html = v3_index.read_text(encoding="utf-8")
+            if '<div id="app"></div>' not in v3_html:
+                errors.append("v3/index.html 缺少 #app 挂载点")
+        if not v3_assets.is_dir() or not list(v3_assets.glob("*.js")):
+            errors.append("v3/assets/*.js 缺失，前端构建产物不完整")
     return errors
 
 

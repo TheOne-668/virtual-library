@@ -2,6 +2,7 @@
 # 取自绿联生产容器 pip freeze（Python 3.11，已实际运行验证）。
 # 直接依赖见 requirements.txt；升级时先改 requirements.txt、在测试
 # 环境解析后更新本文件，再构建。Dockerfile 按本文件安装。
+alembic==1.20.1
 annotated-types==0.8.0
 anyio==4.16.0
 certifi==2026.11.20
@@ -16,6 +17,8 @@ httptools==0.9.0
 httpx==0.28.1
 idna==3.22
 iniconfig==2.3.1
+Mako==1.4.3
+MarkupSafe==3.0.4
 packaging==26.4
 pillow==13.0.0
 pluggy==1.7.0
