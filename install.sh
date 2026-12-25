@@ -26,14 +26,14 @@ EOF
   chmod 600 .env
   echo "已生成 .env（随机数据库密码与 API Token，权限 600）"
 fi
-mkdir -p data/db data/posters data/backups
+mkdir -p data/db data/posters data/backups data/secrets
 # 容器以 uid 10001 运行，bind mount 目录须归它所有，否则海报缓存/备份写不进去
-if ! chown -R 10001:10001 data/posters data/backups 2>/dev/null; then
-  if command -v sudo >/dev/null 2>&1 && sudo chown -R 10001:10001 data/posters data/backups; then
+if ! chown -R 10001:10001 data/posters data/backups data/secrets 2>/dev/null; then
+  if command -v sudo >/dev/null 2>&1 && sudo chown -R 10001:10001 data/posters data/backups data/secrets; then
     echo "已用 sudo 把 data/posters、data/backups 属主改为 10001"
   else
     echo "错误：无法把 data/posters、data/backups 属主改为容器用户 10001，海报将无法缓存。"
-    echo "请手动执行后重跑本脚本： sudo chown -R 10001:10001 data/posters data/backups"
+    echo "请手动执行后重跑本脚本： sudo chown -R 10001:10001 data/posters data/backups data/secrets"
     exit 1
   fi
 fi
