@@ -172,10 +172,16 @@ class EmbyConnector:
         except Exception:
             return 0
 
-    def fetch_image(self, item_id: str, image_type: str = "Primary", max_width: int = 400) -> Optional[Tuple[bytes, str]]:
+    def fetch_image(
+        self,
+        item_id: str,
+        image_type: str = "Primary",
+        max_width: int = 900,
+        quality: int = 92,
+    ) -> Optional[Tuple[bytes, str]]:
         r = self._request(
             f"/Items/{item_id}/Images/{image_type}",
-            params={"maxWidth": max_width, "quality": 85},
+            params={"maxWidth": max_width, "quality": quality},
             timeout=30.0,
         )
         if r.status_code != 200 or not r.content:

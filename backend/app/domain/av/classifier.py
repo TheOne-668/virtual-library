@@ -1,0 +1,331 @@
+"""M3 / V3.5 AV 八步强确定性分类引擎与版本驱动投影（纯领域逻辑，零外部依赖）。
+
+核心锁定规则：
+1. 「一作一账，版本下沉」：同号有码 / 无码破解 / 无码流出归并到唯一 work_id，总账不裂账；
+2. 严格地区门禁：国产传媒、欧美成人、里番动漫绝不串台漏进「有码」或「日系原生无码」；
+3. 「日系素人」彻底与「探花约拍」解耦，标题正文中的日语词「素人」绝不触发国产探花；
+4. VR 仅作为正交交叉投影与标签，绝不抢占作品原本主归属分类；
+5. L0 安全域边界 > L1 人工分类锁 > 自动分类引擎，低置信度（< 0.70）兜底入复核台。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Sequence
+
+from app.domain.av.identity import AvIdentityResult, JP_AMATEUR_CORE_PREFIXES
+from app.domain.types import CensorEdition, Space, SyncDomain, ZhSubType
+
+AV_VIRTUAL_LIBRARIES: tuple[str, ...] = (
+    "有码",
+    "无码破解",
+    "无码流出",
+    "原生无码",
+    "日系素人",
+    "中文字幕",
+    "VR专区",
+    "2D 里番",
+    "3D 动漫",
+    "里番",
+    "里番动漫",
+    "国产",
+    "国产传媒",
+    "网红博主",
+    "探花素人",
+    "探花约拍",
+    "私拍合集",
+    "私拍自拍",
+    "中文主播",
+    "韩国 BJ",
+    "欧美主播",
+    "欧美",
+    "欧美成人",
+    "欧美厂牌",
+    "欧美素人",
+    "FC2",
+    "AV院线三级",
+    "AV未分类（待复核）",
+)
+
+# V3.5 AV 侧边栏 6 一级 → 细化二级手风琴分类树
+AV_CATEGORY_TREE: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("日系 AV", ("有码", "中文字幕", "无码流出", "无码破解", "原生无码", "日系素人", "FC2")),
+    ("国产成人", ("国产传媒", "网红博主", "探花约拍", "私拍自拍")),
+    ("主播直播", ("中文主播", "韩国 BJ", "欧美主播")),
+    ("欧美成人", ("欧美厂牌", "欧美素人")),
+    ("里番动漫", ("2D 里番", "3D 动漫")),
+    ("特色专区", ("VR专区", "AV院线三级")),
+)
+
+# 新旧分类别名映射（兼容存量数据与 M3/V3.1 历史名称，零破坏）
+AV_CATEGORY_ALIASES: dict[str, tuple[str, ...]] = {
+    "国产传媒": ("国产传媒", "国产"),
+    "国产": ("国产传媒", "国产"),
+    "网红博主": ("网红博主",),
+    "探花约拍": ("探花约拍", "探花素人"),
+    "探花素人": ("探花约拍", "探花素人"),
+    "私拍自拍": ("私拍自拍", "私拍合集"),
+    "私拍合集": ("私拍自拍", "私拍合集"),
+    "欧美成人": ("欧美成人", "欧美", "欧美厂牌", "欧美素人"),
+    "欧美": ("欧美成人", "欧美", "欧美厂牌", "欧美素人"),
+    "欧美厂牌": ("欧美厂牌", "欧美"),
+    "欧美素人": ("欧美素人",),
+    "里番动漫": ("里番动漫", "里番", "2D 里番", "3D 动漫"),
+    "里番": ("里番动漫", "里番", "2D 里番", "3D 动漫"),
+    "2D 里番": ("2D 里番", "里番"),
+    "3D 动漫": ("3D 动漫",),
+}
+
+# 日系素人（MGS / Prestige / S-CUTE 等）典型番号前缀（对外导出兼容）
+JP_AMATEUR_PREFIXES: tuple[str, ...] = tuple(
+    sorted(
+        {
+            "SIRO", "200GANA", "GANA", "259LUXU", "LUXU", "300MIUM", "MIUM",
+            "300MAAN", "MAAN", "261ARA", "ARA", "300NTK", "NTK", "230OREC",
+            "OREC", "390JAC", "JAC", "277DCV", "DCV", "SCUTE", "S-CUTE", "GAREA", "G-AREA",
+            "336KNB", "326EVA", "345SIMM", "420STH", "435MFC", "348NTR",
+            *JP_AMATEUR_CORE_PREFIXES,
+        }
+    )
+)
+
+REVIEW_CONFIDENCE_THRESHOLD: float = 0.70
+
+
+@dataclass(frozen=True, slots=True)
+class AvVersionInput:
+    resource_id: str
+    censor_edition: CensorEdition
+    zh_sub_type: ZhSubType
+    is_playable: bool = True
+    label: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class AvClassificationResult:
+    primary_category: str
+    version_categories: tuple[str, ...]
+    has_zh_sub: bool
+    av_tags: tuple[str, ...] = ()
+    needs_review: bool = False
+    confidence: float = 0.95
+
+
+@dataclass(frozen=True, slots=True)
+class SpaceBoundaryDecision:
+    """L0 安全域边界 > L1 域内人工分类锁判定结果（规则 2 / P1-2）。"""
+    effective_space: Space
+    effective_category: str
+    conflict_pending: bool = False
+    conflict_reason: str = ""
+
+
+def resolve_space_and_category(
+    *,
+    source_sync_domain: SyncDomain,
+    current_space: Space,
+    auto_space: Space,
+    auto_category: str,
+    manual_locked: bool = False,
+    locked_space: Space | None = None,
+    locked_category: str = "",
+) -> SpaceBoundaryDecision:
+    """L0 安全/隐私空间域边界（不可逾越）> L1 域内人工分类锁（域内最高）。"""
+    if source_sync_domain == SyncDomain.AV:
+        if manual_locked and locked_space is not None and locked_space != Space.AV:
+            return SpaceBoundaryDecision(
+                effective_space=Space.AV,
+                effective_category=auto_category or "AV未分类（待复核）",
+                conflict_pending=True,
+                conflict_reason="manual_lock_cross_av_domain_denied",
+            )
+        eff_cat = locked_category if (manual_locked and locked_category) else (auto_category or "AV未分类（待复核）")
+        return SpaceBoundaryDecision(
+            effective_space=Space.AV,
+            effective_category=eff_cat,
+            conflict_pending=False,
+        )
+
+    if manual_locked:
+        target_space = locked_space or current_space
+        target_cat = locked_category or auto_category
+        return SpaceBoundaryDecision(
+            effective_space=target_space,
+            effective_category=target_cat,
+            conflict_pending=False,
+        )
+
+    return SpaceBoundaryDecision(
+        effective_space=auto_space,
+        effective_category=auto_category,
+        conflict_pending=False,
+    )
+
+
+def classify_av_work(
+    identity: AvIdentityResult,
+    versions: Sequence[AvVersionInput],
+    *,
+    hide_censored_after_cracked: bool = False,
+    library_hint: str = "",
+) -> AvClassificationResult:
+    """V3.5 八步强确定性分类漏斗 + 版本驱动多视图投影。
+
+    铁律：
+    - 严格地区门禁：非日系商业片（里番/欧美/国产/主播/三级/FC2/日系素人）绝不串入「有码」或「原生无码」；
+    - 仅日系商业片根据名下版本自动投影到「无码流出 / 无码破解 / 有码」；
+    - VR 仅作为正交交叉投影与标签，绝不抢占 primary_category。
+    """
+    editions = {v.censor_edition for v in versions} if versions else {identity.censor_edition}
+    has_zh = any(v.zh_sub_type in (ZhSubType.HARDSUB_ZH, ZhSubType.SOFTSUB_ZH, ZhSubType.AI_ZH) for v in versions) or (
+        identity.zh_sub_type in (ZhSubType.HARDSUB_ZH, ZhSubType.SOFTSUB_ZH, ZhSubType.AI_ZH)
+    )
+    has_cracked = CensorEdition.UNCENSORED_CRACKED in editions
+    has_leaked = CensorEdition.UNCENSORED_LEAKED in editions
+    has_native = CensorEdition.UNCENSORED_NATIVE in editions
+    has_censored = CensorEdition.CENSORED in editions
+
+    cats: list[str] = []
+    tags: list[str] = []
+    if identity.is_vr:
+        tags.append("VR")
+    if has_zh:
+        tags.append("中文字幕")
+    if identity.is_fc2:
+        tags.append("FC2")
+    if has_cracked:
+        tags.append("无码破解")
+    if has_leaked:
+        tags.append("无码流出")
+
+    lib = str(library_hint or "")
+    allow_jp_commercial_versions = False
+
+    # === 八步强确定性主归属漏斗 ===
+    # Step 1: 里番 / 3D 动漫（严禁串入有码）
+    if identity.identity_track == "episodic" or identity.is_episodic:
+        cats.append("3D 动漫" if identity.is_3d_anime else "2D 里番")
+    # Step 2a: FC2 独立归类
+    elif identity.is_fc2:
+        cats.append("FC2")
+    # Step 2b: 日系原生无码（仅限日系原生无码厂牌）
+    elif identity.is_jp_native:
+        cats.append("原生无码")
+    # Step 2c: 日系素人（彻底与探花解耦，不串入有码/探花）
+    elif identity.is_jp_amateur:
+        cats.append("日系素人")
+    # Step 2d: 国产传媒（严禁串入有码或日系原生无码）
+    elif identity.is_cn_studio or "国产传媒" in lib:
+        cats.append("国产传媒")
+    # Step 3: 欧美成人（欧美厂牌 / 欧美素人，严禁串入有码或日系原生无码）
+    elif identity.is_western or identity.identity_track == "western_scene" or "欧美" in lib:
+        cats.append("欧美素人" if identity.is_western_amateur else "欧美厂牌")
+    # Step 4: AV 院线三级
+    elif "三级" in lib or "伦理" in lib:
+        cats.append("AV院线三级")
+    # Step 5: 主播直播录屏（按地区细分）
+    elif identity.streamer_region or "主播" in lib:
+        if identity.streamer_region == "kr" or "韩国" in lib or "bj" in lib.lower():
+            cats.append("韩国 BJ")
+        elif identity.streamer_region == "west":
+            cats.append("欧美主播")
+        else:
+            cats.append("中文主播")
+        if identity.creator_group:
+            cats.append("私拍合集")
+    # Step 6: 国产无番号细分（网红博主 / 探花约拍 / 私拍自拍）
+    elif identity.is_cn_influencer or "网红" in lib:
+        cats.append("网红博主")
+    elif identity.is_tanhua_streamer or "探花" in lib:
+        cats.append("探花约拍")
+        if identity.creator_group:
+            cats.append("私拍合集")
+    elif identity.identity_track == "uncoded_fingerprint":
+        if identity.creator_group:
+            cats.append("私拍合集")
+        elif "国产" in lib or "自拍" in lib or "私拍" in lib:
+            cats.append("私拍自拍")
+        else:
+            cats.append("AV未分类（待复核）")
+    else:
+        # Step 2e: 日系商业标准番号 -> 进入版本驱动投影（有码 / 无码破解 / 无码流出 / 原生无码）
+        allow_jp_commercial_versions = True
+
+    # === 仅对日系商业片开启版本驱动多视图投影 ===
+    if allow_jp_commercial_versions:
+        # 洗版隐藏规则：若开启 hide_censored_after_cracked，同号有破解或流出时自动从「有码」隐藏
+        hide_cens = bool(hide_censored_after_cracked and (has_cracked or has_leaked))
+        if has_leaked:
+            cats.append("无码流出")
+        if has_cracked:
+            cats.append("无码破解")
+        if has_censored and not hide_cens:
+            cats.append("有码")
+        if has_native and not cats:
+            cats.append("原生无码")
+
+    if not cats:
+        cats.append("AV未分类（待复核）" if identity.confidence < REVIEW_CONFIDENCE_THRESHOLD else "有码")
+
+    # 低置信度（< 0.70）进复核台
+    needs_review = bool(identity.confidence < REVIEW_CONFIDENCE_THRESHOLD or cats[0] == "AV未分类（待复核）")
+    if identity.is_fc2 and editions == {CensorEdition.UNKNOWN}:
+        tags.append("版本待确认")
+
+    # VR 专区作为正交投影追加在末尾（绝不抢占 primary_category）
+    if identity.is_vr and "VR专区" not in cats:
+        cats.append("VR专区")
+
+    deduped = tuple(dict.fromkeys(cats))
+    primary = deduped[0]
+    return AvClassificationResult(
+        primary_category=primary,
+        version_categories=deduped,
+        has_zh_sub=has_zh,
+        av_tags=tuple(dict.fromkeys(tags)),
+        needs_review=needs_review,
+        confidence=identity.confidence,
+    )
+
+
+def rank_av_versions_for_category(
+    versions: Sequence[AvVersionInput],
+    current_category: str,
+) -> list[AvVersionInput]:
+    """按当前浏览的 AV 虚拟库优先排序对应版本线路；无指定分区时默认「无码流出 > 无码破解 > 有码」（同级中字优先）。"""
+    preferred_edition: dict[str, CensorEdition] = {
+        "有码": CensorEdition.CENSORED,
+        "无码破解": CensorEdition.UNCENSORED_CRACKED,
+        "无码流出": CensorEdition.UNCENSORED_LEAKED,
+        "原生无码": CensorEdition.UNCENSORED_NATIVE,
+    }
+    global_edition_rank: dict[CensorEdition, int] = {
+        CensorEdition.UNCENSORED_LEAKED: 4,
+        CensorEdition.UNCENSORED_NATIVE: 3,
+        CensorEdition.UNCENSORED_CRACKED: 2,
+        CensorEdition.CENSORED: 1,
+        CensorEdition.UNKNOWN: 0,
+    }
+    target = preferred_edition.get(str(current_category or "").strip())
+
+    def _score(v: AvVersionInput):
+        match_ed = 1 if (target is not None and v.censor_edition == target) else 0
+        ed_rank = global_edition_rank.get(v.censor_edition, 0)
+        has_zh = 1 if v.zh_sub_type in (ZhSubType.HARDSUB_ZH, ZhSubType.SOFTSUB_ZH, ZhSubType.AI_ZH) else 0
+        playable = 1 if v.is_playable else 0
+        return (playable, match_ed, ed_rank, has_zh)
+
+    return sorted(versions, key=_score, reverse=True)
+
+
+def compute_av_kpi(work_playable_flags: Sequence[tuple[str, bool]]) -> dict[str, int]:
+    """按唯一 work_id 去重统计 AV KPI，严格分离账本总数与已入库可播数。"""
+    by_work: dict[str, bool] = {}
+    for wid, playable in work_playable_flags:
+        by_work[wid] = bool(by_work.get(wid, False) or playable)
+    total = len(by_work)
+    playable_cnt = sum(1 for v in by_work.values() if v)
+    return {
+        "ledger_total": total,
+        "playable_total": playable_cnt,
+        "ledger_only_total": total - playable_cnt,
+    }

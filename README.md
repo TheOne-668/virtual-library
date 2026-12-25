@@ -30,7 +30,7 @@ Virtual Library 以资源资产为核心，将分散在不同 Emby 服务器和�
 
 ---
 
-把你的 Emby 媒体库登记成一座虚拟影视库：只记 ID 与元信息、不存文件，单向同步只增不减，再以标准 Emby 协议映射给 Vidora / SenPlayer / Infuse 等播放器。支持多服聚合、智能片单、观看历史、待观看/观看中、午夜剧场隔离、MoviePilot 订阅中心、Trakt 同步、多用户三级权限、一级横版/二级竖版封面、虚拟 Emby 服看板，管理台内置「系统规则图解」说明系统规则与玩法。当前版本 v2.6.4。
+把你的 Emby 媒体库登记成一座虚拟影视库：只记 ID 与元信息、不存文件，单向同步只增不减，再以标准 Emby 协议映射给 Vidora / SenPlayer / Infuse 等播放器。支持多服聚合、智能片单、观看历史、待观看/观看中、午夜剧场与 AV 独立空间隔离、MoviePilot 订阅中心、Trakt 同步、多用户三级权限、一级横版/二级竖版封面、虚拟 Emby 服看板，管理台内置「系统规则图解」说明系统规则与玩法。当前版本 v3.5.10。
 
 > 开源软件，GPL-3.0 许可（见 [LICENSE](LICENSE)）。全部功能可用，无激活、无试用期、无功能降级。
 
@@ -61,7 +61,7 @@ cd virtual-library
 docker compose up -d --build
 ```
 
-`docker-compose.yml` 里 `vl-app` / `vl-worker` 同时声明了 `image` 与 `build: ./backend`：`pull` 走预构建镜像，`--build` 用本地源码（`backend/Dockerfile`，python:3.12-slim 直建）构建并打上同一镜像名。改完源码重跑 `docker compose up -d --build` 即可。
+`docker-compose.yml` 里 `vl-app` / `vl-worker` 同时声明了 `image` 与 `build: ./backend`：`pull` 走预构建镜像，`--build` 用本地源码构建并打上同一镜像名。Vue 3 前端源码在 `frontend/`，改前端后先 `cd frontend && npm ci && npm run build`（产物写入 `backend/app/static/v3`），再 `docker compose up -d --build`。
 
 启动后浏览器打开 `http://<本机IP>:18097`，自动进入**首次配置向导**（九步）：
 
@@ -81,12 +81,12 @@ docker compose up -d --build
 
 ## 播放器挂载
 
-三种媒体库模式各一个 Emby 虚拟库地址，在播放器里各加一个服务器：
+三个独立空间各一个 Emby 虚拟库地址（常规 / 午夜 / AV 硬隔离，旧 /full 全库入口已取消），在播放器里各加一个服务器：
 
 | 模式 | 地址 |
 |---|---|
 | 常规（隐藏午夜） | `http://<本机IP>:18097/regular` |
-| 全库（含午夜） | `http://<本机IP>:18097/full` |
+| AV 独立空间 | `http://<本机IP>:18097/AV` |
 | 午夜剧场 | `http://<本机IP>:18097/midnight` |
 
 用户名默认 `owner`（向导里可改），密码默认留空（内网免密，可在向导或设置页设置）。
@@ -136,6 +136,16 @@ docker run --rm -v "$PWD:/src" -w /src/backend python:3.12-slim \
 - **播放器加不上服务器**：确认地址带模式后缀（/regular 等）、用户名与向导设置一致、防火墙放行端口。
 - **海报不显示**：多为 TMDB 未配置或出站网络不通，设置页补 TMDB Key 或代理后等下轮补全。
 - **改了 .env 不生效**：`docker compose up -d` 重建容器；数据库密码改动需与已有数据卷一致，勿随意改。
+
+## v3.5.10 更新要点
+
+- AV 收藏自动订阅：AV 作品收藏时库里没资源，自动加入 AVDB 订阅（已订不重复、取消收藏不连带取消，失败明确提示）；AV 评分（JavDB）全站显示与排序，订阅卡、看板双评分（公众/JavDB + 个人）并排。
+
+- 全新 VL 紫蓝渐变圆形 logo：侧边栏、登录页、favicon 与触摸图标统一换新，小尺寸裁切适配。
+- 三空间硬隔离定型：常规 `/regular`、午夜 `/midnight`、AV `/AV` 独立入口，旧 `/full` 全库混排取消；AV 看板只显示主映射媒体库。
+- Vidora 映射修复：一级主映射文件夹成员与详情恢复，墓碑作品不再计入文件夹计数；上游取流补 Emby UserId，播放流恢复。
+- 女优收藏卡等高：无作品展示时卡片高度与有作品时保持统一。
+- Vue 3 + TypeScript 管理台为默认前端，旧版单文件前端保留在 `/legacy`。
 
 ## 第三方组件
 

@@ -72,14 +72,18 @@ EMBY_USER_ID = "00000000000000000000000000000001"
 # v2.3.68 三个固定模式 Emby 地址：/regular 常规、/full 全库、/midnight 午夜。
 # 中间件按地址前缀写入请求级覆盖，播放器各加一个服即固定模式；旧地址无覆盖，
 # 继续跟随映射设置 midnight_mode。覆盖只影响本次请求，绝不落库。
-EMBY_MODE_SLUGS = {"living_room": "regular", "normal": "full", "midnight_only": "midnight"}
+EMBY_MODE_SLUGS = {
+    "living_room": "regular",
+    "normal": "full",
+    "midnight_only": "midnight",
+    "av_only": "av",
+}
 EMBY_SLUG_MODES = {v: k for k, v in EMBY_MODE_SLUGS.items()}
-# v2.5.56 中文地址后缀（哥哥定）：/常规 /全库 /午夜 为指南显示地址，
-# 英文 /regular /full /midnight 兼容保留，已挂载播放器不受影响。
-EMBY_SLUG_MODES.update({"常规": "living_room", "全库": "normal", "午夜": "midnight_only"})
-# v2.3.86 三模式映射调整独立：常规/全库/午夜各存一份映射编排
-MAPPING_MODES = ("normal", "living_room", "midnight_only")
-ADULT_MODE_TO_MAPPING = {"all": "normal", "exclude": "living_room", "only": "midnight_only"}
+# v2.5.56 中文地址后缀（哥哥定）：/常规 /全库 /午夜 /AV；英文 /regular /midnight /av 兼容保留。
+EMBY_SLUG_MODES.update({"常规": "living_room", "全库": "normal", "午夜": "midnight_only", "AV": "av_only"})
+# 三空间映射调整独立（保留 normal 仅用于旧数据兼容读写）
+MAPPING_MODES = ("normal", "living_room", "midnight_only", "av_only")
+ADULT_MODE_TO_MAPPING = {"all": "normal", "exclude": "living_room", "only": "midnight_only", "av": "av_only"}
 
 
 def mapping_mode_for_adult(adult_mode):
@@ -113,7 +117,7 @@ def get_emby_mode_override():
 # v2.6.4 播放地址必须带模式前缀：无前缀协议请求被中间件 410（旧地址停用），
 # PlaybackInfo/列表下发的 DirectStreamUrl 等相对地址不带前缀，Vidora 用绝对
 # 地址点播必挂。对外统一拼中文后缀（指南显示地址），英文兼容入站不变。
-EMBY_MODE_CN_SLUGS = {"living_room": "常规", "normal": "全库", "midnight_only": "午夜"}
+EMBY_MODE_CN_SLUGS = {"living_room": "常规", "normal": "全库", "midnight_only": "午夜", "av_only": "AV"}
 _EMBY_URL_ROOTS = ("/emby/", "/Videos/", "/Items/", "/Users/", "/System/",
                    "/Sessions/", "/Library/", "/Persons")
 _EMBY_PREFIXED = tuple(
@@ -658,18 +662,27 @@ def save_collections_order(session, order, hidden, mode=None) -> dict:
 
 
 def person_fav_scope(person) -> str:
-    """人物收藏隔离集：regular=常规 / midnight=午夜；存量无 scope 归常规（老板 2026-12-15 定）。"""
-    return "midnight" if str((person or {}).get("scope") or "").strip().lower() == "midnight" else "regular"
+    """人物收藏三空间隔离集：regular=常规 / midnight=午夜 / av=AV；存量无 scope 归常规。"""
+    sc = str((person or {}).get("scope") or "").strip().lower()
+    if sc == "av":
+        return "av"
+    if sc == "midnight":
+        return "midnight"
+    return "regular"
 
 
 def filter_favorite_persons(items, adult_mode=None) -> list:
-    """按三档模式过滤人物收藏：exclude=常规只见常规，only=午夜只见午夜，all/None=全库见全部。"""
+    """按三空间严格过滤人物收藏：av 只见 AV，exclude 只见常规，only 只见午夜，all 见常规+午夜（绝不混 AV）；None 返回全量（写入路径用）。"""
+    if adult_mode is None:
+        return list(items)
     mode = str(adult_mode or "all").strip().lower()
+    if mode == "av":
+        return [p for p in items if person_fav_scope(p) == "av"]
     if mode == "exclude":
         return [p for p in items if person_fav_scope(p) == "regular"]
     if mode == "only":
         return [p for p in items if person_fav_scope(p) == "midnight"]
-    return list(items)
+    return [p for p in items if person_fav_scope(p) != "av"]
 
 
 def get_favorite_persons(session, adult_mode=None) -> list:

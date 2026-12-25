@@ -4,10 +4,17 @@ ARG HTTPS_PROXY
 ENV HTTP_PROXY=$HTTP_PROXY HTTPS_PROXY=$HTTPS_PROXY PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY requirements.txt requirements.lock ./
-RUN pip install --no-cache-dir -r requirements.lock
+RUN pip install --no-cache-dir -r requirements.lock \
+ && apt-get update && apt-get install -y --no-install-recommends fonts-noto-cjk \
+ && rm -rf /var/lib/apt/lists/*
 ENV HTTP_PROXY= HTTPS_PROXY=
+COPY alembic.ini ./alembic.ini
+COPY alembic ./alembic
 COPY app ./app
 COPY check_frontend.py ./check_frontend.py
+# 二进制品牌资产以 base64 文本随源码分发，构建时还原
+RUN python -c "import base64,pathlib; [pathlib.Path(str(f)[:-4]).write_bytes(base64.b64decode(f.read_text())) for f in pathlib.Path('app/static').rglob('*.b64')]" \
+ && find app/static -name '*.b64' -delete
 RUN python check_frontend.py app/static/index.html
 EXPOSE 8000
 # v2.5.47 统一健康检查（worker 同镜像无 HTTP，compose 侧禁用其 healthcheck）

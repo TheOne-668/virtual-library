@@ -18,6 +18,7 @@ from ...db.session import Session, get_favorite_persons, person_fav_scope, save_
 from ...models.schema import Work, utcnow
 from ...services.perf_cache import get_alive_works_snapshot, invalidate_response_keys
 from ...services.tmdb_enricher import get_tmdb_api_key
+from ...services.watch_queue import favorite_intent_of
 from ._works_query import _alive_works_list, _filter_works_adult_mode
 
 router = APIRouter()
@@ -62,6 +63,32 @@ def get_person_avatar(path: str = Query(default="")):
     raise HTTPException(status_code=404, detail="avatar not found")
 
 
+@router.get("/persons/av-avatar", dependencies=[Depends(require_api_auth)])
+def get_av_person_avatar(name: str = Query(default="")):
+    """AV 独立域女优头像代理（强制 AV 空间权限 + AVDB Gfriends 代理 + POSTER_DIR/av 本地持久化）。"""
+    from ...core.security import enforce_web_space_access
+
+    enforce_web_space_access("av")
+    nm = str(name or "").strip()
+    if not nm or len(nm) > 64:
+        raise HTTPException(status_code=400, detail="invalid actor name")
+    cache_dir = config.POSTER_DIR / "av"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    fp = cache_dir / f"person_{hashlib.md5(nm.lower().encode('utf-8')).hexdigest()}.jpg"
+    if fp.is_file() and fp.stat().st_size > 200:
+        return Response(content=fp.read_bytes(), media_type="image/jpeg", headers={"Cache-Control": "private, max-age=604800"})
+    try:
+        from ...adapters.av_metadata import search_av_actor_avatar_bytes
+        with Session() as s:
+            got = search_av_actor_avatar_bytes(s, nm)
+        if got and got[0] and len(got[0]) > 200:
+            fp.write_bytes(got[0])
+            return Response(content=got[0], media_type=got[1] or "image/jpeg", headers={"Cache-Control": "private, max-age=604800"})
+    except Exception:
+        pass
+    raise HTTPException(status_code=404, detail="avatar not found")
+
+
 @router.get("/persons/search", dependencies=[Depends(require_api_auth)])
 def search_persons(q: str = Query(default=""), adult_mode: str = Query(default="exclude")):
     """搜索演员/导演候选列表（融合 TMDB 真人头像与代表作 + 本地库内参演作品数），确认后再收藏。"""
@@ -91,6 +118,50 @@ def search_persons(q: str = Query(default=""), adult_mode: str = Query(default="
 
     items: List[Dict[str, Any]] = []
     seen_names = set()
+    kw_low = kw.lower()
+
+    # V3.4.3 建议 B：AV 独立域优先从本地 AV 账本女优 + 主播/创作者联想，不请求 TMDB
+    if str(adult_mode or "").strip().lower() == "av":
+        from sqlalchemy import select
+        from ...models.schema import AvWorkMeta
+        with Session() as s:
+            av_rows = s.execute(
+                select(AvWorkMeta, Work)
+                .join(Work, Work.work_id == AvWorkMeta.work_id)
+                .where(Work.classification_state == "av", Work.merged_into_work_id.is_(None))
+            ).all()
+        av_people: Dict[str, tuple[str, List[Work]]] = {}
+        for am, w in av_rows:
+            for act in (am.actresses or []):
+                anm = str(act or "").strip()
+                if anm and kw_low in anm.lower():
+                    av_people.setdefault(anm, ("女优", []))[1].append(w)
+            cg = str(am.creator_group or "").strip()
+            if cg and kw_low in cg.lower():
+                av_people.setdefault(cg, ("主播/创作者", []))[1].append(w)
+            for p in (w.meta_json or {}).get("people") or []:
+                if isinstance(p, dict):
+                    pnm = str(p.get("Name") or "").strip()
+                    if pnm and kw_low in pnm.lower():
+                        av_people.setdefault(pnm, ("女优", []))[1].append(w)
+        for pnm, (role_lbl, wlist) in sorted(av_people.items(), key=lambda kv: -len(kv[1][1]))[:12]:
+            seen_names.add(pnm.lower())
+            items.append({
+                "tmdb_person_id": None,
+                "name": pnm,
+                "original_name": "",
+                "role": role_lbl,
+                "avatar_path": "",
+                "avatar_url": f"/emby/Items/{wlist[0].work_id.hex}/Images/Primary?raw=1" if wlist else "",
+                "known_for": [w.canonical_title for w in wlist[:4]],
+                "local_work_count": len(wlist),
+                "local_samples": [w.canonical_title for w in wlist[:4]],
+                "popularity": 0,
+                "already_fav": pnm.lower() in fav_names,
+                "source": "av_local",
+            })
+        return {"query": kw, "items": items[:10]}
+
     if api_key:
         try:
             with httpx.Client(timeout=12.0, follow_redirects=True) as client:
@@ -164,17 +235,30 @@ def search_persons(q: str = Query(default=""), adult_mode: str = Query(default="
 
 
 @router.get("/persons/favorites", dependencies=[Depends(require_api_auth)])
-def list_favorite_persons(adult_mode: str = Query(default="all")):
+def list_favorite_persons(adult_mode: str = Query(default=""), scope: str = Query(default="")):
     """列出已收藏人物（演员/导演），并实时聚合库内参演作品数与真人/代表作头像。
 
-    三档隔离：常规只见常规人物、午夜只见午夜人物、全库见全部。
-    v2.5.7：作品数按人物全部作品计（含未入库意向、不按大类过滤），
-    与「查看全部作品」列表同口径。
+    三档隔离：常规只见常规人物、午夜只见午夜人物、AV 只见 AV 人物。
     """
-    amode = str(adult_mode or "all").strip().lower()
-    live_works, _by_id, _dead = get_alive_works_snapshot()
+    from ...core.security import enforce_web_space_access
+
+    _scope_map = {"regular": "exclude", "midnight": "only", "av": "av"}
+    amode = str(adult_mode or _scope_map.get(str(scope or "").strip().lower(), "") or "all").strip().lower()
+    enforce_web_space_access(amode)
+    live_works_all, _by_id, _dead = get_alive_works_snapshot()
+    live_works = _filter_works_adult_mode(live_works_all, amode) if amode == "av" else [
+        w for w in live_works_all if getattr(w, "classification_state", "") != "av" and getattr(w, "primary_category", "") != "AV"
+    ]
+    av_meta_map = {}
     with Session() as s:
         favs = get_favorite_persons(s, amode)
+        if amode == "av" and live_works:
+            from sqlalchemy import select as _sel
+            from ...models.schema import AvWorkMeta as _AvM
+            av_meta_map = {
+                r.work_id: r
+                for r in s.scalars(_sel(_AvM).where(_AvM.work_id.in_([w.work_id for w in live_works]))).all()
+            }
     out = []
     for p in favs:
         name = str(p.get("name") or "").strip()
@@ -184,13 +268,25 @@ def list_favorite_persons(adult_mode: str = Query(default="all")):
         matched = []
         for w in live_works:
             ppl = (w.meta_json or {}).get("people") or []
-            # 只按演职员名单精确姓名匹配，与人物页同口径（简介子串会误命中）
             hit = any(isinstance(x, dict) and nl == str(x.get("Name") or "").strip().lower() for x in ppl)
+            if not hit and amode == "av":
+                am = av_meta_map.get(w.work_id)
+                if am is not None:
+                    hit = any(nl == str(a or "").strip().lower() for a in (am.actresses or [])) or (
+                        bool(am.creator_group) and nl == str(am.creator_group).strip().lower()
+                    )
+                if not hit:
+                    av_ppl = (w.meta_json or {}).get("av_people") or []
+                    hit = any(isinstance(x, dict) and nl == str(x.get("name") or "").strip().lower() for x in av_ppl)
             if hit:
                 matched.append(w)
         matched.sort(key=lambda w: (w.rating or 0, w.year or 0), reverse=True)
         ap = str(p.get("avatar_path") or "").strip()
-        ava_url = f"/api/v1/persons/avatar?path={urllib.parse.quote(ap)}" if ap else (f"/emby/Items/{matched[0].work_id.hex}/Images/Primary?raw=1" if matched else "")
+        if amode == "av":
+            ava_url = f"/api/v1/persons/av-avatar?name={urllib.parse.quote(name)}" if name else (f"/AV/emby/Items/{matched[0].work_id.hex}/Images/Primary?raw=1" if matched else "")
+        else:
+            _pref = "/midnight" if amode == "only" else "/regular"
+            ava_url = f"/api/v1/persons/avatar?path={urllib.parse.quote(ap)}" if ap else (f"{_pref}/emby/Items/{matched[0].work_id.hex}/Images/Primary?raw=1" if matched else "")
         out.append(
             {
                 "person_id": str(p.get("person_id") or _person_det_id(name)),
@@ -215,7 +311,8 @@ def add_favorite_person(body: FavoritePersonReq):
     name = body.name.strip()
     if not name:
         raise HTTPException(status_code=400, detail="请输入人物姓名")
-    scope = "midnight" if str(body.scope or "").strip().lower() == "midnight" else "regular"
+    raw_sc = str(body.scope or "").strip().lower()
+    scope = raw_sc if raw_sc in ("regular", "midnight", "av") else "regular"
     with Session() as s:
         favs = get_favorite_persons(s)
         ex = next((p for p in favs if str(p.get("name") or "").strip().lower() == name.lower()
@@ -306,13 +403,27 @@ def _resolve_fav_person(session, name: str, adult_mode: str):
              if str(p.get("name") or "").strip().lower() == nl]
     if not cands:
         return None
-    want_scope = {"exclude": "regular", "only": "midnight"}.get(adult_mode)
+    want_scope = {"exclude": "regular", "only": "midnight", "av": "av"}.get(adult_mode)
     if want_scope:
         for p in cands:
             if person_fav_scope(p) == want_scope:
                 return p
     return cands[0]
 
+
+
+def _pw_badge_fields(work, wq):
+    """人物墙角标字段与全局 PosterCard 同口径。"""
+    info = (wq or {}).get(work.work_id) or {}
+    return {
+        "favorite_intent": favorite_intent_of(work),
+        "personal_rating": work.personal_rating,
+        "rewatch_worthy": bool(work.rewatch_worthy),
+        "rewatch_count": int(work.rewatch_count or 0),
+        "is_pinned": bool(work.is_pinned),
+        "progress_pct": info.get("progress_pct"),
+        "in_library": work.asset_status == "owned",
+    }
 
 @router.get("/persons/works", dependencies=[Depends(require_api_auth)])
 def person_all_works(name: str = Query(default=""),
@@ -321,22 +432,34 @@ def person_all_works(name: str = Query(default=""),
 
     每条标 state：owned=已入库 / intent=库内意向 / outside=库外；
     TMDB 拉不到时退回库内列表并标 tmdb_ok=false，不假报全部。"""
-    from ...services.classifier import is_midnight_visible, is_regular_visible
+    from ...services.classifier import is_av_visible, is_midnight_visible, is_regular_visible
     from ...services.person_favorite_sync import _collect_entries, resolve_person_tmdb_id
     from ...services.tmdb_enricher import _tmdb_get
+    from ...services.watch_queue import compute_watch_queue
 
     person_name = str(name or "").strip()
     if not person_name:
         raise HTTPException(status_code=400, detail="请输入人物姓名")
     amode = str(adult_mode or "exclude").strip().lower()
-    if amode not in ("exclude", "only", "all"):
+    if amode not in ("exclude", "only", "all", "av"):
         amode = "exclude"
+    if amode == "av":
+        from ...adapters.av_metadata.provider import get_av_person_all_works
+        from ...core.security import enforce_web_space_access
+
+        enforce_web_space_access("av")
+        with Session() as s:
+            return get_av_person_all_works(s, person_name)
     live_works, _by_id, _dead = get_alive_works_snapshot()
     with Session() as s:
         api_key = get_tmdb_api_key(s)
         fav = _resolve_fav_person(s, person_name, amode)
+        try:
+            _wq = compute_watch_queue(s, adult_mode="all")
+        except Exception:
+            _wq = {}
     scope = person_fav_scope(fav) if fav else (
-        "midnight" if amode == "only" else "regular")
+        "av" if amode == "av" else ("midnight" if amode == "only" else "regular"))
     pid = (fav or {}).get("tmdb_person_id")
 
     # VL 库内：TMDB ID 索引 + people 精确姓名匹配
@@ -352,7 +475,7 @@ def person_all_works(name: str = Query(default=""),
 
     entries = []
     tmdb_ok = False
-    if api_key:
+    if api_key and amode != "av":
         try:
             with httpx.Client(timeout=20.0,
                               headers={"Accept": "application/json"}) as cli:
@@ -373,6 +496,10 @@ def person_all_works(name: str = Query(default=""),
     seen_keys = set()
 
     def _mode_keep(work, adult_flag: bool) -> bool:
+        if amode == "av":
+            return work is not None and is_av_visible(work)
+        if work is not None and is_av_visible(work):
+            return False
         if amode == "all":
             return True
         if amode == "exclude":
@@ -410,6 +537,8 @@ def person_all_works(name: str = Query(default=""),
                 "roles": [r[0] for r in e["roles"]],
                 "poster_url": f"/emby/Items/{work.work_id.hex}/Images/Primary?raw=1",
                 "poster_path": poster,
+                "overview": (work.overview or str(item.get("overview") or ""))[:140],
+                **_pw_badge_fields(work, _wq),
             })
         else:
             items.append({
@@ -419,6 +548,7 @@ def person_all_works(name: str = Query(default=""),
                 "rating": (round(float(item["vote_average"]), 1)
                            if item.get("vote_average") else None),
                 "adult": adult_flag, "roles": [r[0] for r in e["roles"]],
+                "overview": str(item.get("overview") or "")[:140],
                 "poster_url": (f"/api/v1/persons/avatar?path="
                                f"{urllib.parse.quote(poster)}" if poster else ""),
                 "poster_path": poster,
@@ -439,6 +569,8 @@ def person_all_works(name: str = Query(default=""),
             "is_favorite": bool(w.is_favorite), "watch_bucket": (_wq.get(w.work_id) or {}).get("bucket", ""), "is_played": bool(w.is_played), "is_finished": bool((_wq.get(w.work_id) or {}).get("is_finished")),
             "rating": w.rating,
             "adult": adult_flag, "roles": [],
+            "overview": (w.overview or "")[:140],
+            **_pw_badge_fields(w, _wq),
             "poster_url": f"/emby/Items/{w.work_id.hex}/Images/Primary?raw=1",
             "poster_path": "",
         })
@@ -454,6 +586,22 @@ def person_all_works(name: str = Query(default=""),
     return {"name": person_name, "scope": scope, "adult_mode": amode,
             "tmdb_person_id": pid, "tmdb_ok": tmdb_ok,
             "counts": counts, "items": items}
+
+
+@router.get("/persons/avdb-image")
+def avdb_cover_proxy_route(url: str = Query(default=""), number: str = Query(default="")):
+    """V3.5.2 AV 独立域图片代理：拉取本机 AVDB / JavDB 封面图（严格校验 AV 空间权限）。"""
+    from fastapi.responses import Response as _Resp
+
+    from ...adapters.av_metadata.provider import fetch_avdb_cover_proxy_bytes
+    from ...core.security import enforce_web_space_access
+
+    enforce_web_space_access("av")
+    with Session() as s:
+        got = fetch_avdb_cover_proxy_bytes(s, url, number=number)
+    if not got:
+        raise HTTPException(status_code=404, detail="image not found")
+    return _Resp(content=got[0], media_type=got[1], headers={"Cache-Control": "private, no-store"})
 
 
 @router.post("/persons/works/want", dependencies=[Depends(require_api_auth)])

@@ -29,7 +29,7 @@ from sqlalchemy import asc, desc, func, or_, select, text
 from ...connectors.emby import EmbyConnector
 from ...connectors.trakt import TraktConnector
 from ...core import config
-from ...core.security import extract_emby_token, is_trusted_request, require_admin, require_api_auth
+from ...core.security import enforce_web_space_access, extract_emby_token, is_trusted_request, require_admin, require_api_auth
 from ...db.session import (
     COLLECTION_ASSIGNMENT_LABELS,
     DEFAULT_DISPLAY_MODES,
@@ -101,7 +101,7 @@ from ...services.classifier import (
     work_matches_decade,
     work_region_code,
 )
-from ...services.stream_resolver import local_resource_display_name
+from ...services.stream_resolver import filter_exposed_resources, local_resource_display_name
 from ...services.custom_covers import custom_cover_tag as _custom_cover_tag
 from ...services.custom_covers import load_custom_cover as _load_custom_cover
 from ...services.cover_generator import (
@@ -373,6 +373,9 @@ class EmbySourceCreateReq(BaseModel):
     username: str
     password: str = ""
     mode: str = "provider_only"  # provider_only | full（旧 favorites_* 兼容映射供源池，v2.5.37 下线仅拉收藏）
+    role: Optional[str] = None  # V3.1.2: owned_media (基本盘) | provider_stream (供源池)
+    default_sync_domain: Optional[str] = None  # V3.1.2: film (常规/午夜) | av (AV 独立域)
+    set_as_default_base: bool = False
     provider_enabled: Optional[bool] = None
     lines: List[ProviderLineItem] = Field(default_factory=list)
 
@@ -600,6 +603,7 @@ class UserCreateReq(BaseModel):
     password: str = ""
     display_name: str = ""
     role: str = "user"
+    spaces: Optional[List[str]] = None
 
 
 class UserUpdateReq(BaseModel):
@@ -649,13 +653,23 @@ def auth_logout(request: Request):
 @router.get("/auth/me")
 def auth_me(request: Request):
     """后台登录页口径（老板定）：超级管理员设了密码，内网也输密码；
-    没设密码，内网自动进入。未登录时只回登录所需最小信息，不回用户数据。"""
+    没设密码，内网自动进入。已登录时附带 allowed_spaces（按 user_mode_grants 决定前端可见空间与模块）。"""
+    from ...core.security import get_user_allowed_spaces
+
     u = _users.current_user()
     source = request.scope.get("vl_auth_source")
     trusted_network = bool(request.scope.get("vl_trusted"))
     trusted_super_available = bool(request.scope.get("vl_trusted_super_available"))
     explicit_session = source in ("session", "api_token")
-    return {"ok": u is not None, "user": u, "auth_source": source,
+    allowed_spaces: list[str] = []
+    if u is not None:
+        with Session() as s:
+            allowed_spaces = get_user_allowed_spaces(s, u.get("user_id"), str(u.get("role") or "user"))
+            s.commit()
+    is_admin = bool(u and u.get("role") in ("super_admin", "admin"))
+    return {"ok": u is not None, "version": config.VERSION, "user": u, "auth_source": source,
+            "allowed_spaces": allowed_spaces,
+            "is_admin": is_admin,
             "explicit_session": explicit_session,
             "trusted_network": trusted_network,
             "trusted_super_available": trusted_super_available,
@@ -666,11 +680,59 @@ def auth_me(request: Request):
 
 @router.get("/users", dependencies=[Depends(require_admin)])
 def list_users():
+    from ...core.security import get_user_allowed_spaces
+
     with Session() as s:
         _users.ensure_admin(s)
         s.commit()
         rows = s.scalars(select(VlUser).order_by(VlUser.created_at)).all()
-        return {"ok": True, "users": [_users.user_public(u) for u in rows]}
+        out = []
+        for u in rows:
+            pub = _users.user_public(u)
+            pub["allowed_spaces"] = get_user_allowed_spaces(s, u.user_id, u.role)
+            out.append(pub)
+        return {"ok": True, "users": out}
+
+
+class UserSpaceGrantsIn(BaseModel):
+    spaces: List[str] = Field(default_factory=lambda: ["regular"])
+
+
+@router.post("/users/{user_id}/grants", dependencies=[Depends(require_admin)])
+def update_user_space_grants(user_id: str, body: UserSpaceGrantsIn):
+    """V3.2 设置指定账号可访问的空间集合（regular / midnight / av），撤销空间即时踢出旧会话。"""
+    from ...domain.types import Space
+    from ...infra.auth_store import grant_user_mode, revoke_user_mode
+
+    try:
+        uid = uuid.UUID(user_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="bad user_id") from exc
+
+    want: set[Space] = set()
+    for raw in body.spaces or []:
+        try:
+            want.add(Space(str(raw).strip().lower()))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"非法空间: {raw}") from exc
+
+    with Session() as s:
+        u = s.get(VlUser, uid)
+        if not u:
+            raise HTTPException(status_code=404, detail="user not found")
+        if u.role == "super_admin":
+            want.add(Space.REGULAR)  # 超级管理员不可取消常规空间
+        for sp in (Space.REGULAR, Space.MIDNIGHT, Space.AV):
+            if sp in want:
+                grant_user_mode(s, uid, sp)
+            else:
+                revoke_user_mode(s, uid, sp)
+        s.commit()
+        return {
+            "ok": True,
+            "user_id": str(uid),
+            "allowed_spaces": [sp.value for sp in (Space.REGULAR, Space.MIDNIGHT, Space.AV) if sp in want],
+        }
 
 
 @router.post("/users", dependencies=[Depends(require_admin)])
@@ -691,8 +753,26 @@ def create_user(body: UserCreateReq):
                    password_hash=_users.hash_password(body.password) if body.password else "",
                    role=body.role, enabled=True)
         s.add(u)
+        s.flush()
+        # V3.2：新建用户自动授予默认常规空间（或按传入 spaces 授权），避免零权限死锁
+        from ...domain.types import Space
+        from ...infra.auth_store import grant_user_mode
+        init_spaces: list[Space] = []
+        for raw_sp in (body.spaces if body.spaces is not None else ["regular"]):
+            try:
+                sp_enum = Space(str(raw_sp).strip().lower())
+                if sp_enum not in init_spaces:
+                    init_spaces.append(sp_enum)
+            except ValueError:
+                pass
+        if not init_spaces:
+            init_spaces = [Space.REGULAR]
+        for sp_enum in init_spaces:
+            grant_user_mode(s, u.user_id, sp_enum)
         s.commit()
-        return {"ok": True, "user": _users.user_public(u)}
+        pub = _users.user_public(u)
+        pub["allowed_spaces"] = [sp.value for sp in init_spaces]
+        return {"ok": True, "user": pub}
 
 
 @router.patch("/users/{user_id}", dependencies=[Depends(require_admin)])
@@ -890,20 +970,29 @@ def _mode_work_conds(amode):
 
     旧实现把近 4749 个 UUID 以 ANY 数组传 PG，每次 dashboard 重算
     序列化数组占约 150ms；改 JOIN works 按谓词过滤，计数口径不变。"""
-    from sqlalchemy import exists as _exists
+    from sqlalchemy import exists as _exists, or_ as _or
     conds = [Work.merged_into_work_id.is_(None),
              ~_exists(select(Tombstone.tombstone_id).where(
                  Tombstone.work_id == Work.work_id,
                  Tombstone.active.is_(True), Tombstone.scope == "work"))]
-    if amode == "only":
-        from sqlalchemy import or_ as _or
+    if amode == "av":
+        conds.append(_or(Work.classification_state == "av",
+                         Work.primary_category == "AV"))
+    elif amode == "only":
+        conds.append(Work.classification_state != "av")
+        conds.append(Work.primary_category != "AV")
         conds.append(_or(Work.classification_state == "midnight",
                          Work.primary_category == "午夜剧场"))
     elif amode == "exclude":
-        # v2.5.77 pending 低置信不进常规（全库可见）
+        # v2.5.77 pending 低置信不进常规（全库可见）；V3 AV 绝不进常规
+        conds.append(Work.classification_state != "av")
+        conds.append(Work.primary_category != "AV")
         conds.append(Work.primary_category != "午夜剧场")
         conds.append(Work.classification_state != "midnight")
         conds.append(Work.review_status != "pending")
+    else:
+        conds.append(Work.classification_state != "av")
+        conds.append(Work.primary_category != "AV")
     return conds
 
 
@@ -919,15 +1008,39 @@ def _home_board_payload(amode, all_mode_works, top_categories, wq_infos, session
     by_id = {w.work_id: w for w in all_mode_works}
     mode_wids = set(by_id)
 
+    cover_prefix = {"exclude": "regular", "all": "full", "only": "midnight", "av": "AV"}.get(amode, "regular")
+    cover_mode = {"exclude": "living_room", "all": "normal", "only": "midnight_only", "av": "av_only"}.get(amode, "living_room")
+
     def _poster(w):
-        return f"/emby/Items/{w.work_id.hex}/Images/Primary?raw=1"
+        return f"/{cover_prefix}/emby/Items/{w.work_id.hex}/Images/Primary?raw=1"
+
+    _sub_wids_hb: set = set()
+    _av_sub_codes_hb: set = set()
+    try:
+        if amode == "av":
+            from ...services.avdb_sync import get_cached_avdb_subscriptions as _get_avdb_hb
+            for _ai in (_get_avdb_hb(session).get("items") or []):
+                if not _ai.get("completed") and _ai.get("number"):
+                    _av_sub_codes_hb.add(str(_ai.get("number")).strip().upper())
+        else:
+            _sub_wids_hb = set(session.scalars(
+                select(SubscriptionIntent.work_id).where(
+                    SubscriptionIntent.status != "ended",
+                    SubscriptionIntent.work_id.is_not(None),
+                )
+            ).all())
+    except Exception:
+        pass
 
     def _work_card(w, extra=None):
+        _is_sub = (w.work_id in _sub_wids_hb)
         d = {
             "work_id": str(w.work_id), "title": w.canonical_title, "year": w.year,
             "rating": w.rating, "media_type": w.media_type,
             "category": w.primary_category, "poster_url": _poster(w),
+            "overview": (w.overview or "")[:140],
             "is_favorite": bool(w.is_favorite), "favorite_intent": favorite_intent_of(w),
+            "is_subscribed": _is_sub,
             "personal_rating": w.personal_rating, "is_played": bool(w.is_played),
             "is_finished": bool((wq_infos.get(w.work_id) or {}).get("is_finished")),
             "episode_count": w.episode_count,
@@ -960,10 +1073,16 @@ def _home_board_payload(amode, all_mode_works, top_categories, wq_infos, session
     entries = []
     for e in entries_all:
         cat = str(e.get("category") or "")
-        if amode == "only" and cat != "午夜剧场":
-            continue
-        if amode == "exclude" and cat == "午夜剧场":
-            continue
+        if amode == "av":
+            if cat != "AV":
+                continue
+        else:
+            if cat == "AV":
+                continue
+            if amode == "only" and cat != "午夜剧场":
+                continue
+            if amode == "exclude" and cat == "午夜剧场":
+                continue
         entries.append(e)
 
     def _plays(e):
@@ -1020,26 +1139,77 @@ def _home_board_payload(amode, all_mode_works, top_categories, wq_infos, session
 
     # 我的媒体库：一级媒体库宽版封面（自生成一键样式 / 手动上传优先），点击进对应大类
     libraries = []
-    cover_prefix = {"exclude": "regular", "all": "full", "only": "midnight"}.get(amode, "full")
-    cover_mode = {"exclude": "living_room", "all": "normal", "only": "midnight_only"}.get(amode, "normal")
     cover_style = load_cover_style_settings(session).get("primary", "arch")
-    for tc in top_categories:
-        name = tc.get("name") or ""
-        count = int(tc.get("count") or 0)
-        if name == "午夜剧场":
-            cover_id = f"cat_{STANDARD_CATEGORIES.index(name):02d}"
-        elif name in PRIMARY_TOP_GROUPS:
-            cover_id = f"top_{PRIMARY_TOP_GROUPS.index(name):02d}"
-        else:
-            continue
-        custom_tag = _custom_cover_tag(_users.cover_scope(cover_mode), cover_id, "Backdrop", level="primary")
-        cover_version = custom_tag or f"{cover_style}-{count}"
-        libraries.append({
-            "name": name, "count": count, "cover_id": cover_id,
-            "poster_url": f"/{cover_prefix}/emby/Items/{cover_id}/Images/Backdrop?level=primary&v={cover_version}",
-            "has_custom": bool(custom_tag),
-            "cover_source": "custom" if custom_tag else "generated",
-        })
+    if amode == "av":
+        # v3.5.9：AV 看板「我的媒体库」只显示主映射媒体库（一级大类 +
+        # 已升主映射的二级），不显示未升主的二级分类；顺序/显隐/改名
+        # 与播放器 Views 主映射同口径。
+        from ...domain.av.classifier import AV_CATEGORY_TREE, AV_VIRTUAL_LIBRARIES
+        from ...db.session import get_emby_views_settings as _gevs_av
+        from ...db.session import mapping_display_name as _mdn_av
+        from ...infra.av_store import count_av_categories
+        _vcfg_av = _gevs_av(session, mode="av_only")
+        _hidden_av = set(_vcfg_av.get("hidden") or [])
+        _order_av = {n: i for i, n in enumerate(_vcfg_av.get("order") or [])}
+        _promoted_av = [str(x) for x in (_vcfg_av.get("promoted_boxsets") or [])]
+        _want_av = [g for g, _kids in AV_CATEGORY_TREE]
+        for _pid in _promoted_av:
+            if _pid.startswith("av_cat_"):
+                try:
+                    _want_av.append(AV_VIRTUAL_LIBRARIES[int(_pid[len("av_cat_"):])])
+                except Exception:
+                    pass
+        _lib_counts = count_av_categories(session, _want_av)
+        _av_libs = []
+        for idx, (gname, _kids) in enumerate(AV_CATEGORY_TREE):
+            cnt = int(_lib_counts.get(gname) or 0)
+            cover_id = f"av_grp_{idx:02d}"
+            if cnt <= 0 or gname in _hidden_av or cover_id in _hidden_av:
+                continue
+            _av_libs.append((_order_av.get(gname, 20 + idx), gname, cnt, cover_id, gname))
+        for _pid in _promoted_av:
+            if not _pid.startswith("av_cat_") or _pid in _hidden_av:
+                continue
+            try:
+                _cidx = int(_pid[len("av_cat_"):])
+                _cname = AV_VIRTUAL_LIBRARIES[_cidx]
+            except Exception:
+                continue
+            cnt = int(_lib_counts.get(_cname) or 0)
+            if cnt <= 0:
+                continue
+            _parent = next((g for g, kids in AV_CATEGORY_TREE if _cname in kids), "")
+            _rank = _order_av.get(_pid, _order_av.get(_parent, 20) + 0.5)
+            _av_libs.append((_rank, _cname, cnt, _pid, _pid))
+        _av_libs.sort(key=lambda x: x[0])
+        for _rank, vname, cnt, cover_id, _rename_key in _av_libs:
+            custom_tag = _custom_cover_tag(_users.cover_scope(cover_mode), cover_id, "Backdrop", level="primary")
+            cover_version = custom_tag or f"{cover_style}-{cnt}"
+            libraries.append({
+                "name": _mdn_av(_vcfg_av, _rename_key, vname), "category": vname,
+                "count": cnt, "cover_id": cover_id,
+                "poster_url": f"/AV/emby/Items/{cover_id}/Images/Backdrop?level=primary&v={cover_version}",
+                "has_custom": bool(custom_tag),
+                "cover_source": "custom" if custom_tag else "generated",
+            })
+    else:
+        for tc in top_categories:
+            name = tc.get("name") or ""
+            count = int(tc.get("count") or 0)
+            if name == "午夜剧场":
+                cover_id = f"cat_{STANDARD_CATEGORIES.index(name):02d}"
+            elif name in PRIMARY_TOP_GROUPS:
+                cover_id = f"top_{PRIMARY_TOP_GROUPS.index(name):02d}"
+            else:
+                continue
+            custom_tag = _custom_cover_tag(_users.cover_scope(cover_mode), cover_id, "Backdrop", level="primary")
+            cover_version = custom_tag or f"{cover_style}-{count}"
+            libraries.append({
+                "name": name, "count": count, "cover_id": cover_id,
+                "poster_url": f"/{cover_prefix}/emby/Items/{cover_id}/Images/Backdrop?level=primary&v={cover_version}",
+                "has_custom": bool(custom_tag),
+                "cover_source": "custom" if custom_tag else "generated",
+            })
 
     # 最近入库：资源真实入库时间（emby_date_created 优先）每部取最新
     recent = []
@@ -1077,23 +1247,61 @@ def _home_board_payload(amode, all_mode_works, top_categories, wq_infos, session
             "last_played_at": info.get("last_played_at"), "watch_bucket": "watching",
         }))
 
-    # v2.5.50 看板说明括号写基本盘服名，无基本盘服写「基本盘」
+    # v3.4.8 按当前空间分流基本盘服名与口径说明（AV 独立域绝不显示影视基本盘或 Trakt）
     try:
-        _base_src = session.scalar(select(Source).where(
-            Source.kind == "emby").order_by(Source.created_at))
+        target_domain = "av" if amode == "av" else "film"
+        _cand_sources = session.scalars(
+            select(Source).where(
+                Source.kind == "emby",
+                Source.default_sync_domain == target_domain,
+                Source.role == "owned_media",
+                Source.enabled.is_(True),
+            ).order_by(desc(Source.is_default_base), Source.created_at)
+        ).all()
+        _base_src = _cand_sources[0] if _cand_sources else None
+        if _base_src is None and amode != "av":
+            _base_src = session.scalar(select(Source).where(Source.kind == "emby").order_by(Source.created_at))
         _base_name = display_source_name(_base_src) if _base_src else ""
     except Exception:
         _base_name = ""
-    mode_label = {"exclude": "常规模式", "all": "全库模式", "only": "午夜模式"}.get(amode, amode)
+    mode_label = {"exclude": "常规模式", "all": "全库模式", "only": "午夜模式", "av": "AV 模式"}.get(amode, amode)
+    if amode == "av":
+        board_note = (
+            "作品主数只数 AV 独立基本盘已入库【"
+            + (_base_name or "AV 基本盘")
+            + "】，与常规/午夜物理隔离；观看历史仅统计 AV 域 Emby 与本地事件（绝不接入 Trakt）。"
+        )
+        av_zh_sub_cnt = 0
+        av_actress_set: set = set()
+        try:
+            from ...models.schema import AvWorkMeta
+            # v3.5.7 只查两列（此前全字段 ORM 加载 1306 行含大 JSON）
+            for _has_zh, _actresses in session.execute(
+                select(AvWorkMeta.has_zh_sub, AvWorkMeta.actresses)
+                .where(AvWorkMeta.work_id.in_(mode_wids))).all() if mode_wids else []:
+                if _has_zh:
+                    av_zh_sub_cnt += 1
+                for _act in (_actresses or []):
+                    _ac = str(_act or "").strip()
+                    if _ac:
+                        av_actress_set.add(_ac)
+        except Exception:
+            pass
+    else:
+        board_note = (
+            "电影/剧集/总集数主数只数已入库【"
+            + (_base_name or "基本盘")
+            + "】，意向作品单列；观看历史为融合口径（Trakt + Emby + 本地事件）。"
+        )
+        av_zh_sub_cnt = 0
+        av_actress_set = set()
     return {
         "scope": "virtual",
         "scope_label": "虚拟服口径",
         "mode": amode,
         "mode_label": mode_label,
         "date": today.isoformat(),
-        "note": ("电影/剧集/总集数主数只数已入库【"
-                 + (_base_name or "基本盘")
-                 + "】，意向作品单列；观看历史为融合口径（Trakt + Emby + 本地事件）。"),
+        "note": board_note,
         "overview": {
             # v2.5.44：KPI 主数=已入库 owned，意向 intent 单列，总数保留 *_total
             "movies": sum(1 for w in all_mode_works if w.media_type == "movie" and w.asset_status == "owned"),
@@ -1105,6 +1313,10 @@ def _home_board_payload(amode, all_mode_works, top_categories, wq_infos, session
             "episodes": episodes_owned,
             "episodes_intent": episodes_intent,
             "episodes_total": episodes_total,
+            "av_owned": sum(1 for w in all_mode_works if w.asset_status == "owned"),
+            "av_intent": sum(1 for w in all_mode_works if w.asset_status != "owned"),
+            "av_zh_sub": av_zh_sub_cnt,
+            "av_actress_count": len(av_actress_set),
             "play_count": int(play_count),
             "active_audience": 1 if entries else 0,
             "duration_hours": int(round(duration_min / 60)) if duration_min else 0,
@@ -1123,9 +1335,12 @@ def _home_board_payload(amode, all_mode_works, top_categories, wq_infos, session
 
 @router.get("/dashboard", dependencies=[Depends(require_api_auth)])
 def dashboard(request: Request, adult_mode: str = Query(default="exclude")):
+    from ...core.security import enforce_web_space_access
+
     amode = (adult_mode or "exclude").strip().lower()
-    if amode not in ("exclude", "all", "only"):
+    if amode not in ("exclude", "all", "only", "av"):
         amode = "exclude"
+    enforce_web_space_access(amode)
     return get_cached_json_response(f"dashboard:{amode}:{is_trusted_request(request)}", lambda: _dashboard_uncached(amode, request))
 
 
@@ -1163,16 +1378,17 @@ def _src_next_sync_at(r, _progress_last=None):
 
 
 def _dashboard_uncached(amode: str, request: Request):
+    from ...services.classifier import is_av_visible, is_midnight_visible, is_regular_visible
+
     alive_all, _by_id, dead = get_alive_works_snapshot()
-    def _is_mid(w):
-        return (getattr(w, "classification_state", "") == "midnight"
-                or w.primary_category == "午夜剧场")
-    if amode == "only":
-        all_mode_works = [w for w in alive_all if _is_mid(w)]
+    if amode == "av":
+        all_mode_works = [w for w in alive_all if is_av_visible(w)]
+    elif amode == "only":
+        all_mode_works = [w for w in alive_all if is_midnight_visible(w)]
     elif amode == "exclude":
-        all_mode_works = [w for w in alive_all if not _is_mid(w)]
+        all_mode_works = [w for w in alive_all if is_regular_visible(w)]
     else:
-        all_mode_works = alive_all
+        all_mode_works = [w for w in alive_all if not is_av_visible(w)]
 
     total_works = len(all_mode_works)
     movies = 0
@@ -1207,7 +1423,7 @@ def _dashboard_uncached(amode: str, request: Request):
         if is_work_missing_source(w):
             missing_sources_cnt += 1
             missing_center_ids.add(w.work_id)
-        if _is_unmatched_work(w):
+        if amode != "av" and _is_unmatched_work(w):
             unmatched_cnt += 1
             missing_center_ids.add(w.work_id)
         pr = int(w.personal_rating or 0)
@@ -1215,7 +1431,7 @@ def _dashboard_uncached(amode: str, request: Request):
             rated_cnt += 1
         elif w.is_played:
             unrated_played_cnt += 1
-        if w.rewatch_worthy or pr == 10:
+        if w.rewatch_worthy or pr >= 9:
             rewatch += 1
             if pr == 10:
                 rw_ten_cnt += 1
@@ -1282,9 +1498,30 @@ def _dashboard_uncached(amode: str, request: Request):
             # 「最近添加」只保留在播放器合集模式（router.py TOP_REGION_DEFS / 午夜子片单）
             return kids
 
-        top_categories = [{"name": g, "count": int(top_map.get(g, 0)),
-                           "children": _children_for(g)}
-                          for g in PRIMARY_TOP_GROUPS if top_map.get(g, 0) > 0]
+        if amode == "av":
+            from ...domain.av.classifier import AV_CATEGORY_TREE
+            from ...infra.av_store import count_av_categories, get_av_display_settings
+            _av_hide = bool(get_av_display_settings(s).get("hide_censored_after_cracked"))
+            # v3.5.7：一次扫描算全部一级/二级计数（此前 54 次逐分类 query）
+            _all_names = [g for g, _ in AV_CATEGORY_TREE] + [k for _, kids in AV_CATEGORY_TREE for k in kids]
+            _av_counts = count_av_categories(
+                s, _all_names, hide_censored_after_cracked=_av_hide, zh_sub_group="日系 AV")
+            top_categories = []
+            for _grp_name, _sub_names in AV_CATEGORY_TREE:
+                _kids = []
+                for _sn in _sub_names:
+                    if _sn == "中文字幕" and _grp_name == "日系 AV":
+                        _scnt = int(_av_counts.get("日系 AV|zh") or 0)
+                    else:
+                        _scnt = int(_av_counts.get(_sn) or 0)
+                    _kids.append({"key": _sn, "name": _sn, "count": int(_scnt)})
+                top_categories.append({"name": _grp_name,
+                                       "count": int(_av_counts.get(_grp_name) or 0),
+                                       "children": _kids})
+        else:
+            top_categories = [{"name": g, "count": int(top_map.get(g, 0)),
+                               "children": _children_for(g)}
+                              for g in PRIMARY_TOP_GROUPS if top_map.get(g, 0) > 0]
 
         # v2.5.44：集数/资源数按当前模式过滤（此前全库数，午夜/常规与看板对不上）
         # v2.5.63：JOIN 谓词替代 ANY(4749 UUID)；资源/失效一次查询两计数
@@ -1304,22 +1541,43 @@ def _dashboard_uncached(amode: str, request: Request):
         last_run = s.scalar(select(SyncRun).order_by(SyncRun.started_at.desc()).limit(1))
         from ...emby_server.router import EROTIC_COLLECTION_PREFIX, MOVED_COLLECTION_NAMES
         all_cols = [c for c in s.scalars(select(Collection)).all() if _collection_visible(c)]
+        _col_assign = get_collection_assignments(s)
         def _is_mid_col_name(nm: str) -> bool:
             s_nm = nm or ""
             return s_nm.startswith(EROTIC_COLLECTION_PREFIX) or ("午夜" in s_nm) or ("情欲" in s_nm)
-        if amode == "only":
-            collections_cnt = sum(1 for c in all_cols if _is_mid_col_name(c.name))
+        def _is_av_col_obj(c) -> bool:
+            s_nm = c.name or ""
+            return _col_assign.get(f"col_{c.collection_id.hex}", "") == "av" or s_nm.startswith(("AV", "🔞"))
+        def _is_mid_col_obj(c) -> bool:
+            # 与片单页 _list_collections_uncached 同口径：归属午夜或名带午夜标记
+            return (not _is_av_col_obj(c)) and (
+                _col_assign.get(f"col_{c.collection_id.hex}", "") == "midnight"
+                or _is_mid_col_name(c.name))
+        if amode == "av":
+            collections_cnt = sum(1 for c in all_cols if _is_av_col_obj(c))
+        elif amode == "only":
+            collections_cnt = sum(1 for c in all_cols if _is_mid_col_obj(c))
         elif amode == "all":
-            collections_cnt = sum(1 for c in all_cols if c.name not in MOVED_COLLECTION_NAMES)
+            collections_cnt = sum(1 for c in all_cols if not _is_av_col_obj(c) and c.name not in MOVED_COLLECTION_NAMES)
         else:
-            collections_cnt = sum(1 for c in all_cols if c.name not in MOVED_COLLECTION_NAMES and not _is_mid_col_name(c.name))
+            collections_cnt = sum(1 for c in all_cols if not _is_av_col_obj(c) and c.name not in MOVED_COLLECTION_NAMES and not _is_mid_col_obj(c))
         vms = get_virtual_media_source_enabled(s)
         sid = get_server_id(s)
         bcfg = get_backup_settings(s)
         tmdb_ok = bool(get_tmdb_api_key(s))
         trakt_st = get_trakt_public_status(s)
-        fav_persons_cnt = len(get_favorite_persons(s, amode))  # 人物收藏三档隔离计数
-        sp_list = get_smart_playlists(s)
+        fav_persons_cnt = len(get_favorite_persons(s, amode))  # 人物收藏三空间隔离计数
+        sp_all = get_smart_playlists(s)
+        if amode == "av":
+            sp_list = [sp for sp in sp_all if str((sp.get("rule") or {}).get("top_group") or "") == "AV" or str(sp.get("scope") or "") == "av"]
+        elif amode == "only":
+            sp_list = [sp for sp in sp_all if str((sp.get("rule") or {}).get("top_group") or "") == "午夜剧场" or bool((sp.get("rule") or {}).get("midnight_tier"))]
+        elif amode == "exclude":
+            sp_list = [sp for sp in sp_all if str((sp.get("rule") or {}).get("top_group") or "") not in ("午夜剧场", "AV") and not bool((sp.get("rule") or {}).get("midnight_tier")) and str(sp.get("scope") or "") != "av"]
+        else:
+            sp_list = [sp for sp in sp_all if str((sp.get("rule") or {}).get("top_group") or "") != "AV" and str(sp.get("scope") or "") != "av"]
+        # 「我的片单」计数 = 该模式智能片单 + 自定义片单实数（与片单页同口径）
+        collections_cnt = int(collections_cnt) + len(sp_list)
         if _users.is_privileged():
             # v2.5.9：侧边栏订阅数与订阅中心同口径，按来源标记分档
             # （旧口径按作品大类，午夜加入的非午夜作品常规多算/午夜少算）
@@ -1327,12 +1585,59 @@ def _dashboard_uncached(amode: str, request: Request):
                 select(SubscriptionIntent.detail, Work.primary_category)
                 .outerjoin(Work, Work.work_id == SubscriptionIntent.work_id)
                 .where(SubscriptionIntent.status != "ended")).all()
-            subs_cnt = sum(
-                1 for _d, _cat in _sub_rows
-                if amode == "all"
-                or (subscription_scope(_d or {}, _cat or "") == "midnight") == (amode == "only"))
+            if amode == "av":
+                try:
+                    from ...services.avdb_sync import get_cached_avdb_subscriptions
+                    _avdb_view = get_cached_avdb_subscriptions(s)
+                    subs_cnt = int((_avdb_view.get("counts") or {}).get("active_total") or 0) if _avdb_view.get("configured") else 0
+                except Exception:
+                    subs_cnt = 0
+            else:
+                subs_cnt = sum(
+                    1 for _d, _cat in _sub_rows
+                    if amode == "all"
+                    or (subscription_scope(_d or {}, _cat or "") == "midnight") == (amode == "only"))
         else:
             subs_cnt = 0
+        # V3.4.1 午夜 / AV 待审核严格分轨，常规空间纯净不显示待审核（为 0 自动隐藏）
+        if amode == "exclude":
+            _pending_review_cnt = 0
+        elif amode == "only":
+            _pending_review_cnt = sum(
+                1 for w in alive_all
+                if getattr(w, "classification_state", "") != "av"
+                and getattr(w, "primary_category", "") != "AV"
+                and (getattr(w, "review_status", "") or "") == "pending"
+            )
+        elif amode == "av":
+            _pending_review_cnt = sum(
+                1 for w in all_mode_works
+                if (getattr(w, "review_status", "") or "") == "pending"
+            )
+        else:
+            _pending_review_cnt = sum(
+                1 for w in all_mode_works
+                if (getattr(w, "review_status", "") or "") == "pending"
+            )
+        # v3.5.7 墓碑回收站按模式计数（此前三模式都显全库总数，与列表不一致）：
+        # 与 /tombstones 列表同一空间判定口径。
+        _tb_space = {"exclude": "regular", "only": "midnight", "av": "av"}.get(amode)
+        if _tb_space is None:
+            tombstones_cnt = len(dead)
+        else:
+            tombstones_cnt = 0
+            for _tb_w in s.scalars(
+                select(Work).join(Tombstone, Tombstone.work_id == Work.work_id)
+                .where(Tombstone.active.is_(True))
+            ).all():
+                if _tombstone_work_space(_tb_w) == _tb_space:
+                    tombstones_cnt += 1
+            # 无 Work 行的墓碑按 regular 计（与列表口径一致）
+            if _tb_space == "regular":
+                tombstones_cnt += int(s.scalar(
+                    select(func.count(Tombstone.tombstone_id))
+                    .outerjoin(Work, Tombstone.work_id == Work.work_id)
+                    .where(Tombstone.active.is_(True), Work.work_id.is_(None))) or 0)
         home_board = _home_board_payload(amode, all_mode_works, top_categories, wq_infos, s)
         # v2.5.63：进度同步上次完成只读一次（旧实现每服开新 Session 重读）
         try:
@@ -1340,12 +1645,33 @@ def _dashboard_uncached(amode: str, request: Request):
             _progress_last, _ = _read_state(s, "progress_sync_last_run")
         except Exception:
             _progress_last = {}
+        try:
+            from ...services.avdb_sync import get_avdb_public_config as _get_avdb_pub, get_cached_avdb_subscriptions as _get_avdb_st
+            _avdb_pub_cfg = _get_avdb_pub(s) or {}
+            _avdb_pub_url = str(_avdb_pub_cfg.get("base_url") or "")
+            _avdb_st_view = _get_avdb_st(s) if _users.is_privileged() else {}
+            _avdb_cnts = (_avdb_st_view.get("counts") or {}) if isinstance(_avdb_st_view, dict) else {}
+            _avdb_status_payload = {
+                "configured": bool(_avdb_pub_cfg.get("configured")),
+                "enabled": bool(_avdb_pub_cfg.get("enabled")),
+                "health_status": str(_avdb_pub_cfg.get("health_status") or "unconfigured"),
+                "movie_count": int(_avdb_cnts.get("active_total") or 0),
+                "actor_count": int(_avdb_cnts.get("actor_total") or 0),
+                "warning": str((_avdb_st_view.get("javdb_account") or {}).get("warning") or _avdb_pub_cfg.get("last_error") or ""),
+            }
+        except Exception:
+            _avdb_pub_url = ""
+            _avdb_status_payload = {}
+        _mp_subs_total = len(_sub_rows) if _users.is_privileged() else 0
 
     return {
         "version": config.VERSION,
         "adult_mode": amode,
         "trusted_network": is_trusted_request(request),
         "tmdb_configured": tmdb_ok,
+        "avdb_base_url": _avdb_pub_url if amode == "av" else "",
+        "mp_subscriptions_total": int(_mp_subs_total),
+        "avdb_status": _avdb_status_payload if _users.is_privileged() else {},
         "trakt": trakt_st if _users.is_privileged() else {},
         "sync_state": get_async_sync_state() if _users.is_privileged() else {},
         "backup_files": list_backup_files() if _users.is_privileged() else [],
@@ -1377,13 +1703,13 @@ def _dashboard_uncached(amode: str, request: Request):
             "rewatch": int(rewatch),
             "rated": int(rated_cnt),
             "unrated_played": int(unrated_played_cnt),
-            "tombstones": len(dead),
+            "tombstones": int(tombstones_cnt),
             "stale_resources": int(stale),
             "missing_sources": int(missing_sources_cnt),
             "unmatched_works": int(unmatched_cnt),
             "missing_center_total": int(len(missing_center_ids)),
             "collections": int(collections_cnt),
-            "pending_review": int(sum(1 for w in alive_all if (getattr(w, "review_status", "") or "") == "pending")),
+            "pending_review": int(_pending_review_cnt),
             "favorite_persons": fav_persons_cnt,
         },
         "categories": categories,
@@ -1398,7 +1724,12 @@ def _dashboard_uncached(amode: str, request: Request):
                 "name": display_source_name(r),
                 "custom_name": source_custom_name(r),
                 "kind": r.kind,
+                "role": str(getattr(r, "role", "") or ("integration" if r.kind == "mp" else ("owned_media" if r.kind == "emby" else "provider_stream"))),
+                "default_sync_domain": str(getattr(r, "default_sync_domain", "film") or "film"),
                 "enabled": r.enabled,
+                "scan_enabled": bool(getattr(r, "scan_enabled", r.kind == "emby")),
+                "playback_enabled": bool(getattr(r, "playback_enabled", r.kind != "mp")),
+                "is_default_base": bool(getattr(r, "is_default_base", False)),
                 "health": r.health_status,
                 "last_success_at": r.last_success_at.isoformat() if r.last_success_at else None,
                 "last_error": r.last_error,
@@ -1442,9 +1773,11 @@ def list_works(
     sub_group: str = Query(default=""),
     region: str = Query(default=""),
     decade: str = Query(default=""),
+    year: Optional[int] = Query(default=None),
     midnight_tier: str = Query(default=""),
     midnight_region: str = Query(default=""),
     only_4k: bool = Query(default=False),
+    only_zh_sub: bool = Query(default=False),
     quality_tier: str = Query(default=""),
     only_anim: bool = Query(default=False),
     exclude_anim: bool = Query(default=False),
@@ -1470,8 +1803,9 @@ def list_works(
     只失效 works: 键）；搜索/随机排序现算。缓存键含全部筛选参数，
     用户维度由响应缓存前缀隔离。"""
     _kw = dict(q=q, media_type=media_type, category=category, sub_group=sub_group,
-               region=region, decade=decade, midnight_tier=midnight_tier,
+               region=region, decade=decade, year=year, midnight_tier=midnight_tier,
                midnight_region=midnight_region, only_4k=only_4k,
+               only_zh_sub=only_zh_sub,
                quality_tier=quality_tier, only_anim=only_anim,
                exclude_anim=exclude_anim, min_rating=min_rating,
                adult_mode=adult_mode, smart_playlist_id=smart_playlist_id,
@@ -1494,9 +1828,11 @@ def _list_works_uncached(
     sub_group: str = Query(default=""),
     region: str = Query(default=""),
     decade: str = Query(default=""),
+    year: Optional[int] = Query(default=None),
     midnight_tier: str = Query(default=""),
     midnight_region: str = Query(default=""),
     only_4k: bool = Query(default=False),
+    only_zh_sub: bool = Query(default=False),
     quality_tier: str = Query(default=""),  # "" | 4k | hdr_dv | 1080p | low_res
     only_anim: bool = Query(default=False),
     exclude_anim: bool = Query(default=False),
@@ -1522,8 +1858,12 @@ def _list_works_uncached(
     # RULE-02（v2.5.21）：adult_mode 缺省/非法一律 exclude，fail-closed；
     # 此前默认空串等于全库，常规视角可泄漏午夜。
     adult_mode = (adult_mode or "exclude").strip().lower()
-    if adult_mode not in ("exclude", "only", "all"):
+    from ...core.security import enforce_web_space_access
+
+    if adult_mode not in ("exclude", "only", "all", "av"):
         adult_mode = "exclude"
+    enforce_web_space_access(adult_mode)
+    from ...services.classifier import is_av_visible, is_midnight_visible, is_regular_visible
     alive_all, _by_id, _dead = get_alive_works_snapshot()
 
     def _dt_ts(dt: Optional[datetime]) -> float:
@@ -1553,17 +1893,30 @@ def _list_works_uncached(
                 if not sp_rule_active.get("top_group") and sp_rule_active.get("category"):
                     sp_rule_active["top_group"] = sp_rule_active["category"]
 
-        wq_mode = adult_mode if adult_mode in ("exclude", "all", "only") else "exclude"
-        wq_all = compute_watch_queue(s, adult_mode="all")
-        wq_infos = wq_all if wq_mode == "all" else filter_watch_queue_by_mode(wq_all, wq_mode)
+        wq_mode = adult_mode if adult_mode in ("exclude", "all", "only", "av") else "exclude"
+        # V3.5.2 性能优化：AV 空间仅计算 AV 队列（跳过影视剧集 2 万+ 单集与 MP 订阅查询），响应速度提升 5~10x
+        if wq_mode == "av":
+            wq_all = compute_watch_queue(s, adult_mode="av")
+            wq_infos = wq_all
+        else:
+            wq_all = compute_watch_queue(s, adult_mode="all")
+            wq_infos = wq_all if wq_mode == "all" else filter_watch_queue_by_mode(wq_all, wq_mode)
 
         all_rows: List[Work] = list(alive_all)
+        # V3 三空间硬边界：AV 仅在 adult_mode=='av' 可见，其余空间严格剔除 AV
+        if adult_mode == "av":
+            all_rows = [w for w in all_rows if is_av_visible(w)]
+        else:
+            all_rows = [w for w in all_rows if not is_av_visible(w)]
         if media_type in ("movie", "tv"):
             all_rows = [w for w in all_rows if w.media_type == media_type]
 
         if category == "待审核":
-            # v2.5.79 待审核入口：低置信 pending 全量可见，手动归常规/午夜确认
-            all_rows = [w for w in all_rows if (getattr(w, "review_status", "") or "") == "pending"]
+            # V3.4.1 待审核按空间分轨：常规纯净为空、午夜仅常规/午夜灰区、AV 仅 AV 待复核
+            if adult_mode == "exclude":
+                all_rows = []
+            else:
+                all_rows = [w for w in all_rows if (getattr(w, "review_status", "") or "") == "pending"]
         elif category == "待观看":
             ids_set = set(bucket_ids(wq_infos, "queued"))
             all_rows = [w for w in all_rows if w.work_id in ids_set]
@@ -1571,10 +1924,10 @@ def _list_works_uncached(
             ids_set = set(bucket_ids(wq_infos, "watching"))
             all_rows = [w for w in all_rows if w.work_id in ids_set]
         elif category == "百看不厌":
-            # 百看不厌三档：only=午夜子集，all=常规+午夜全部，常规=隔离午夜
+            # 百看不厌三档：only=午夜子集，all=常规+午夜全部，常规=隔离午夜（方案 C：≥9分或标值得重刷）
             all_rows = [
                 w for w in all_rows
-                if (w.rewatch_worthy or w.personal_rating == 10)
+                if (w.rewatch_worthy or int(w.personal_rating or 0) >= 9)
                 and (adult_mode == "all"
                      or ((w.primary_category == "午夜剧场") if adult_mode == "only" else (w.primary_category != "午夜剧场")))
             ]
@@ -1592,6 +1945,17 @@ def _list_works_uncached(
             # 可能未归午夜剧场（如爱情类），全部作品含未入库一并显示；
             # 人物本身的三档隔离由收藏列表控制，不受影响。
             all_rows = [w for w in all_rows if w.primary_category == "午夜剧场"]
+        elif adult_mode == "av" and category:
+            from ...infra.av_store import query_av_by_category
+            if category == "中文字幕":
+                av_cat_ids = {w_av.work_id for w_av, _m_av in query_av_by_category(s, "日系 AV", only_zh_sub=True)}
+            else:
+                av_cat_ids = {w_av.work_id for w_av, _m_av in query_av_by_category(s, category, only_zh_sub=only_zh_sub)}
+            all_rows = [w for w in all_rows if w.work_id in av_cat_ids or w.primary_category == category]
+        elif adult_mode == "av" and only_zh_sub:
+            from ...models.schema import AvWorkMeta
+            zh_ids = set(s.scalars(select(AvWorkMeta.work_id).where(AvWorkMeta.has_zh_sub.is_(True))).all())
+            all_rows = [w for w in all_rows if w.work_id in zh_ids]
         elif category in TOP_GROUP_TO_CATEGORIES:
             cats_set = set(TOP_GROUP_TO_CATEGORIES[category])
             all_rows = [w for w in all_rows if w.primary_category in cats_set]
@@ -1629,9 +1993,23 @@ def _list_works_uncached(
         if q.strip():
             qs = q.strip()
             ql = qs.lower()
+            av_match_ids: set[uuid.UUID] = set()
+            if adult_mode == "av" and all_rows:
+                from ...models.schema import AvWorkMeta
+                for am in s.scalars(select(AvWorkMeta).where(AvWorkMeta.work_id.in_([w.work_id for w in all_rows]))).all():
+                    hay = " ".join([
+                        str(am.canonical_code or ""),
+                        str(am.studio or ""),
+                        str(am.primary_av_category or ""),
+                        " ".join(str(x) for x in (am.actresses or [])),
+                        " ".join(str(x) for x in (am.av_tags or [])),
+                    ]).lower()
+                    if ql in hay:
+                        av_match_ids.add(am.work_id)
             all_rows = [
                 w for w in all_rows
-                if ql in (w.canonical_title or "").lower()
+                if w.work_id in av_match_ids
+                or ql in (w.canonical_title or "").lower()
                 or ql in (w.original_title or "").lower()
                 or (w.tmdb_id or "") == qs
             ]
@@ -1699,14 +2077,32 @@ def _list_works_uncached(
         if person_name.strip():
             pn_low = person_name.strip().lower()
             matched_p = []
+            av_meta_for_person = {}
+            if adult_mode == "av" and all_rows:
+                from ...models.schema import AvWorkMeta as _AvM_p
+                _am_rows = s.scalars(select(_AvM_p).where(_AvM_p.work_id.in_([w.work_id for w in all_rows]))).all()
+                av_meta_for_person = {r.work_id: r for r in _am_rows}
             for w in all_rows:
                 ppl = (w.meta_json or {}).get("people") or []
-                # 人物作品只按 people 精确姓名匹配：子串/简介匹配会误命中
-                # （如演员「文章」误命中简介含「写文章时」的《隔壁的女孩》）
                 hit = any(isinstance(p, dict) and pn_low == str(p.get("Name") or "").strip().lower() for p in ppl)
+                if not hit and adult_mode == "av":
+                    am_p = av_meta_for_person.get(w.work_id)
+                    if am_p is not None:
+                        if any(pn_low == str(a or "").strip().lower() for a in (am_p.actresses or [])):
+                            hit = True
+                        elif am_p.creator_group and pn_low == str(am_p.creator_group).strip().lower():
+                            hit = True
+                    if not hit:
+                        av_ppl = (w.meta_json or {}).get("av_people") or []
+                        hit = any(isinstance(p, dict) and pn_low == str(p.get("name") or "").strip().lower() for p in av_ppl)
                 if hit:
                     matched_p.append(w)
             all_rows = matched_p
+        if year is not None:
+            if year < 0:
+                all_rows = [w for w in all_rows if (w.year or 9999) <= abs(year)]
+            elif year > 0:
+                all_rows = [w for w in all_rows if w.year == year]
 
         # RULE-02/03/05（v2.5.21）：终局三档过滤，覆盖 category/片单/
         # 人物/智能规则等一切旁路，混合片单在常规只见常规成员、
@@ -1830,28 +2226,83 @@ def _list_works_uncached(
 
         total = len(all_rows)
         rows = all_rows[(page - 1) * page_size : page * page_size]
+        av_meta_map: Dict[uuid.UUID, Any] = {}
+        av_row_ids = [w.work_id for w in rows if getattr(w, "classification_state", "") == "av" or w.primary_category == "AV"]
+        if av_row_ids:
+            from ...models.schema import AvWorkMeta
+            for am in s.scalars(select(AvWorkMeta).where(AvWorkMeta.work_id.in_(av_row_ids))).all():
+                av_meta_map[am.work_id] = am
+        # 批量加载当前页订阅态（#2：海报卡片刷新后也能回显已订阅绿勾并支持点击取消）
+        row_wids = [w.work_id for w in rows]
+        mp_sub_wids: set = set()
+        avdb_sub_codes: set = set()
+        if row_wids:
+            try:
+                mp_sub_wids = set(s.scalars(
+                    select(SubscriptionIntent.work_id).where(
+                        SubscriptionIntent.work_id.in_(row_wids),
+                        SubscriptionIntent.status != "ended",
+                    )
+                ).all())
+            except Exception:
+                mp_sub_wids = set()
+        if av_row_ids:
+            try:
+                from ...services.avdb_sync import get_cached_avdb_subscriptions as _get_avdb_w
+                for _ai in (_get_avdb_w(s).get("items") or []):
+                    if not _ai.get("completed") and _ai.get("number"):
+                        avdb_sub_codes.add(str(_ai.get("number")).strip().upper())
+            except Exception:
+                avdb_sub_codes = set()
         items = []
         for w in rows:
             meta = w.meta_json if isinstance(w.meta_json, dict) else {}
             rt = int(meta.get("runtime_ticks") or 0)
             pos = int(w.playback_position_ticks or 0)
             pct = round(min(99.0, pos * 100.0 / rt), 1) if (rt > 0 and pos > 0 and not w.is_played) else (100.0 if w.is_played else 0.0)
+            am = av_meta_map.get(w.work_id)
+            _av_code_u = str(am.canonical_code or "").strip().upper() if am is not None else ""
+            _is_sub_row = (_av_code_u in avdb_sub_codes) if am is not None else (w.work_id in mp_sub_wids)
+            _av_people = list(meta.get("av_people") or []) if isinstance(meta, dict) else []
+            if not _av_people and am is not None:
+                _av_people = [{"name": a, "role": "女优"} for a in (am.actresses or []) if a]
+            av_payload = (
+                {
+                    "canonical_code": am.canonical_code or "",
+                    "identity_track": am.identity_track or "strict_code",
+                    "primary_av_category": am.primary_av_category or "有码",
+                    "version_categories": list(am.version_categories or []),
+                    "av_tags": list(am.av_tags or []),
+                    "has_zh_sub": bool(am.has_zh_sub),
+                    "is_playable": bool(am.is_playable),
+                    "actresses": list(am.actresses or []),
+                    "people": _av_people,
+                    "studio": am.studio or "",
+                    "release_date": am.release_date or "",
+                    "duration_seconds": int(am.duration_seconds or 0),
+                }
+                if am is not None
+                else None
+            )
+            _img_pref = "/AV" if (getattr(w, "classification_state", "") == "av" or w.primary_category == "AV") else ("/midnight" if w.primary_category == "午夜剧场" else "/regular")
             items.append(
                 {
                     "work_id": str(w.work_id),
                     "emby_id": w.work_id.hex,
                     "media_type": w.media_type,
                     "title": w.canonical_title,
+                    "overview": (w.overview or "")[:140],
                     "year": w.year,
                     "rating": w.rating,
                     "category": w.primary_category,
                     "category_locked": w.category_locked,
                     "category_lock_kind": category_lock_kind(w),
                     "category_lock_label": category_lock_label(w),
-        "classification_state": getattr(w, "classification_state", "normal") or "normal",
-        "review_status": getattr(w, "review_status", "confirmed") or "confirmed",
-        "classification_evidence": getattr(w, "classification_evidence", {}) or {},
-        "last_played_source": getattr(w, "last_played_source", "") or "",
+                    "classification_state": getattr(w, "classification_state", "normal") or "normal",
+                    "review_status": getattr(w, "review_status", "confirmed") or "confirmed",
+                    "classification_evidence": getattr(w, "classification_evidence", {}) or {},
+                    "last_played_source": getattr(w, "last_played_source", "") or "",
+                    "is_subscribed": _is_sub_row,
                     "asset_status": w.asset_status,
                     "in_library": w.asset_status == "owned",
                     "source_label": work_source_label(w),
@@ -1875,9 +2326,10 @@ def _list_works_uncached(
                     "is_pinned": bool(w.is_pinned),
                     "progress_pct": pct,
                     "intake_tags": list(w.intake_tags or []),
-                    "poster_url": f"/emby/Items/{w.work_id.hex}/Images/Primary?raw=1",
-                    "backdrop_url": f"/emby/Items/{w.work_id.hex}/Images/Backdrop",
+                    "poster_url": f"{_img_pref}/emby/Items/{w.work_id.hex}/Images/Primary?raw=1",
+                    "backdrop_url": f"{_img_pref}/emby/Items/{w.work_id.hex}/Images/Backdrop?raw=1",
                     "watch": wq_all.get(w.work_id),
+                    "av_meta": av_payload,
                 }
             )
     return {"items": items, "total": int(total), "page": page, "page_size": page_size, "sub_group_counts": sub_group_counts, "status_counts": status_counts}
@@ -1909,6 +2361,8 @@ def get_work(work_id: str):
             .where(ResourceVersion.work_id == wid)
         ).all()
         rvs = [r for r, _ in rvs_rows]
+        if not eps:
+            rvs = filter_exposed_resources(rvs)
         src_name = {r.resource_id: line_source_name(src) for r, src in rvs_rows}
         # 每集全部本地资源
         ep_res: Dict[str, list] = {}
@@ -1919,6 +2373,11 @@ def get_work(work_id: str):
                 .join(Source, Source.source_id == ResourceVersion.source_id)
                 .where(ResourceEpisodeLink.episode_id.in_([e.episode_id for e in eps]))
             ).all()
+            _ep_rows: Dict[str, list] = {}
+            for eid, rv, src in link_rows:
+                _ep_rows.setdefault(str(eid), []).append((rv, src))
+            link_rows = [(eid, rv, src) for eid, lst in _ep_rows.items()
+                         for rv, src in lst if rv in filter_exposed_resources([r for r, _ in lst])]
             for eid, rv, src in link_rows:
                 ep_res.setdefault(str(eid), []).append({
                     "resource_id": str(rv.resource_id),
@@ -1980,9 +2439,43 @@ def get_work(work_id: str):
                         })
             else:
                 episodes_out.extend(_ep_out(m[n]) for n in nums)
+        from ...models.schema import AvWorkMeta
+        _is_av_w = (getattr(w, "classification_state", "") == "av" or w.primary_category == "AV")
+        am = s.get(AvWorkMeta, wid) if _is_av_w else None
+        _av_ppl = list((w.meta_json or {}).get("av_people") or []) if isinstance(w.meta_json, dict) else []
+        if not _av_ppl and am is not None:
+            _av_ppl = [{"name": a, "role": "女优"} for a in (am.actresses or []) if a]
+        av_payload = (
+            {
+                "canonical_code": am.canonical_code or "",
+                "identity_track": am.identity_track or "strict_code",
+                "primary_av_category": am.primary_av_category or "有码",
+                "version_categories": list(am.version_categories or []),
+                "av_tags": list(am.av_tags or []),
+                "has_zh_sub": bool(am.has_zh_sub),
+                "is_playable": bool(am.is_playable),
+                "actresses": list(am.actresses or []),
+                "people": _av_ppl,
+                "studio": am.studio or "",
+                "release_date": am.release_date or "",
+                "duration_seconds": int(am.duration_seconds or 0),
+            }
+            if am is not None
+            else None
+        )
+        _avdb_base_url = ""
+        if _is_av_w:
+            try:
+                from ...services.avdb_sync import get_avdb_public_config as _get_avdb_pub_w
+                _avdb_base_url = str((_get_avdb_pub_w(s) or {}).get("base_url") or "")
+            except Exception:
+                _avdb_base_url = ""
+        _det_img_pref = "/AV" if _is_av_w else ("/midnight" if w.primary_category == "午夜剧场" else "/regular")
     return {
         "work_id": str(w.work_id),
         "emby_id": w.work_id.hex,
+        "classification_state": getattr(w, "classification_state", "normal") or "normal",
+        "av_meta": av_payload,
         "media_type": w.media_type,
         "title": w.canonical_title,
         "original_title": w.original_title,
@@ -2024,7 +2517,9 @@ _curated_erotic_wids_route(s),
         "personal_note": w.personal_note or "",
         "is_pinned": bool(w.is_pinned),
         "intake_tags": list(w.intake_tags or []),
-        "poster_url": f"/emby/Items/{w.work_id.hex}/Images/Primary?raw=1",
+        "poster_url": f"{_det_img_pref}/emby/Items/{w.work_id.hex}/Images/Primary?raw=1",
+        "backdrop_url": f"{_det_img_pref}/emby/Items/{w.work_id.hex}/Images/Backdrop?raw=1",
+        "avdb_base_url": _avdb_base_url,
         "watch": watch_info,
         "subscription": subscription,
         "mp_configured": bool(config.MP_BASE_URL and config.MP_API_TOKEN),
@@ -2065,7 +2560,7 @@ def update_personal_review(work_id: str, body: PersonalReviewReq):
         if body.personal_rating is not None:
             t.personal_rating = None if body.personal_rating == 0 else int(body.personal_rating)
             t.personal_rating_updated_at = utcnow()
-            if t.personal_rating == 10:
+            if (t.personal_rating or 0) >= 9:
                 t.rewatch_worthy = True
             maybe_rating_auto_favorite(s, w)
         if body.rewatch_worthy is not None:
@@ -2142,10 +2637,11 @@ def set_work_midnight_tier(work_id: str, body: MidnightTierReq):
 
 @router.get("/smart-playlists", dependencies=[Depends(require_api_auth)])
 def list_smart_playlists(adult_mode: str = Query(default="exclude")):
-    """列出已启用的智能规则片单，附实时命中数与样例封面。"""
+    """列出已启用的智能规则片单，附实时命中数与样例封面（常规/午夜/AV 三空间隔离）。"""
     amode = (adult_mode or "exclude").strip().lower()
-    if amode not in ("exclude", "only", "all"):
+    if amode not in ("exclude", "only", "all", "av"):
         amode = "exclude"
+    enforce_web_space_access(amode)
     return get_cached_json_response(f"smart-list:{amode}", lambda: _list_smart_playlists_uncached(amode))
 
 
@@ -2153,15 +2649,22 @@ def _list_smart_playlists_uncached(amode: str):
     with Session() as s:
         assignments = get_collection_assignments(s)
         items = get_smart_playlists(s)
-        works = _alive_works_list(s)
+        works = _filter_works_adult_mode(_alive_works_list(s), amode)
         candidates = []
         for sp in items:
             rule = normalize_smart_rule(sp.get("rule") or {})
-            is_mid = (rule.get("top_group") == "午夜剧场") or bool(rule.get("midnight_tier"))
-            if amode == "exclude" and is_mid:
-                continue
-            if amode == "only" and not is_mid:
-                continue
+            is_av = (rule.get("top_group") == "AV") or (str(sp.get("scope") or "").lower() == "av")
+            is_mid = (not is_av) and ((rule.get("top_group") == "午夜剧场") or bool(rule.get("midnight_tier")))
+            if amode == "av":
+                if not is_av:
+                    continue
+            else:
+                if is_av:
+                    continue
+                if amode == "exclude" and is_mid:
+                    continue
+                if amode == "only" and not is_mid:
+                    continue
             candidates.append((sp, rule, is_mid))
         matched_list = eval_smart_playlist_works_batch(
             s, works, [rule for _sp, rule, _mid in candidates])
@@ -2197,8 +2700,10 @@ def _list_smart_playlists_uncached(amode: str):
 def list_smart_playlist_templates(adult_mode: str = Query(default="exclude")):
     """智能片单推荐模板：按当前库实时计算命中数、样片与是否已启用。"""
     amode = (adult_mode or "exclude").strip().lower()
-    if amode not in ("exclude", "only", "all"):
+    if amode not in ("exclude", "only", "all", "av"):
         amode = "exclude"
+    if amode == "av":
+        return []
     return get_cached_json_response(f"smart-templates:{amode}", lambda: _list_smart_templates_uncached(amode))
 
 
@@ -2345,6 +2850,29 @@ def _is_midnight_collection_name(name: str) -> bool:
     return nm.startswith(EROTIC_COLLECTION_PREFIX) or ("午夜" in nm) or ("情欲" in nm)
 
 
+class SmartPlaylistsReorderReq(BaseModel):
+    order: List[str] = Field(default_factory=list)
+
+
+@router.post("/smart-playlists/reorder", dependencies=[Depends(require_api_auth)])
+def reorder_smart_playlists(body: SmartPlaylistsReorderReq):
+    """智能片单拖动排序持久化：按 order 重排保存列表，未列出的保持原序排尾。"""
+    invalidate_response_keys("smart-list:", "smart-templates:", "dashboard:", "emby-views:", "mapping-sublists:")
+    order = [str(x).strip() for x in body.order if str(x).strip()]
+    with Session() as s:
+        items = get_smart_playlists(s)
+        by_id = {str(x.get("id") or ""): x for x in items}
+        reordered = [by_id[i] for i in dict.fromkeys(order) if i in by_id]
+        reordered += [x for x in items if str(x.get("id") or "") not in set(order)]
+        save_smart_playlists(s, reordered)
+    try:
+        from ...emby_server.router import clear_root_boxsets_cache
+        clear_root_boxsets_cache()
+    except Exception:
+        pass
+    return {"ok": True, "order": [str(x.get("id") or "") for x in reordered]}
+
+
 @router.post("/smart-playlists", dependencies=[Depends(require_api_auth)])
 def create_smart_playlist(body: SmartPlaylistCreateReq):
     invalidate_response_keys("smart-list:", "smart-templates:", "dashboard:", "works:", "emby-views:", "mapping-sublists:")  # 分级失效：只动相关键，不打穿 dashboard/历史
@@ -2427,11 +2955,12 @@ def delete_smart_playlist(sp_id: str):
 @router.get("/ratings/summary", dependencies=[Depends(require_api_auth)])
 def ratings_summary(adult_mode: str = Query(default="exclude")):
     """评分中心顶部画像、1–10 分布柱图与各分数段锚点代表作。"""
+    enforce_web_space_access(adult_mode)
     with Session() as s:
         works = _filter_works_adult_mode(_alive_works_list(s), adult_mode)
     rated = [w for w in works if int(w.personal_rating or 0) > 0]
     favorite_count = sum(1 for w in works if is_loved_favorite(w))
-    rewatch_count = sum(1 for w in works if w.rewatch_worthy or int(w.personal_rating or 0) == 10)
+    rewatch_count = sum(1 for w in works if w.rewatch_worthy or int(w.personal_rating or 0) >= 9)
     unrated_played = [w for w in works if w.is_played and int(w.personal_rating or 0) <= 0]
     dist = {i: 0 for i in range(1, 11)}
     anchors: Dict[str, List[str]] = {str(i): [] for i in range(1, 11)}
@@ -2488,6 +3017,7 @@ def ratings_works(
     page_size: int = Query(default=30, ge=1, le=100),
 ):
     """评分中心列表：支持极速补分（unrated）与 5 档榜单 / 分数柱筛选 / 公评反差排序（rated）。"""
+    enforce_web_space_access(adult_mode)
     with Session() as s:
         works = _filter_works_adult_mode(_alive_works_list(s), adult_mode)
     if mode == "unrated":
@@ -2496,7 +3026,7 @@ def ratings_works(
         # v2.5.9 评分中心「收藏」列表：三档按大类隔离，与影视收藏/计数同口径
         rows = [w for w in works if is_loved_favorite(w)]
     elif tier == "rewatch":
-        rows = [w for w in works if w.rewatch_worthy or int(w.personal_rating or 0) == 10]
+        rows = [w for w in works if w.rewatch_worthy or int(w.personal_rating or 0) >= 9]
     else:
         rows = [w for w in works if int(w.personal_rating or 0) > 0]
         if score > 0:
@@ -2569,7 +3099,7 @@ def ratings_works(
 
 @router.post("/works/{work_id}/quick-rate", dependencies=[Depends(require_api_auth)])
 def quick_rate_work(work_id: str, body: QuickRateReq):
-    """极速行内打分：0.5 秒出分，10 分常规片自动进百看不厌，异步静默回写 Trakt。"""
+    """极速行内打分：0.5 秒出分，9 分及以上自动进百看不厌，异步静默回写 Trakt。"""
     try:
         wid = uuid.UUID(work_id)
     except ValueError:
@@ -2589,7 +3119,7 @@ def quick_rate_work(work_id: str, body: QuickRateReq):
             else:
                 t.personal_rating = int(body.personal_rating)
                 pushed_score = t.personal_rating if _users.is_admin() else None
-                if t.personal_rating == 10:
+                if (t.personal_rating or 0) >= 9:
                     t.rewatch_worthy = True
                 maybe_rating_auto_favorite(s, w)
         if body.rewatch_worthy is not None:
@@ -2983,6 +3513,10 @@ def _build_watch_history_entries() -> List[Dict[str, Any]]:
             )
 
         # 2. 补充已有 last_played_at 或已观看的电影/剧集（直接走内存快照，零 DB 扫 Works）
+        # v3.4.9 诚实时间轴修复（#20）：last_played_source 属于 sync/derived/import（同步补录的非真实观看日期）
+        # 不得污染同步当天的具体日期与本月统计，归入末尾「时间未知」分组（若已有真实事件则跳过）。
+        _FAKE_TIME_SOURCES = {"sync", "derived", "import"}
+        dated_work_ids = {wid for wid, dstr in work_day_keys if dstr and dstr != "unknown"}
         played_works = [w for w in alive_all if w.last_played_at is not None or w.is_played]
         played_works.sort(
             key=lambda w: (
@@ -2992,13 +3526,18 @@ def _build_watch_history_entries() -> List[Dict[str, Any]]:
             reverse=True,
         )
         for w in played_works:
-            dt_str = _local_day(w.last_played_at)
+            lp_src = str(getattr(w, "last_played_source", "") or "").strip().lower()
+            has_real_dt = w.last_played_at is not None and lp_src not in _FAKE_TIME_SOURCES
+            real_dt = w.last_played_at if has_real_dt else None
+            if not has_real_dt and str(w.work_id) in dated_work_ids:
+                continue
+            dt_str = _local_day(real_dt)
             day_k = (str(w.work_id), dt_str)
             emby_lbl = _emby_src_label(w.work_id)
             if day_k in merged_by_key or (str(w.work_id), dt_str) in work_day_keys:
                 if day_k in merged_by_key:
                     _upsert_entry(day_k, {
-                        "watched_at": w.last_played_at.isoformat() if w.last_played_at else None,
+                        "watched_at": real_dt.isoformat() if real_dt else None,
                         "status": "已看完" if w.is_played else "在看中",
                         "source": emby_lbl,
                     })
@@ -3019,7 +3558,7 @@ def _build_watch_history_entries() -> List[Dict[str, Any]]:
                     "progress_pct": None if w.is_played else _pct,
                     "runtime_min": _rt,
                     "rewatch_count": int(w.rewatch_count or 0),
-                    "watched_at": w.last_played_at.isoformat() if w.last_played_at else None,
+                    "watched_at": real_dt.isoformat() if real_dt else None,
                     "source": emby_lbl,
                     "personal_rating": w.personal_rating,
                     "rating": w.rating,
@@ -3125,6 +3664,7 @@ def list_watch_history(
     page_size: int = Query(default=40, ge=1, le=120),
 ):
     """统一观看历史（融合 Trakt 历史日志 + Vidora 观看事件 + Emby 历史 last_played_at），按时间倒序展示「啥时候看了啥」。"""
+    enforce_web_space_access(adult_mode or ("exclude" if hide_adult else "exclude"))
     entries = get_history_entries_cached(_build_watch_history_entries)
 
     # 过滤与按时间倒序分页（类型三维：形态 media_type / 类别 category / 题材 genre，可叠加）
@@ -3133,10 +3673,16 @@ def list_watch_history(
     genre_want = genre.strip().lower()
 
     def _match(it, use_type: bool = True, use_source: bool = True) -> bool:
-        if adult_mode == "only" and it["category"] != "午夜剧场":
-            return False
-        if (adult_mode == "exclude" or (hide_adult and adult_mode != "only")) and it["category"] == "午夜剧场":
-            return False
+        if adult_mode == "av":
+            if it["category"] != "AV":
+                return False
+        else:
+            if it["category"] == "AV":
+                return False
+            if adult_mode == "only" and it["category"] != "午夜剧场":
+                return False
+            if (adult_mode == "exclude" or (hide_adult and adult_mode != "only")) and it["category"] == "午夜剧场":
+                return False
         if q_low and q_low not in str(it["title"] or "").lower():
             return False
         if status == "watching" and it.get("status") != "在看中":
@@ -3269,25 +3815,62 @@ def list_watch_history(
     filtered.sort(key=lambda x: x["watched_at"] or "", reverse=True)
     total = len(filtered)
     sliced = filtered[(page - 1) * page_size : page * page_size]
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone
 
-    _now = datetime.now(timezone.utc)
-    _ym = _now.strftime("%Y-%m")
+    _tz8 = timezone(timedelta(hours=8))
+    _now_cn = datetime.now(_tz8)
+    _ym_cn = _now_cn.strftime("%Y-%m")
+    day_counts: Dict[str, int] = {}
+    this_month_cnt = 0
+    for _fi in filtered:
+        _raw_w = _fi.get("watched_at")
+        if not _raw_w:
+            day_counts["none"] = day_counts.get("none", 0) + 1
+            continue
+        try:
+            _dt_f = datetime.fromisoformat(str(_raw_w).replace("Z", "+00:00"))
+            if _dt_f.tzinfo is None:
+                _dt_f = _dt_f.replace(tzinfo=timezone.utc)
+            _dt_cn = _dt_f.astimezone(_tz8)
+            _dk = f"{_dt_cn.year}-{_dt_cn.month}-{_dt_cn.day}"
+            day_counts[_dk] = day_counts.get(_dk, 0) + 1
+            if _dt_cn.strftime("%Y-%m") == _ym_cn:
+                this_month_cnt += 1
+        except Exception:
+            day_counts["none"] = day_counts.get("none", 0) + 1
+
     stats = {
         "total": total,
         "works": len({i["work_id"] for i in filtered}),
         "movies": sum(1 for i in filtered if i["media_type"] == "movie"),
         "tv": sum(1 for i in filtered if i["media_type"] == "tv"),
         "unrated": len({i["work_id"] for i in filtered if not i.get("personal_rating")}),
-        "this_month": sum(1 for i in filtered if str(i.get("watched_at") or "").startswith(_ym)),
+        "this_month": this_month_cnt,
+        "day_counts": day_counts,
         "years": sorted({str(i["watched_at"])[:4] for i in entries if i.get("watched_at")}, reverse=True),
         "facets": facets,
     }
     return {"items": sliced, "total": total, "page": page, "page_size": page_size, "stats": stats}
 
 
+
+def _tombstone_work_space(w) -> str:
+    """墓碑作品所属空间判定（列表与看板计数共用同一口径）。"""
+    if w is None:
+        return "regular"
+    is_av_w = (getattr(w, "classification_state", "") or "") == "av" or w.primary_category == "AV"
+    is_mid_w = (not is_av_w) and (w.primary_category == "午夜剧场" or (getattr(w, "classification_state", "") or "") == "midnight")
+    return "av" if is_av_w else ("midnight" if is_mid_w else "regular")
+
+
 @router.get("/tombstones", dependencies=[Depends(require_admin)])
-def list_tombstones(limit: int = Query(default=500, ge=1, le=2000)):
+def list_tombstones(
+    limit: int = Query(default=500, ge=1, le=2000),
+    adult_mode: str = Query(default="all"),
+):
+    amode = str(adult_mode or "all").strip().lower()
+    if amode not in ("all", "exclude", "only", "av"):
+        amode = "all"
     with Session() as s:
         rows = s.execute(
             select(Tombstone, Work)
@@ -3296,18 +3879,31 @@ def list_tombstones(limit: int = Query(default=500, ge=1, le=2000)):
             .order_by(desc(Tombstone.created_at))
             .limit(limit)  # 长列表上限（v2.5.23），防墓碑堆积拖垮页面
         ).all()
-        return [
-            {
-                "tombstone_id": str(tb.tombstone_id),
-                "scope": tb.scope,
-                "work_id": str(tb.work_id) if tb.work_id else None,
-                "title": (w.canonical_title if w else "") or getattr(tb, "title_snapshot", "") or "",
-                "year": w.year if w else None,
-                "reason": tb.reason,
-                "created_at": tb.created_at.isoformat(),
-            }
-            for tb, w in rows
-        ]
+        out = []
+        for tb, w in rows:
+            w_space = _tombstone_work_space(w)
+            if amode == "av" and w_space != "av":
+                continue
+            if amode == "only" and w_space != "midnight":
+                continue
+            if amode == "exclude" and w_space != "regular":
+                continue
+            prefix = "/AV" if w_space == "av" else ("/midnight" if w_space == "midnight" else "/regular")
+            poster_url = f"{prefix}/emby/Items/{w.work_id.hex}/Images/Primary?raw=1" if w is not None else ""
+            out.append(
+                {
+                    "tombstone_id": str(tb.tombstone_id),
+                    "scope": tb.scope,
+                    "space": w_space,
+                    "work_id": str(tb.work_id) if tb.work_id else None,
+                    "title": (w.canonical_title if w else "") or getattr(tb, "title_snapshot", "") or "",
+                    "year": w.year if w else None,
+                    "poster_url": poster_url,
+                    "reason": tb.reason,
+                    "created_at": tb.created_at.isoformat(),
+                }
+            )
+        return out
 
 
 @router.post("/tombstones/{tombstone_id}/restore", dependencies=[Depends(require_admin)])
@@ -3330,6 +3926,9 @@ def restore_tombstone(tombstone_id: str):
 
 @router.get("/collections", dependencies=[Depends(require_api_auth)])
 def list_collections(adult_mode: str = Query(default="")):
+    from ...core.security import enforce_web_space_access
+
+    enforce_web_space_access(adult_mode or "exclude")
     return get_cached_json_response(
         f"collections:{(adult_mode or '').strip().lower()}",
         lambda: _list_collections_uncached(adult_mode))
@@ -3353,32 +3952,44 @@ def _list_collections_uncached(adult_mode: str = ""):
             if len(clean_hex) == 32:
                 order_idx[f"col_{clean_hex}"] = i
         from ...emby_server.router import MOVED_COLLECTION_NAMES
+        def _is_av_col(c) -> bool:
+            return assignments.get(f"col_{c.collection_id.hex}", "") == "av" \
+                or (c.name or "").startswith(("AV", "🔞"))
         def _is_midnight_col(c) -> bool:
             # 归属午夜或名带午夜标记都算午夜片单（改名去掉标记不丢隔离）
-            return assignments.get(f"col_{c.collection_id.hex}", "") == "midnight" \
+            return (not _is_av_col(c)) and (
+                assignments.get(f"col_{c.collection_id.hex}", "") == "midnight"
                 or _is_midnight_collection_name(c.name)
-        if adult_mode == "only":
+            )
+        if adult_mode == "av":
+            rows = [(c, cnt) for c, cnt in rows if _is_av_col(c)]
+        elif adult_mode == "only":
             rows = [(c, cnt) for c, cnt in rows if _is_midnight_col(c)]
         elif adult_mode == "all":
-            rows = [(c, cnt) for c, cnt in rows if c.name not in MOVED_COLLECTION_NAMES]
+            rows = [(c, cnt) for c, cnt in rows if not _is_av_col(c) and c.name not in MOVED_COLLECTION_NAMES]
         else:
             rows = [(c, cnt) for c, cnt in rows
-                    if c.name not in MOVED_COLLECTION_NAMES
+                    if not _is_av_col(c)
+                    and c.name not in MOVED_COLLECTION_NAMES
                     and not _is_midnight_col(c)]
         original_names = _collection_original_names(s)
         out = []
         for c, cnt in rows:
-            # RULE-05（v2.5.21）：混合片单成员按三档过滤计数/样例/标题
+            # RULE-05（v2.5.21 / V3.1.1）：混合片单成员按常规/午夜/AV 三空间严格过滤
             _mem_stmt = (
                 select(CollectionItem.work_id, Work.canonical_title)
                 .join(Work, Work.work_id == CollectionItem.work_id)
                 .where(CollectionItem.collection_id == c.collection_id)
                 .order_by(asc(CollectionItem.sort_order), asc(CollectionItem.created_at))
             )
-            if adult_mode == "only":
-                _mem_stmt = _mem_stmt.where(Work.primary_category == "午夜剧场")
+            if adult_mode == "av":
+                _mem_stmt = _mem_stmt.where(Work.classification_state == "av")
+            elif adult_mode == "only":
+                _mem_stmt = _mem_stmt.where(Work.classification_state != "av", Work.primary_category == "午夜剧场")
             elif adult_mode != "all":
-                _mem_stmt = _mem_stmt.where(Work.primary_category != "午夜剧场")
+                _mem_stmt = _mem_stmt.where(Work.classification_state != "av", Work.primary_category != "午夜剧场")
+            else:
+                _mem_stmt = _mem_stmt.where(Work.classification_state != "av")
             _mem = s.execute(_mem_stmt).all()
             cov_wids = [r[0] for r in _mem[:4]]
             member_titles = [r[1] for r in _mem]
@@ -3872,17 +4483,24 @@ def sync_status():
 
 @router.get("/mp-subscriptions", dependencies=[Depends(require_admin)])
 def list_mp_subscriptions(adult_mode: str = Query(default="exclude")):
-    """MP 订阅中心列表：30s 响应缓存（SWR 单飞），MP 同步/轻操作失效 mp-subs 键。"""
+    """MP 订阅中心列表：30s 响应缓存（SWR 单飞），严格三空间隔离（AV 独立域绝不混入 MP 常规订阅）。"""
     amode = (adult_mode or "exclude").strip().lower()
-    if amode not in ("exclude", "all", "only"):
+    if amode not in ("exclude", "all", "only", "av"):
         amode = "exclude"
+    enforce_web_space_access(amode)
     return get_cached_json_response(
         f"mp-subs:{amode}", lambda: _list_mp_subscriptions_uncached(amode))
 
 
 def _list_mp_subscriptions_uncached(amode: str):
-    """MP 订阅中心同步状态与订阅列表（只读），附追看状态，严格遵循常规/全库/午夜三态。"""
+    """MP 订阅中心同步状态与订阅列表（只读），附追看状态，严格遵循常规/午夜/AV 三空间硬隔离。"""
     data = dict(get_mp_subscriptions() or {})
+    if amode == "av":
+        # AV 独立域永久隔离 MoviePilot 常规/午夜影视订阅（未来单独联动 AVDB）
+        data["items"] = []
+        data["counts"] = {"total": 0, "today": 0, "missing": 0, "movie": 0, "tv": 0, "paused": 0, "ended": 0}
+        data["note"] = "AV 独立域不混入 MoviePilot 常规影视订阅（后续将独立联动 AVDB 订阅源）"
+        return data
     try:
         _alive, by_id, _dead = get_alive_works_snapshot()
         with Session() as s:
@@ -3937,6 +4555,7 @@ def get_watch_queue(
     if bucket not in ("queued", "watching"):
         raise HTTPException(status_code=400, detail="bucket must be queued|watching")
     amode = (adult_mode or "exclude").strip().lower()
+    enforce_web_space_access(amode)
     _alive, by_id, _dead = get_alive_works_snapshot()
     with Session() as s:
         infos = compute_watch_queue(s, adult_mode=amode)
@@ -3959,6 +4578,7 @@ def get_watch_queue(
         items.append({
             "work_id": str(w.work_id), "emby_id": w.work_id.hex,
             "media_type": w.media_type, "title": w.canonical_title,
+            "overview": (w.overview or "")[:140],
             "year": w.year, "rating": w.rating, "category": w.primary_category,
             "asset_status": w.asset_status, "best_quality": w.best_quality,
             "season_count": w.season_count, "episode_count": w.episode_count,
@@ -4078,19 +4698,29 @@ def add_emby_source(body: EmbySourceCreateReq):
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"连接或登录外部 Emby 失败：{exc}")
 
+    from ...domain.types import SourceRole, SyncDomain
+    from ...infra.av_store import swap_av_base_source
     from ...services.provider_credentials import encrypt_password
 
     mode = (body.mode or "provider_only").strip().lower()
-    if mode == "full":
+    raw_role = str(body.role or "").strip().lower()
+    raw_dom = str(body.default_sync_domain or "").strip().lower()
+    eff_domain = SyncDomain.AV.value if raw_dom == "av" else SyncDomain.FILM.value
+
+    if raw_role == SourceRole.OWNED_MEDIA.value or mode == "full":
         kind = "emby"
+        eff_role = SourceRole.OWNED_MEDIA.value
+        scan_en = True
         prov_en = True if body.provider_enabled is None else bool(body.provider_enabled)
     elif mode in ("favorites_only", "favorites_and_provider"):
-        # v2.5.37 仅拉收藏下线：旧客户端 mode 兼容映射纯供源池，
-        # 是否加入线路仍由 provider_enabled 独立开关决定。
         kind = "emby_provider"
+        eff_role = SourceRole.PROVIDER_STREAM.value
+        scan_en = False
         prov_en = (mode == "favorites_and_provider") if body.provider_enabled is None else bool(body.provider_enabled)
     else:
         kind = "emby_provider"
+        eff_role = SourceRole.PROVIDER_STREAM.value
+        scan_en = False
         prov_en = True if body.provider_enabled is None else bool(body.provider_enabled)
 
     with Session() as s:
@@ -4100,10 +4730,15 @@ def add_emby_source(body: EmbySourceCreateReq):
         next_prio = (max((int(p["provider_priority"]) for p in existing_provs), default=10) // 10 + 1) * 10
         src = Source(
             kind=kind,
+            role=eff_role,
+            default_sync_domain=eff_domain,
             name=name,
             base_url=base_url,
             secret_ref="db:user_token",
             enabled=True,
+            scan_enabled=scan_en,
+            playback_enabled=bool(prov_en),
+            is_default_base=False,
             config_json={
                 "access_token": tok,
                 # v2.4.54 密码加密存储（密钥与密文分离），401 自动重登用；明文不回显
@@ -4122,15 +4757,36 @@ def add_emby_source(body: EmbySourceCreateReq):
             health_status="ok",
         )
         s.add(src)
+        s.flush()
+        swap_info = None
+        if eff_role == SourceRole.OWNED_MEDIA.value and body.set_as_default_base:
+            if eff_domain == SyncDomain.AV.value:
+                swap_info = swap_av_base_source(s, new_source_id=src.source_id)
+            else:
+                for other in s.scalars(
+                    select(Source).where(
+                        Source.default_sync_domain == SyncDomain.FILM.value,
+                        Source.role == SourceRole.OWNED_MEDIA.value,
+                        Source.is_default_base.is_(True),
+                    )
+                ).all():
+                    if other.source_id != src.source_id:
+                        other.is_default_base = False
+                src.is_default_base = True
         s.commit()
         sid = str(src.source_id)
     clear_resolve_cache()
-    # 纯供源池接入不拉取任何影片；收藏/历史开同步开关后单向拉入
+    invalidate_response_keys("dashboard:")
+    # 纯供源池接入不拉取任何影片；基本盘可通过「同步」按钮或定时周期全量扫描入账
     return {
         "ok": True,
         "source_id": sid,
         "name": name,
         "kind": kind,
+        "role": eff_role,
+        "default_sync_domain": eff_domain,
+        "is_default_base": bool(body.set_as_default_base and eff_role == SourceRole.OWNED_MEDIA.value),
+        "swap_info": swap_info,
         "provider_enabled": prov_en,
         "sync": None,
     }
@@ -4222,6 +4878,7 @@ def toggle_source_progress_sync(source_id: str, body: ProviderToggleReq):
             src.config_json = cfg
         s.commit()
         name = display_source_name(src)
+    invalidate_response_keys("dashboard:")
     with Session() as s:
         chk = s.get(Source, sid)
         saved = progress_sync_enabled(chk) if chk else None
@@ -4649,7 +5306,8 @@ def _missing_center_uncached(amode: str):
     works = _filter_works_adult_mode(alive_all, amode)
     mode_wids = {w.work_id for w in works}
     missing_works = [w for w in works if is_work_missing_source(w)]
-    unmatched_works = [w for w in works if _is_unmatched_work(w)]
+    # AV 独立域绝不依赖 TMDB/IMDb，严禁将 AV 作品归为「无 TMDB 待匹配」
+    unmatched_works = [] if amode == "av" else [w for w in works if _is_unmatched_work(w)]
     with Session() as s:
         ps = get_provider_settings(s)
         stale_wids = set(
@@ -4690,16 +5348,26 @@ def _missing_center_uncached(amode: str):
                 st["total"] += 1
                 if availability == "current":
                     st["current"] += 1
-                if file_name and len(st["files"]) < 3 and file_name not in st["files"]:
-                    st["files"].append(file_name)
+                # v3.5.7：文件名可能是 URL 编码存量（%E5%B8%88…），显示前解码
+                _fn = urllib.parse.unquote(str(file_name)) if file_name else file_name
+                if _fn and len(st["files"]) < 3 and _fn not in st["files"]:
+                    st["files"].append(_fn)
         missing_ids = {w.work_id for w in missing_works}
         _wq_mc = compute_watch_queue(s, all_target_ids, adult_mode="all") if all_target_ids else {}
+        _av_meta_mc: Dict[uuid.UUID, Any] = {}
+        if amode == "av" and all_target_ids:
+            from ...models.schema import AvWorkMeta
+            for _am in s.scalars(select(AvWorkMeta).where(AvWorkMeta.work_id.in_(all_target_ids))).all():
+                _av_meta_mc[_am.work_id] = _am
+        _mc_pref = {"exclude": "regular", "all": "full", "only": "midnight", "av": "AV"}.get(amode, "regular")
 
         def _pack(w_list: List[Work]) -> List[Dict[str, Any]]:
             w_list.sort(key=lambda w: (w.rating or 0, w.year or 0), reverse=True)
             out_l = []
             for w in w_list:
                 meta = w.meta_json if isinstance(w.meta_json, dict) else {}
+                _am = _av_meta_mc.get(w.work_id)
+                _issues = [x for x in _missing_issue_types(w, missing_ids, stale_wids) if not (amode == "av" and x == "unmatched")]
                 out_l.append({
                     "work_id": str(w.work_id),
                     "emby_id": w.work_id.hex,
@@ -4707,16 +5375,17 @@ def _missing_center_uncached(amode: str):
                     "original_title": w.original_title,
                     "year": w.year,
                     "rating": w.rating,
-                    "category": w.primary_category,
-                    "top_group": category_top_group(w.primary_category or "", w.media_type),
+                    "category": (_am.primary_av_category if _am else w.primary_category),
+                    "top_group": (_am.primary_av_category if _am else category_top_group(w.primary_category or "", w.media_type)),
                     "media_type": w.media_type,
-                    "tmdb_id": w.tmdb_id,
-                    "imdb_id": w.imdb_id,
+                    "tmdb_id": "" if amode == "av" else w.tmdb_id,
+                    "imdb_id": "" if amode == "av" else w.imdb_id,
+                    "canonical_code": (_am.canonical_code if _am else ""),
                     "asset_status": w.asset_status,
                     "in_library": w.asset_status == "owned",
                     "source_label": work_source_label(w),
                     "identity_status": w.identity_status,
-                    "issue_types": _missing_issue_types(w, missing_ids, stale_wids),
+                    "issue_types": _issues,
                     "local_resource_count": int((resource_map.get(w.work_id) or {}).get("current") or 0),
                     "local_resource_total": int((resource_map.get(w.work_id) or {}).get("total") or 0),
                     "local_playable": bool((resource_map.get(w.work_id) or {}).get("current")),
@@ -4727,7 +5396,7 @@ def _missing_center_uncached(amode: str):
                     "is_favorite": bool(w.is_favorite), "favorite_intent": favorite_intent_of(w),
                     "is_played": bool(w.is_played),
                     "is_finished": bool((_wq_mc.get(w.work_id) or {}).get("is_finished")),
-                    "poster_url": f"/emby/Items/{w.work_id.hex}/Images/Primary?raw=1",
+                    "poster_url": f"/{_mc_pref}/emby/Items/{w.work_id.hex}/Images/Primary?raw=1",
                 })
             return out_l
 
@@ -5239,6 +5908,7 @@ def batch_works_action(body: BatchWorksActionReq):
         raise HTTPException(status_code=403, detail="仅管理员可操作")
     affected = 0
     now = utcnow()
+    _fav_wids: List[uuid.UUID] = []
     with Session() as s:
         if body.action == "category" and body.category in STANDARD_CATEGORIES:
             for wid in wids:
@@ -5303,6 +5973,8 @@ def batch_works_action(body: BatchWorksActionReq):
                 w = s.get(Work, wid)
                 if w:
                     apply_work_favorite(s, w, val, note="批量收藏", loved=True)  # VL 内批量收藏=真收藏（2026-12-22 哥哥定）
+                    if val:
+                        _fav_wids.append(wid)
                     affected += 1
         elif body.action in ("pin", "unpin"):
             val = body.action == "pin"
@@ -5340,6 +6012,27 @@ def batch_works_action(body: BatchWorksActionReq):
                     )
                     affected += 1
         s.commit()
+    # v3.5.10 哥哥定：批量收藏 AV 且库里没资源 → 逐部自动加入 AVDB 订阅（已订不重复）
+    _auto_subscribed = 0
+    _auto_sub_errors: List[str] = []
+    if _fav_wids:
+        try:
+            from ...services.avdb_sync import maybe_auto_subscribe_on_favorite
+            with Session() as s2:
+                for _wid in _fav_wids:
+                    _w2 = s2.get(Work, _wid)
+                    if _w2 is None:
+                        continue
+                    _r = maybe_auto_subscribe_on_favorite(s2, _w2)
+                    if _r.get("auto_subscribed"):
+                        _auto_subscribed += 1
+                    elif _r.get("auto_subscribe_error"):
+                        _auto_sub_errors.append(str(_r["auto_subscribe_error"]))
+                s2.commit()
+            if _auto_subscribed:
+                invalidate_response_keys("dashboard:")
+        except Exception as exc:
+            _auto_sub_errors.append(str(exc))
     if body.action in ("category", "tombstone"):
         invalidate_all_read_caches()  # 结构性批量变更
     elif body.action == "collection":
@@ -5348,7 +6041,9 @@ def batch_works_action(body: BatchWorksActionReq):
     else:
         # 批量收藏/已看/置顶为轻操作：快照已逐部补丁，只失效轻量键
         invalidate_light_caches()
-    return {"ok": True, "affected": affected}
+    return {"ok": True, "affected": affected,
+            "auto_subscribed": _auto_subscribed,
+            "auto_subscribe_errors": _auto_sub_errors}
 
 
 # 备份文件路由已拆至 backup_routes.py（阶段3），原位置挂载保顺序
@@ -5396,7 +6091,7 @@ def read_custom_cover_status(scope: str = Query(default="shared"), item_id: str 
                              level: str = Query(default="")):
     """自定义封面状态：指定范围+层级是否有上传封面（删除后恢复自生成）。"""
     scope_map = {"shared": "shared", "regular": "living_room", "full": "normal",
-                 "midnight": "midnight_only", "living_room": "living_room",
+                 "midnight": "midnight_only", "av": "av", "living_room": "living_room",
                  "normal": "normal", "midnight_only": "midnight_only"}
     if scope not in scope_map or not item_id:
         raise HTTPException(status_code=400, detail="scope / item_id 无效")
@@ -5528,7 +6223,22 @@ def set_work_favorite(work_id: str, body: FlagToggleReq):
         clear_root_boxsets_cache()
     except Exception:
         pass
-    return {"ok": True, "work_id": work_id, "is_favorite": bool(intent), "favorite_intent": intent}
+    # v3.5.10 哥哥定：AV 收藏且库里没资源 → 自动加入 AVDB 订阅（取消收藏不连带取消）
+    _auto_sub: dict[str, Any] = {}
+    if intent:
+        try:
+            from ...services.avdb_sync import maybe_auto_subscribe_on_favorite
+            with Session() as s2:
+                _w2 = s2.get(Work, wid)
+                if _w2 is not None:
+                    _auto_sub = maybe_auto_subscribe_on_favorite(s2, _w2)
+                    s2.commit()
+            if _auto_sub.get("auto_subscribed"):
+                invalidate_response_keys("dashboard:")
+        except Exception as exc:
+            _auto_sub = {"auto_subscribe_error": str(exc)}
+    return {"ok": True, "work_id": work_id, "is_favorite": bool(intent),
+            "favorite_intent": intent, **_auto_sub}
 
 
 @router.post("/works/{work_id}/played", dependencies=[Depends(require_api_auth)])
@@ -5760,12 +6470,17 @@ def save_backup_settings(body: BackupSettingsReq):
 
 
 @router.post("/backups/run", dependencies=[Depends(require_admin)])
-def run_backup_now():
-    fp = export_portable_backup()
+def run_backup_now(exclude_av: bool = Query(default=False)):
+    if exclude_av:
+        from ...services.full_backup import export_full_backup
+        res = export_full_backup(exclude_av=True)
+        fp = res if isinstance(res, str) else (res.get("path") or res.get("file") or "")
+    else:
+        fp = export_portable_backup()
     # v2.4.88：手动备份后失效 dashboard 缓存，否则快照列表/上次备份时间不刷新，看着像没效果
     invalidate_response_keys("dashboard:")
     with Session() as s:
-        return {"ok": True, "file": fp, "backup_settings": get_backup_settings(s)}
+        return {"ok": True, "file": fp, "exclude_av": bool(exclude_av), "backup_settings": get_backup_settings(s)}
 
 
 @router.post("/settings/virtual-media-source", dependencies=[Depends(require_admin)])
@@ -5773,6 +6488,7 @@ def toggle_virtual_media_source(body: VirtualMediaSourceToggleReq):
     with Session() as s:
         s.merge(AppState(key="virtual_media_source", value={"enabled": body.enabled}))
         s.commit()
+    invalidate_response_keys("dashboard:")
     return {"ok": True, "virtual_media_source": body.enabled}
 
 
@@ -5788,6 +6504,7 @@ def read_view_mode(adult_mode: str = Query(default="")):
 @router.get("/settings/emby-views", dependencies=[Depends(require_api_auth)])
 def read_emby_views_settings(adult_mode: str = Query(default="")):
     """返回 Vidora / Emby 首页所有可映射媒体库的粒度、呈现形态、片单提升、排序与显隐状态（严格按三态模式隔离）。"""
+    enforce_web_space_access(adult_mode or "exclude")
     return get_cached_json_response(
         f"emby-views:{(adult_mode or '').strip().lower()}",
         lambda: _read_emby_views_uncached(adult_mode))
@@ -5817,8 +6534,71 @@ def _read_emby_views_uncached(adult_mode: str = ""):
         vcfg = get_emby_views_settings(s, mode=mapping_mode_for_adult(adult_mode))
         mm = str(vcfg.get("midnight_mode") or "normal")
         amode = str(adult_mode or "").strip().lower()
-        if amode not in ("all", "exclude", "only"):
+        if amode not in ("all", "exclude", "only", "av"):
             amode = "only" if mm == "midnight_only" else ("exclude" if mm == "living_room" else "all")
+        if amode == "av":
+            # v3.5.6 AV 映射完全参考常规：默认只有一级主映射（6 大类），
+            # 二级分类收在一级合集内，可拖序/显隐/改名/平铺-合集/升主。
+            from ...domain.av.classifier import AV_CATEGORY_TREE, AV_VIRTUAL_LIBRARIES
+            from ...db.session import mapping_display_name as _mdn_av
+            from ...infra.av_store import get_av_kpi_summary, query_av_by_category
+            kpi = get_av_kpi_summary(s)
+            dmodes_av = dict(vcfg.get("display_modes") or {})
+            hidden_av = set(vcfg.get("hidden") or [])
+            order_av = {n: i for i, n in enumerate(vcfg.get("order") or [])}
+            promoted_av = list(vcfg.get("promoted_boxsets") or [])
+            av_items = []
+            for idx, (gname, kids) in enumerate(AV_CATEGORY_TREE):
+                cnt = len(query_av_by_category(s, gname))
+                if cnt <= 0:
+                    continue
+                dm = dmodes_av.get(gname, "boxsets")
+                av_items.append({
+                    "id": f"av_grp_{idx:02d}", "name": gname, "original_name": gname,
+                    "rename_key": gname, "display_name": _mdn_av(vcfg, gname, gname),
+                    "is_renamed": _mdn_av(vcfg, gname, gname) != gname,
+                    "group": "AV 一级主映射", "kind": "片单合集" if dm == "boxsets" else "一级主库",
+                    "count": cnt, "work_count": cnt,
+                    "sub_count": sum(1 for k in kids if len(query_av_by_category(s, k)) > 0),
+                    "display_mode": dm, "supports_dual_mode": True,
+                    "sublist_key": f"av_grp_{idx:02d}", "is_promoted": False, "promoted_id": "",
+                    "visible": gname not in hidden_av and f"av_grp_{idx:02d}" not in hidden_av,
+                    "desc": "一级菜单 · 合集内含二级分类，可平铺或任一二级升为主映射",
+                    "_rank": order_av.get(gname, 20 + idx),
+                })
+            for pid in promoted_av:
+                if not str(pid).startswith("av_cat_"):
+                    continue
+                try:
+                    cidx = int(str(pid)[len("av_cat_"):])
+                    cname = AV_VIRTUAL_LIBRARIES[cidx]
+                except Exception:
+                    continue
+                parent = next((g for g, kids in AV_CATEGORY_TREE if cname in kids), "AV")
+                cnt = len(query_av_by_category(s, cname))
+                av_items.append({
+                    "id": f"av_cat_{cidx:02d}", "name": cname, "original_name": cname,
+                    "rename_key": f"av_cat_{cidx:02d}",
+                    "display_name": _mdn_av(vcfg, f"av_cat_{cidx:02d}", cname),
+                    "is_renamed": _mdn_av(vcfg, f"av_cat_{cidx:02d}", cname) != cname,
+                    "group": "已升主映射", "kind": "二级升主", "count": cnt, "work_count": cnt,
+                    "sub_count": 0, "display_mode": "flat", "supports_dual_mode": False,
+                    "sublist_key": "", "is_promoted": True, "promoted_id": f"av_cat_{cidx:02d}",
+                    "promoted_parent": parent,
+                    "visible": f"av_cat_{cidx:02d}" not in hidden_av,
+                    "desc": f"由「{parent}」二级分类升为主映射（随时可撤回）",
+                    "_rank": order_av.get(f"av_cat_{cidx:02d}", order_av.get(parent, 20) + 0.5),
+                })
+            av_items.sort(key=lambda x: x.pop("_rank"))
+            for i, it in enumerate(av_items):
+                it["position"] = i + 1
+            return {
+                "adult_mode": "av", "midnight_mode": "av_only", "kpi": kpi,
+                "items": av_items, "order": vcfg.get("order") or [],
+                "hidden": list(hidden_av), "granularity": str(vcfg.get("granularity") or "fine"),
+                "display_modes": dmodes_av, "promoted_boxsets": promoted_av,
+                "display_names": dict(vcfg.get("display_names") or {}),
+            }
         _wq = compute_watch_queue(s, adult_mode=amode)
         _queued_ids = set(bucket_ids(_wq, "queued"))
         cat_counts: Dict[str, int] = {}
@@ -6112,7 +6892,7 @@ def save_emby_views_settings(body: EmbyViewsSettingsReq):
                         _merged[str(_k).strip()] = str(_v).strip()[:40]
                     else:
                         _merged.pop(str(_k).strip(), None)
-                _all_items = _read_emby_views_uncached(scope_amode if scope_amode in ("all", "exclude", "only") else "all")["items"]
+                _all_items = _read_emby_views_uncached(scope_amode if scope_amode in ("all", "exclude", "only", "av") else "all")["items"]
                 _seen = {}
                 for _it in _all_items:
                     _disp = _mdn2({"display_names": _merged}, _it["rename_key"], _it["original_name"])
@@ -6146,8 +6926,42 @@ def _get_all_mapping_sublists_uncached(adult_mode: str = ""):
         vcfg = get_emby_views_settings(s, mode=mapping_mode_for_adult(adult_mode))
         mm = str(vcfg.get("midnight_mode") or "normal")
         amode = str(adult_mode or "").strip().lower()
-        if amode not in ("all", "exclude", "only"):
+        if amode not in ("all", "exclude", "only", "av"):
             amode = "only" if mm == "midnight_only" else ("exclude" if mm == "living_room" else "all")
+        if amode == "av":
+            from ...domain.av.classifier import AV_CATEGORY_TREE, AV_VIRTUAL_LIBRARIES
+            from ...infra.av_store import query_av_by_category
+            promoted_av = set(vcfg.get("promoted_boxsets") or [])
+            ss_av = vcfg.get("sublist_settings") or {}
+            containers_av = []
+            for idx, (gname, kids) in enumerate(AV_CATEGORY_TREE):
+                ckey = f"av_grp_{idx:02d}"
+                if len(query_av_by_category(s, gname)) <= 0:
+                    continue
+                cfg = ss_av.get(ckey) or {}
+                hset = set(cfg.get("hidden") or [])
+                order_list = list(cfg.get("order") or [])
+                rank = {x: i for i, x in enumerate(order_list)}
+                items_av = []
+                for kname in kids:
+                    cnt = len(query_av_by_category(s, kname))
+                    if cnt <= 0:
+                        continue
+                    cid = f"av_cat_{AV_VIRTUAL_LIBRARIES.index(kname):02d}"
+                    items_av.append({
+                        "id": cid, "name": kname, "kind": "sublist", "count": cnt,
+                        "visible": cid not in hset and cid not in promoted_av,
+                        "deletable": False, "can_promote": True,
+                        "promoted": cid in promoted_av,
+                        "_rank": rank.get(cid, 99),
+                    })
+                items_av.sort(key=lambda x: x.pop("_rank"))
+                containers_av.append({
+                    "key": ckey, "name": gname, "active": True, "visible": True,
+                    "desc": "AV 一级合集内二级分类编排", "count": len(items_av),
+                    "items": items_av,
+                })
+            return {"containers": containers_av}
         promoted_set = set(vcfg.get("promoted_boxsets") or [])
         my_hidden = set(get_collections_hidden(s, mode=amode))
         ss_all = vcfg.get("sublist_settings") or {}
@@ -6239,7 +7053,7 @@ def save_mapping_sublist(container_key: str, body: SublistSaveReq):
     from ...emby_server.router import clear_root_boxsets_cache
 
     ckey = str(container_key or "").strip()
-    if ckey != "my" and ckey not in VALID_SUBLIST_CONTAINERS:
+    if ckey != "my" and ckey not in VALID_SUBLIST_CONTAINERS and not ckey.startswith("av_grp_"):
         raise HTTPException(status_code=400, detail=f"unknown container_key: {ckey}")
     clean_order = list(dict.fromkeys(str(x).strip() for x in body.order if str(x).strip()))
     clean_hidden = list(dict.fromkeys(str(x).strip() for x in body.hidden if str(x).strip()))
@@ -6361,7 +7175,7 @@ def _warm_routes_caches() -> None:
     # 与前端真实首屏 works 参数（featured/48，午夜 adult=only 无分类参）
     # 全部热完，再热映射/订阅/历史。旧实现 works 用默认 recent/36 且
     # 排在三档映射之后（实测整轮约 13s），前端首屏永远命不中预热。
-    for _amode in ("exclude", "all", "only"):
+    for _amode in ("exclude", "all", "only", "av"):
         get_cached_json_response(
             f"dashboard:{_amode}:True",
             lambda _a=_amode: _dashboard_uncached(_a, _WarmRequest()))
@@ -6377,7 +7191,7 @@ def _warm_routes_caches() -> None:
                        adult_mode=_amode)
         except Exception:
             pass
-    for _amode in ("exclude", "all", "only"):
+    for _amode in ("exclude", "all", "only", "av"):
         get_cached_json_response(
             f"emby-views:{_amode}",
             lambda _a=_amode: _read_emby_views_uncached(_a))
@@ -6392,6 +7206,958 @@ def _warm_routes_caches() -> None:
     except Exception:
         pass
     get_history_entries_cached(_build_watch_history_entries)
+
+
+class SpaceLockIn(BaseModel):
+    password: Optional[str] = None
+    login_alias: Optional[str] = None
+    clear_password: bool = False
+    clear_alias: bool = False
+
+
+@router.get("/space-locks", dependencies=[Depends(require_admin)])
+def get_space_locks():
+    """V3 三空间独立加锁与自定义路径状态（常规 / 午夜 / AV）。"""
+    from ...domain.types import Space
+    from ...gateway.emby.full_deprecation import load_space_route_config
+    from ...infra.auth_store import ensure_super_grants
+    from ...models.schema import UserModeGrant
+    from ...services.users import ensure_admin
+
+    rcfg = load_space_route_config()
+    with Session() as s:
+        admin = ensure_admin(s)
+        ensure_super_grants(s, admin)
+        s.commit()
+        items = []
+        for sp in (Space.REGULAR, Space.MIDNIGHT, Space.AV):
+            g = s.get(UserModeGrant, (admin.user_id, sp.value))
+            items.append({
+                "space": sp.value,
+                "has_grant": bool(g and g.revoked_at is None),
+                "has_space_password": bool(g and g.space_password_hash),
+                "login_alias": (g.login_alias if g else None),
+                "custom_path_slug": rcfg.custom_slugs.get(sp),
+                "hide_default_slug": sp in rcfg.hide_default_for,
+                "space_permission_version": int(g.space_permission_version or 1) if g else 1,
+            })
+        return {"username": admin.username, "spaces": items}
+
+
+@router.post("/space-locks/{space}", dependencies=[Depends(require_admin)])
+def update_space_lock(space: str, body: SpaceLockIn):
+    """V3 设置/修改/清除指定空间的独立密码与登录别名（改锁只踢本空间旧会话，不踢客厅常规服）。"""
+    from ...domain.types import Space
+    from ...infra.auth_store import ensure_super_grants, set_space_lock
+    from ...services.users import ensure_admin
+
+    try:
+        sp = Space(space.strip().lower())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="非法空间，仅支持 regular / midnight / av") from exc
+    with Session() as s:
+        admin = ensure_admin(s)
+        ensure_super_grants(s, admin)
+        try:
+            g = set_space_lock(
+                s,
+                admin.user_id,
+                sp,
+                password=body.password,
+                login_alias=body.login_alias,
+                clear_password=body.clear_password,
+                clear_alias=body.clear_alias,
+                revoke_existing=True,
+            )
+            s.commit()
+        except ValueError as exc:
+            s.rollback()
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "space": sp.value,
+            "has_space_password": bool(g.space_password_hash),
+            "login_alias": g.login_alias,
+            "space_permission_version": int(g.space_permission_version or 1),
+        }
+
+
+# ---------------------------------------------------------------------------
+# V3.1 多源角色校准、飞牛 AV 可更换基本盘、115 仅记账导入与可撤销复核台 API
+# ---------------------------------------------------------------------------
+class SourceRoleUpdateIn(BaseModel):
+    role: Optional[str] = None
+    default_sync_domain: Optional[str] = None
+    enabled: Optional[bool] = None
+    scan_enabled: Optional[bool] = None
+    playback_enabled: Optional[bool] = None
+    is_default_base: Optional[bool] = None
+
+
+class SourceCalibrateIn(BaseModel):
+    dry_run: bool = True
+
+
+class AvBaseSwapIn(BaseModel):
+    new_source_id: str
+    old_source_id: Optional[str] = None
+
+
+class AvLedgerImportIn(BaseModel):
+    manifest_text: str
+    fmt: str = "auto"
+    source_name: str = "115 AV 记账索引"
+    library_name: str = "115索引"
+    dry_run: bool = False
+
+
+class ReviewConfirmIn(BaseModel):
+    space: str  # regular | midnight | av
+    category: str = ""
+    note: str = ""
+
+
+@router.get("/sources/roles", dependencies=[Depends(require_api_auth)])
+def list_source_roles():
+    """V3.1 完整来源能力矩阵（按基本盘 / 供源池 / 记账索引 / 外部集成四角色呈现）。"""
+    with Session() as s:
+        rows = s.scalars(select(Source).order_by(Source.created_at)).all()
+        rows = sorted(rows, key=provider_sort_key)
+        items = []
+        for r in rows:
+            cfg = r.config_json if isinstance(r.config_json, dict) else {}
+            items.append({
+                "source_id": str(r.source_id),
+                "name": str(r.name or ""),
+                "custom_name": display_source_name(r),
+                "kind": str(r.kind or ""),
+                "role": str(r.role or "owned_media"),
+                "default_sync_domain": str(r.default_sync_domain or "film"),
+                "enabled": bool(r.enabled),
+                "scan_enabled": bool(getattr(r, "scan_enabled", True)),
+                "playback_enabled": bool(getattr(r, "playback_enabled", True)),
+                "is_default_base": bool(getattr(r, "is_default_base", False)),
+                "health_status": str(r.health_status or "unknown"),
+                "progress_sync": progress_sync_enabled(r),
+                "provider_priority": int(cfg.get("provider_priority", 100) or 100),
+                "last_success_at": r.last_success_at.isoformat() if r.last_success_at else None,
+                "last_error": str(r.last_error or ""),
+            })
+        return {"total": len(items), "items": items}
+
+
+@router.post("/sources/{source_id}/role", dependencies=[Depends(require_admin)])
+def update_source_role(source_id: str, body: SourceRoleUpdateIn):
+    """V3.1 单独配置来源角色、采集大域与扫描/播放能力（强制 MP 与记账索引不可播）。"""
+    from ...domain.types import SourceRole, SyncDomain
+
+    try:
+        sid = uuid.UUID(source_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="非法 source_id") from exc
+
+    with Session() as s:
+        src = s.get(Source, sid)
+        if src is None:
+            raise HTTPException(status_code=404, detail="来源不存在")
+        if body.role is not None:
+            try:
+                src.role = SourceRole(body.role.strip().lower()).value
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="非法角色，仅支持 owned_media/provider_stream/ledger_index/integration") from exc
+        if body.default_sync_domain is not None:
+            try:
+                src.default_sync_domain = SyncDomain(body.default_sync_domain.strip().lower()).value
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="非法采集大域，仅支持 film/av/ignore") from exc
+        if body.enabled is not None:
+            src.enabled = bool(body.enabled)
+        if body.scan_enabled is not None:
+            src.scan_enabled = bool(body.scan_enabled)
+        if body.playback_enabled is not None:
+            src.playback_enabled = bool(body.playback_enabled)
+        if body.is_default_base is not None:
+            src.is_default_base = bool(body.is_default_base)
+
+        if body.role is not None or body.default_sync_domain is not None or body.enabled is not None:
+            _cfg_lock = dict(src.config_json or {})
+            _cfg_lock["manual_role_locked"] = True
+            src.config_json = _cfg_lock
+
+        # 同步 Emby 来源 kind 与默认基本盘切换语义（支持卡片行内把任意外部 Emby 切为常规/AV 基本盘或供源池）
+        swap_info = None
+        if src.role == SourceRole.INTEGRATION.value:
+            src.scan_enabled = False
+            src.playback_enabled = False
+            src.is_default_base = False
+        elif src.role == SourceRole.LEDGER_INDEX.value:
+            src.playback_enabled = False
+            src.is_default_base = False
+        elif src.role == SourceRole.PROVIDER_STREAM.value:
+            if src.kind == "emby":
+                src.kind = "emby_provider"
+            src.scan_enabled = False
+            src.is_default_base = False
+            if body.enabled is not None:
+                src.playback_enabled = bool(src.enabled)
+                cfg = dict(src.config_json or {})
+                cfg["provider_enabled"] = bool(src.enabled)
+                if src.enabled and cfg.get("v31_disabled_reason") == "pornemby_phase1_default_off":
+                    cfg["pornemby_phase2_explicit_enable"] = True
+                src.config_json = cfg
+        elif src.role == SourceRole.OWNED_MEDIA.value:
+            if src.kind in ("emby_provider", "emby_favorites"):
+                src.kind = "emby"
+            src.scan_enabled = bool(src.enabled)
+            src.playback_enabled = bool(src.enabled)
+            if body.is_default_base:
+                if src.default_sync_domain == SyncDomain.AV.value:
+                    from ...infra.av_store import swap_av_base_source
+                    swap_info = swap_av_base_source(s, new_source_id=src.source_id)
+                else:
+                    for other in s.scalars(
+                        select(Source).where(
+                            Source.default_sync_domain == SyncDomain.FILM.value,
+                            Source.role == SourceRole.OWNED_MEDIA.value,
+                            Source.is_default_base.is_(True),
+                        )
+                    ).all():
+                        if other.source_id != src.source_id:
+                            other.is_default_base = False
+                    src.is_default_base = True
+
+        s.commit()
+        clear_resolve_cache()
+        invalidate_response_keys("dashboard:")
+        return {
+            "ok": True,
+            "source_id": str(src.source_id),
+            "kind": src.kind,
+            "role": src.role,
+            "default_sync_domain": src.default_sync_domain,
+            "enabled": src.enabled,
+            "scan_enabled": src.scan_enabled,
+            "playback_enabled": src.playback_enabled,
+            "is_default_base": src.is_default_base,
+            "swap_info": swap_info,
+        }
+
+
+@router.post("/sources/calibrate", dependencies=[Depends(require_admin)])
+def run_sources_calibration(body: SourceCalibrateIn):
+    """V3.1 来源角色批量校准（支持 dry_run 预览与实写，校准 MP 集成源与默认关闭外部 Porn）。"""
+    from ...infra.source_calibrator import calibrate_sources
+
+    with Session() as s:
+        res = calibrate_sources(s, dry_run=bool(body.dry_run))
+        if not body.dry_run:
+            s.commit()
+            invalidate_response_keys("dashboard:")
+        return res
+
+
+@router.post("/sources/av-base/swap", dependencies=[Depends(require_admin)])
+def swap_av_base(body: AvBaseSwapIn):
+    """V3.1 可更换 AV 基本盘（飞牛 AV A -> B 零丢账、零重置个人状态）。"""
+    from ...infra.av_store import swap_av_base_source
+
+    try:
+        new_id = uuid.UUID(body.new_source_id)
+        old_id = uuid.UUID(body.old_source_id) if body.old_source_id else None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="非法 source_id") from exc
+
+    with Session() as s:
+        try:
+            res = swap_av_base_source(s, new_source_id=new_id, old_source_id=old_id)
+            s.commit()
+        except ValueError as exc:
+            s.rollback()
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        invalidate_all_read_caches()
+        return {"ok": True, **res}
+
+
+@router.post("/av/import-ledger", dependencies=[Depends(require_admin)])
+def import_av_ledger(body: AvLedgerImportIn):
+    """V3.1 115 / 本地清单批量导入 AV 独立账本（只记账标橙，绝不标可播）。"""
+    from ...adapters.av_pipeline.ledger_importer import import_av_ledger_manifest
+
+    with Session() as s:
+        res = import_av_ledger_manifest(
+            s,
+            body.manifest_text,
+            fmt=body.fmt,
+            source_name=body.source_name,
+            library_name=body.library_name,
+            dry_run=bool(body.dry_run),
+        )
+        if not body.dry_run:
+            s.commit()
+            invalidate_all_read_caches()
+        return res
+
+
+@router.get("/review-queue", dependencies=[Depends(require_api_auth)])
+def list_review_queue(
+    limit: int = Query(default=60, ge=1, le=200),
+    adult_mode: str = Query(default=""),
+):
+    """V3.1/V3.4.1 边界灰区与 AV 分类复核台（支持按空间分轨过滤，常规不泄敏感灰区）。"""
+    from ...models.schema import AvWorkMeta, ClassificationDecision
+
+    amode = str(adult_mode or "").strip().lower()
+    if amode:
+        enforce_web_space_access(amode)
+
+    with Session() as s:
+        # 常规空间纯净视角：直接返回空队列与 0 计数，绝不泄露午夜或 AV 待审核敏感信息
+        if amode == "exclude":
+            return {
+                "counts": {"pending_total": 0, "midnight_grey_total": 0, "av_pending_total": 0},
+                "items": [],
+            }
+        # 统一与 dashboard / 侧栏活跃库同口径，不捞出已隐藏初始源的旧数据
+        works = _alive_works_list(s)
+        works.sort(key=lambda x: x.updated_at or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+        items = []
+        counts = {"pending_total": 0, "midnight_grey_total": 0, "av_pending_total": 0}
+        for w in works:
+            is_av_w = str(w.classification_state or "") == "av" or str(w.primary_category or "") == "AV"
+            is_pending = (str(w.review_status or "") == "pending")
+            is_mid_grey = (
+                (not is_av_w)
+                and (str(w.classification_state or "") == "midnight" or str(w.primary_category or "") == "午夜剧场")
+                and not (w.tmdb_id or "").strip()
+                and not (w.douban_id or "").strip()
+                and not bool(w.category_locked)
+            )
+            if not is_pending and not is_mid_grey:
+                continue
+            if is_av_w:
+                counts["av_pending_total"] += 1
+            else:
+                counts["midnight_grey_total"] += 1
+            counts["pending_total"] += 1
+            if amode == "only" and is_av_w:
+                continue
+            if amode == "av" and not is_av_w:
+                continue
+            if len(items) < limit:
+                avm = s.get(AvWorkMeta, w.work_id)
+                last_dec = s.scalar(
+                    select(ClassificationDecision)
+                    .where(ClassificationDecision.work_id == w.work_id)
+                    .order_by(ClassificationDecision.created_at.desc())
+                )
+                items.append({
+                    "work_id": str(w.work_id),
+                    "title": w.canonical_title,
+                    "year": w.year,
+                    "media_type": w.media_type,
+                    "classification_state": w.classification_state,
+                    "primary_category": w.primary_category,
+                    "review_status": w.review_status,
+                    "asset_status": w.asset_status,
+                    "tmdb_id": w.tmdb_id or "",
+                    "douban_id": w.douban_id or "",
+                    "reason": "av_low_confidence" if str(w.classification_state or "") == "av" else (
+                        "midnight_no_official_id" if is_mid_grey else "legacy_pending_review"
+                    ),
+                    "av_meta": ({
+                        "canonical_code": avm.canonical_code,
+                        "primary_av_category": avm.primary_av_category,
+                        "av_tags": avm.av_tags or [],
+                        "is_playable": bool(avm.is_playable),
+                    } if avm else None),
+                    "can_undo": bool(last_dec and last_dec.decision_status == "confirmed" and last_dec.previous_space),
+                })
+        return {"counts": counts, "items": items}
+
+
+@router.post("/review-queue/{work_id}/confirm", dependencies=[Depends(require_admin)])
+def confirm_review_item(work_id: str, body: ReviewConfirmIn):
+    """V3.1 复核确认（强制执行 L0 安全域边界：AV 域作品严禁被移入常规/午夜，记录完整可撤销审计）。"""
+    from ...domain.av.classifier import resolve_space_and_category
+    from ...domain.types import Space, SyncDomain
+    from ...models.schema import AvWorkMeta, ClassificationDecision
+
+    try:
+        wid = uuid.UUID(work_id)
+        target_space = Space(body.space.strip().lower())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="非法 work_id 或 space（仅支持 regular/midnight/av）") from exc
+
+    with Session() as s:
+        w = s.get(Work, wid)
+        if w is None:
+            raise HTTPException(status_code=404, detail="作品不存在")
+        avm = s.get(AvWorkMeta, wid)
+        src_domain = SyncDomain.AV if (avm is not None or str(w.classification_state or "") == "av") else SyncDomain.FILM
+        cur_space = (
+            Space.AV if str(w.classification_state or "") == "av"
+            else (Space.MIDNIGHT if str(w.classification_state or "") == "midnight" else Space.REGULAR)
+        )
+        decision = resolve_space_and_category(
+            source_sync_domain=src_domain,
+            current_space=cur_space,
+            auto_space=cur_space,
+            auto_category=w.primary_category,
+            manual_locked=True,
+            locked_space=target_space,
+            locked_category=body.category.strip(),
+        )
+        if decision.conflict_pending:
+            s.add(
+                ClassificationDecision(
+                    work_id=wid,
+                    space=Space.AV.value,
+                    source_kind="manual_single",
+                    category=w.primary_category,
+                    confidence=1.0,
+                    evidence_json={"attempted_space": target_space.value, "reason": decision.conflict_reason},
+                    locked=False,
+                    decision_status="conflict_pending",
+                    previous_space=cur_space.value,
+                    previous_category=w.primary_category,
+                    reviewed_by="admin",
+                )
+            )
+            s.commit()
+            raise HTTPException(status_code=400, detail="L0 安全域拦截：AV 域作品禁止移入常规或午夜空间")
+
+        prev_space = cur_space.value
+        prev_cat = str(w.primary_category or "")
+        w.classification_state = "normal" if target_space == Space.REGULAR else target_space.value
+        if target_space == Space.MIDNIGHT:
+            w.primary_category = body.category.strip() or "午夜剧场"
+        elif target_space == Space.AV:
+            w.primary_category = "AV"
+            if avm is not None and body.category.strip():
+                avm.primary_av_category = body.category.strip()
+        elif body.category.strip():
+            w.primary_category = body.category.strip()
+        elif w.primary_category == "午夜剧场":
+            w.primary_category = "电影"
+        w.category_locked = True
+        w.review_status = "confirmed"
+
+        s.add(
+            ClassificationDecision(
+                work_id=wid,
+                space=target_space.value,
+                source_kind="manual_single",
+                category=body.category.strip() or w.primary_category,
+                confidence=1.0,
+                evidence_json={"note": body.note.strip()},
+                locked=True,
+                decision_status="confirmed",
+                previous_space=prev_space,
+                previous_category=prev_cat,
+                reviewed_by="admin",
+            )
+        )
+        s.commit()
+        invalidate_all_read_caches()
+        return {
+            "ok": True,
+            "work_id": str(wid),
+            "space": target_space.value,
+            "primary_category": w.primary_category,
+            "previous_space": prev_space,
+            "previous_category": prev_cat,
+        }
+
+
+@router.post("/review-queue/{work_id}/undo", dependencies=[Depends(require_admin)])
+def undo_review_item(work_id: str):
+    """V3.1 撤销最近一次人工复核确认，恢复原空间与分类并回到待复核状态（P2-5）。"""
+    from ...models.schema import ClassificationDecision
+
+    try:
+        wid = uuid.UUID(work_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="非法 work_id") from exc
+
+    with Session() as s:
+        w = s.get(Work, wid)
+        if w is None:
+            raise HTTPException(status_code=404, detail="作品不存在")
+        last_dec = s.scalar(
+            select(ClassificationDecision)
+            .where(
+                ClassificationDecision.work_id == wid,
+                ClassificationDecision.decision_status == "confirmed",
+            )
+            .order_by(ClassificationDecision.created_at.desc())
+        )
+        if last_dec is None or not last_dec.previous_space:
+            raise HTTPException(status_code=404, detail="无可撤销的复核记录")
+        w.classification_state = "normal" if last_dec.previous_space == "regular" else last_dec.previous_space
+        if last_dec.previous_category:
+            w.primary_category = last_dec.previous_category
+        w.category_locked = False
+        w.review_status = "pending"
+        last_dec.decision_status = "undone"
+        s.commit()
+        invalidate_all_read_caches()
+        return {
+            "ok": True,
+            "work_id": str(wid),
+            "restored_space": last_dec.previous_space,
+            "restored_category": w.primary_category,
+        }
+
+
+# ---------------------------------------------------------------------------
+# V3.2 AVDB 订阅中心 HTTP+OAuth2 集成 API（AV 独立域专属，与 MoviePilot 双轨隔离）
+# ---------------------------------------------------------------------------
+class AvdbConfigIn(BaseModel):
+    base_url: str
+    username: str
+    password: Optional[str] = None
+    enabled: bool = True
+    test_login: bool = True
+
+
+class AvdbPushSubIn(BaseModel):
+    number: str
+    movie_id: str = ""
+    title: str = ""
+    require_cnsub: bool = True
+    uncensored_mode: Optional[str] = None
+
+
+class AvdbPushActorSubIn(BaseModel):
+    actor_name: str
+    actor_id: str = ""
+    avatar_url: str = ""
+    require_cnsub: bool = True
+    uncensored_mode: Optional[str] = "allow"
+    mode: str = "priority"
+
+
+class AvDisplaySettingsIn(BaseModel):
+    hide_censored_after_cracked: bool = False
+
+
+@router.get("/settings/av-display", dependencies=[Depends(require_api_auth)])
+def get_av_display_cfg():
+    from ...infra.av_store import get_av_display_settings
+    with Session() as s:
+        return get_av_display_settings(s)
+
+
+@router.post("/settings/av-display", dependencies=[Depends(require_admin)])
+def update_av_display_cfg(body: AvDisplaySettingsIn):
+    from ...infra.av_store import save_av_display_settings
+    with Session() as s:
+        res = save_av_display_settings(s, hide_censored_after_cracked=bool(body.hide_censored_after_cracked))
+        s.commit()
+    invalidate_all_read_caches()
+    return {"ok": True, **res}
+
+
+@router.get("/avdb/config", dependencies=[Depends(require_admin)])
+def get_avdb_config_route():
+    from ...services.avdb_sync import get_avdb_public_config
+
+    with Session() as s:
+        return get_avdb_public_config(s)
+
+
+@router.post("/avdb/config", dependencies=[Depends(require_admin)])
+def save_avdb_config_route(body: AvdbConfigIn):
+    from ...services.avdb_sync import save_avdb_config
+
+    with Session() as s:
+        try:
+            res = save_avdb_config(
+                s,
+                base_url=body.base_url,
+                username=body.username,
+                password=body.password,
+                enabled=body.enabled,
+                test_login=body.test_login,
+            )
+            s.commit()
+        except ValueError as exc:
+            s.rollback()
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        invalidate_response_keys("dashboard:")
+        return res
+
+
+@router.get("/avdb/subscriptions", dependencies=[Depends(require_api_auth)])
+def list_avdb_subscriptions_route():
+    from ...core.security import enforce_web_space_access
+    from ...services.avdb_sync import get_cached_avdb_subscriptions
+
+    enforce_web_space_access("av")
+    with Session() as s:
+        return get_cached_avdb_subscriptions(s)
+
+
+@router.post("/avdb/subscriptions/sync", dependencies=[Depends(require_admin)])
+def sync_avdb_subscriptions_route():
+    from ...services.avdb_sync import sync_avdb_subscriptions
+
+    with Session() as s:
+        res = sync_avdb_subscriptions(s)
+        s.commit()
+    invalidate_response_keys("dashboard:")
+    return res
+
+
+@router.post("/avdb/subscriptions/push", dependencies=[Depends(require_admin)])
+def push_avdb_subscription_route(body: AvdbPushSubIn):
+    from ...services.avdb_sync import push_av_subscription_to_avdb
+
+    with Session() as s:
+        try:
+            res = push_av_subscription_to_avdb(
+                s,
+                number=body.number,
+                movie_id=body.movie_id,
+                title=body.title,
+                require_cnsub=body.require_cnsub,
+                uncensored_mode=body.uncensored_mode,
+            )
+            s.commit()
+            invalidate_response_keys("dashboard:")
+            return res
+        except Exception as exc:
+            s.rollback()
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/avdb/subscriptions/{number}", dependencies=[Depends(require_admin)])
+def cancel_avdb_subscription_route(number: str):
+    from ...services.avdb_sync import delete_av_subscription_from_avdb
+
+    with Session() as s:
+        try:
+            res = delete_av_subscription_from_avdb(s, number)
+            s.commit()
+            invalidate_response_keys("dashboard:")
+            return res
+        except Exception as exc:
+            s.rollback()
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/avdb/actor-subscriptions/push", dependencies=[Depends(require_admin)])
+def push_avdb_actor_subscription_route(body: AvdbPushActorSubIn):
+    from ...services.avdb_sync import push_av_actor_subscription_to_avdb
+
+    with Session() as s:
+        try:
+            res = push_av_actor_subscription_to_avdb(
+                s,
+                actor_name=body.actor_name,
+                actor_id=body.actor_id,
+                avatar_url=body.avatar_url,
+                require_cnsub=body.require_cnsub,
+                uncensored_mode=body.uncensored_mode,
+                mode=body.mode,
+            )
+            s.commit()
+            invalidate_response_keys("dashboard:")
+            return res
+        except Exception as exc:
+            s.rollback()
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/avdb/actor-subscriptions/{target}", dependencies=[Depends(require_admin)])
+def cancel_avdb_actor_subscription_route(target: str):
+    from ...services.avdb_sync import delete_av_actor_subscription_from_avdb
+
+    with Session() as s:
+        try:
+            res = delete_av_actor_subscription_from_avdb(s, target)
+            s.commit()
+            invalidate_response_keys("dashboard:")
+            return res
+        except Exception as exc:
+            s.rollback()
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+class WorkMetadataPatchReq(BaseModel):
+    title: Optional[str] = None
+    original_title: Optional[str] = None
+    year: Optional[int] = None
+    media_type: Optional[str] = None
+    tmdb_id: Optional[str] = None
+    imdb_id: Optional[str] = None
+    overview: Optional[str] = None
+    refresh_from_tmdb: bool = True
+
+
+@router.patch("/works/{work_id}/metadata", dependencies=[Depends(require_admin)])
+def patch_work_metadata(work_id: str, body: WorkMetadataPatchReq):
+    """V3.5 管理员手动修改作品 TMDB / IMDb / 标题 / 年份 / 形态，并可立即按新 TMDB ID 刷新海报与元数据。"""
+    try:
+        wid = uuid.UUID(work_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="bad work_id")
+    with Session() as s:
+        w = s.get(Work, wid)
+        if not w or w.merged_into_work_id:
+            raise HTTPException(status_code=404, detail="work not found")
+        if body.media_type is not None and body.media_type in ("movie", "tv"):
+            w.media_type = body.media_type
+        if body.title is not None and body.title.strip():
+            w.canonical_title = body.title.strip()[:512]
+        if body.original_title is not None:
+            w.original_title = body.original_title.strip()[:512]
+        if body.year is not None:
+            w.year = int(body.year) if int(body.year) > 0 else None
+        if body.imdb_id is not None:
+            w.imdb_id = body.imdb_id.strip()[:32]
+        if body.overview is not None:
+            w.overview = body.overview.strip()
+
+        tmdb_changed = False
+        if body.tmdb_id is not None:
+            tid = body.tmdb_id.strip()
+            if tid and not tid.isdigit():
+                raise HTTPException(status_code=400, detail="TMDB ID 必须是纯数字")
+            if tid and tid != (w.tmdb_id or ""):
+                conflict = s.scalar(
+                    select(Work).where(
+                        Work.tmdb_id == tid,
+                        Work.media_type == w.media_type,
+                        Work.merged_into_work_id.is_(None),
+                        Work.work_id != w.work_id,
+                    )
+                )
+                if conflict:
+                    raise HTTPException(status_code=409, detail=f"该 TMDB ID 已绑定《{conflict.canonical_title}》")
+            for _old_ex in s.scalars(
+                select(ExternalId).where(ExternalId.work_id == w.work_id, ExternalId.provider == "tmdb")
+            ).all():
+                if _old_ex.external_id != tid:
+                    s.delete(_old_ex)
+            tmdb_changed = tid != (w.tmdb_id or "")
+            w.tmdb_id = tid or None
+            if tid:
+                w.identity_status = "confirmed"
+                ex = s.scalar(
+                    select(ExternalId).where(
+                        ExternalId.provider == "tmdb",
+                        ExternalId.provider_scope == w.media_type,
+                        ExternalId.external_id == tid,
+                        ExternalId.source_key == "",
+                    )
+                )
+                if ex:
+                    ex.work_id = w.work_id
+                else:
+                    s.add(
+                        ExternalId(
+                            work_id=w.work_id,
+                            provider="tmdb",
+                            provider_scope=w.media_type,
+                            external_id=tid,
+                            source_key="",
+                            confidence=1.0,
+                        )
+                    )
+                # 清理旧磁盘缓存海报，让新 TMDB 海报立刻生效
+                for sp in ("regular", "midnight", ""):
+                    for stem in (str(w.work_id), w.work_id.hex):
+                        for kd in ("primary", "backdrop"):
+                            fp = (config.POSTER_DIR / sp / f"{stem}_{kd}.jpg") if sp else (config.POSTER_DIR / f"{stem}_{kd}.jpg")
+                            try:
+                                fp.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                w.poster_path = ""
+                w.backdrop_path = ""
+
+        enriched = False
+        if body.refresh_from_tmdb and w.tmdb_id and str(w.tmdb_id).isdigit():
+            api_key = get_tmdb_api_key(s)
+            if api_key:
+                try:
+                    enriched = bool(enrich_work_with_tmdb(s, w, api_key))
+                except Exception:
+                    enriched = False
+                # 若管理员本轮明确改了标题或年份，保留管理员输入优先
+                if body.title is not None and body.title.strip() and not tmdb_changed:
+                    w.canonical_title = body.title.strip()[:512]
+                if body.year is not None and int(body.year) > 0 and not tmdb_changed:
+                    w.year = int(body.year)
+
+        s.add(
+            AuditEvent(
+                kind="manual_metadata_edit",
+                actor="owner",
+                detail={"work_id": work_id, "tmdb_id": w.tmdb_id, "imdb_id": w.imdb_id, "title": w.canonical_title, "enriched": enriched},
+            )
+        )
+        s.commit()
+    invalidate_all_read_caches()
+    return {"ok": True, "work_id": work_id, "tmdb_id": w.tmdb_id, "enriched": enriched}
+
+
+@router.post("/av/reclassify", dependencies=[Depends(require_admin)])
+def reclassify_av_library_route(clean_empty_shells: bool = Query(default=True)):
+    """V3.5 存量 AV 账本安全重算（过滤 Emby 合集空壳 + 新八步漏斗重分类 + 年份与跨服标识回填，严守人工锁）。"""
+    from ...infra.av_store import reclassify_av_library
+
+    with Session() as s:
+        stats = reclassify_av_library(s, clean_empty_shells=clean_empty_shells)
+        s.commit()
+    invalidate_all_read_caches()
+    return {"ok": True, **stats}
+
+
+@router.post("/posters/upgrade-hd", dependencies=[Depends(require_admin)])
+def start_poster_hd_upgrade_route(
+    space: str = Query(default="all"),
+    min_width: int = Query(default=650, ge=300, le=1200),
+    limit: int = Query(default=0, ge=0, le=20000),
+    include_missing: bool = Query(default=True),
+):
+    """V3.5.2 后台静默将本地低分存量海报升级为方案 A 高清档，并可一并预热落盘缺失海报（绝不覆盖人工锁定海报）。"""
+    from ...services.poster_cache import start_poster_hd_upgrade_async
+
+    return start_poster_hd_upgrade_async(space=space, min_width=min_width, limit=limit, include_missing=include_missing)
+
+
+@router.get("/posters/upgrade-hd/status", dependencies=[Depends(require_admin)])
+def poster_hd_upgrade_status_route():
+    from ...services.poster_cache import get_poster_hd_upgrade_status
+
+    return get_poster_hd_upgrade_status()
+
+
+@router.get("/tmdb/image")
+def get_tmdb_poster_proxy(path: str = Query(default=""), size: str = Query(default="w500")):
+    """代理并缓存 TMDB 站外搜索海报图（防止内网浏览器直连 image.tmdb.org 裂图，方案 A 默认 w500）。"""
+    import hashlib as _hl
+    import re as _re
+
+    p = str(path or "").strip()
+    sz = size if size in ("w185", "w342", "w500", "w780", "original") else "w500"
+    if not _re.match(r"^/[A-Za-z0-9_.\-]+\.(jpg|jpeg|png|webp)$", p, _re.I):
+        raise HTTPException(status_code=400, detail="invalid image path")
+    cache_dir = config.POSTER_DIR / "regular"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    fp = cache_dir / f"tmdb_{sz}_{_hl.md5(p.encode('utf-8')).hexdigest()}.jpg"
+    if fp.is_file() and fp.stat().st_size > 200:
+        return Response(content=fp.read_bytes(), media_type="image/jpeg", headers={"Cache-Control": "public, max-age=2592000"})
+    try:
+        from ...services.outbound import TMDB_HOSTS, fetch_fixed_service
+        content, ctype, _final = fetch_fixed_service(
+            f"https://image.tmdb.org/t/p/{sz}{p}",
+            allowed_hosts=TMDB_HOSTS,
+            max_bytes=12 * 1024 * 1024,
+            timeout=15.0,
+        )
+        if content and len(content) > 200:
+            fp.write_bytes(content)
+            return Response(content=content, media_type=ctype or "image/jpeg", headers={"Cache-Control": "public, max-age=2592000"})
+    except Exception:
+        pass
+    raise HTTPException(status_code=404, detail="image not found")
+
+
+@router.get("/search/external", dependencies=[Depends(require_api_auth)])
+def search_external_catalog(
+    q: str = Query(default=""),
+    adult_mode: str = Query(default="exclude"),
+    limit: int = Query(default=18, ge=1, le=30),
+):
+    """V3.5 站外联合搜索：常规/午夜实时查 TMDB（附带库内/订阅/收藏状态），AV 实时查本机 AVDB/JavDB。"""
+    from ...core.security import enforce_web_space_access
+
+    kw = str(q or "").strip()
+    amode = str(adult_mode or "exclude").strip().lower()
+    enforce_web_space_access(amode)
+    if not kw:
+        return {"query": "", "configured": True, "provider": "avdb" if amode == "av" else "tmdb", "items": [], "warning": ""}
+
+    if amode == "av":
+        from ...adapters.av_metadata import search_av_external
+        with Session() as s:
+            res = search_av_external(s, kw, limit=limit)
+        return {"query": kw, **res}
+
+    # 常规 / 午夜：查 TMDB /search/multi
+    with Session() as s:
+        api_key = get_tmdb_api_key(s)
+        if not api_key:
+            return {"query": kw, "configured": False, "provider": "tmdb", "items": [], "warning": "未配置 TMDB API Key，请前往设置页配置后即可站外搜索全网影视"}
+        # 拉本地已存在 TMDB ID 映射与活跃订阅映射
+        alive_works = _alive_works_list(s)
+        by_tmdb: Dict[tuple[str, str], Work] = {}
+        for w in alive_works:
+            if w.tmdb_id and getattr(w, "classification_state", "") != "av":
+                by_tmdb[(str(w.media_type or "movie"), str(w.tmdb_id))] = w
+                by_tmdb[("", str(w.tmdb_id))] = w
+        sub_tmdbs: set[str] = set()
+        for det, wid in s.execute(select(SubscriptionIntent.detail, SubscriptionIntent.work_id).where(SubscriptionIntent.status != "ended")).all():
+            if isinstance(det, dict) and det.get("tmdb_id"):
+                sub_tmdbs.add(str(det["tmdb_id"]))
+            if wid:
+                w_sub = s.get(Work, wid)
+                if w_sub and w_sub.tmdb_id:
+                    sub_tmdbs.add(str(w_sub.tmdb_id))
+
+    import httpx as _httpx
+    items_out: list[dict] = []
+    try:
+        with _httpx.Client(timeout=12.0, follow_redirects=True) as cli:
+            r = cli.get(
+                "https://api.themoviedb.org/3/search/multi",
+                params={"api_key": api_key, "language": "zh-CN", "query": kw, "include_adult": "true" if amode == "only" else "false", "page": 1},
+            )
+            if r.status_code != 200:
+                return {"query": kw, "configured": True, "provider": "tmdb", "items": [], "warning": f"TMDB 返回 HTTP {r.status_code}"}
+            data = r.json()
+    except Exception as exc:
+        return {"query": kw, "configured": True, "provider": "tmdb", "items": [], "warning": f"连接 TMDB 失败：{exc}"}
+
+    for row in (data.get("results") or []):
+        if not isinstance(row, dict):
+            continue
+        mtype = str(row.get("media_type") or "")
+        if mtype not in ("movie", "tv"):
+            continue
+        tid = str(row.get("id") or "")
+        if not tid:
+            continue
+        title = str(row.get("title") or row.get("name") or "").strip()
+        orig = str(row.get("original_title") or row.get("original_name") or "").strip()
+        rdate = str(row.get("release_date") or row.get("first_air_date") or "")[:10]
+        yr = int(rdate[:4]) if len(rdate) >= 4 and rdate[:4].isdigit() else None
+        ppath = str(row.get("poster_path") or "").strip()
+        loc = by_tmdb.get((mtype, tid)) or by_tmdb.get(("", tid))
+        items_out.append(
+            {
+                "tmdb_id": tid,
+                "media_type": mtype,
+                "title": title or orig,
+                "original_title": orig,
+                "year": yr,
+                "release_date": rdate,
+                "rating": round(float(row["vote_average"]), 1) if row.get("vote_average") else None,
+                "overview": str(row.get("overview") or "")[:180],
+                "poster_url": f"/api/v1/tmdb/image?path={urllib.parse.quote(ppath)}&size=w500" if ppath else "",
+                "in_library": bool(loc and loc.asset_status == "owned"),
+                "work_id": str(loc.work_id) if loc else "",
+                "is_favorite": bool(loc and loc.is_favorite),
+                "is_subscribed": tid in sub_tmdbs,
+                "provider_availability": str((loc.meta_json or {}).get("provider_availability") or "") if (loc and isinstance(loc.meta_json, dict)) else "",
+            }
+        )
+        if len(items_out) >= limit:
+            break
+    return {"query": kw, "configured": True, "provider": "tmdb", "items": items_out, "warning": ""}
 
 
 register_warm_hook("routes", _warm_routes_caches)

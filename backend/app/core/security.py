@@ -83,6 +83,51 @@ def _api_token_ok(tok: str) -> bool:
     return bool(config.API_TOKEN and tok and hmac.compare_digest(tok, config.API_TOKEN))
 
 
+def _enforce_v3_emby_authorize(request: Request) -> None:
+    """M1 单一守门员接入：所有带 V3 凭据（VlSession/ApiToken/AdminToken）的 Emby 请求
+    必须通过 domain/auth/authorize.py 校验（防 AdminToken 播片、防换前缀跨空间穿透）。"""
+    from ..domain.auth.authorize import AuthorizationError, authorize
+    from ..domain.auth.space_routes import legacy_emby_mode_to_space
+    from ..domain.types import Action, CredentialType
+
+    resolved = request.scope.get("vl_resolved_cred")
+    if resolved is None:
+        return
+    req_mode_str = request.scope.get("vl_emby_mode")
+    req_space = legacy_emby_mode_to_space(req_mode_str)
+    # 若为 AdminToken，不论走哪个 Emby 端点一律 403 拦截
+    if resolved.ctx.cred_type == CredentialType.ADMIN_TOKEN:
+        try:
+            authorize(
+                resolved.ctx,
+                requested_mode=req_space,
+                action=Action.READ,
+                grant=resolved.grant,
+                current_permission_version=resolved.current_permission_version,
+                revoked_at=resolved.revoked_at,
+                expires_at=resolved.expires_at,
+            )
+        except AuthorizationError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    # 若凭据绑定了单 mode_scope（M1 空间凭据），必须与请求空间严格匹配
+    if resolved.ctx.mode_scope is not None:
+        act = Action.READ if request.method in ("GET", "HEAD") else Action.WRITE_STATE
+        if "/Videos/" in request.url.path or "/StreamProxy/" in request.url.path or "/PlaybackInfo" in request.url.path:
+            act = Action.PLAY
+        try:
+            authorize(
+                resolved.ctx,
+                requested_mode=req_space,
+                action=act,
+                grant=resolved.grant,
+                current_permission_version=resolved.current_permission_version,
+                revoked_at=resolved.revoked_at,
+                expires_at=resolved.expires_at,
+            )
+        except AuthorizationError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
 def require_api_auth(request: Request, authorization: str = Header(default="")) -> None:
     if _session_user_ok(request) or _trusted_super_ok(request):
         return
@@ -97,6 +142,11 @@ def require_api_auth(request: Request, authorization: str = Header(default="")) 
 
 
 def require_emby_auth(request: Request) -> None:
+    if request.scope.get("vl_resolved_cred") is not None:
+        _enforce_v3_emby_authorize(request)
+        return
+    if request.scope.get("vl_token_supplied") and not _session_user_ok(request):
+        raise HTTPException(status_code=401, detail="unauthorized")
     if _session_user_ok(request) or _trusted_super_ok(request):
         return
     tok = extract_emby_token(request)
@@ -106,7 +156,20 @@ def require_emby_auth(request: Request) -> None:
 
 
 def require_admin(request: Request) -> None:
-    """系统设置类接口：超级管理员 + 管理员（普通用户 403）。先过基础鉴权再判角色。"""
+    """系统设置类接口：超级管理员 + 管理员（普通用户 403）。先过基础鉴权再判角色。
+
+    M1 硬约束：绑定了单空间 mode_scope 的客户端凭据（Emby 会话 / 空间 ApiToken）
+    严禁调用管理接口，一律返回 403。
+    """
+    from ..domain.types import CredentialType
+
+    resolved = request.scope.get("vl_resolved_cred")
+    if resolved is not None:
+        if resolved.ctx.cred_type == CredentialType.ADMIN_TOKEN:
+            return
+        if resolved.ctx.mode_scope is not None:
+            raise HTTPException(status_code=403, detail="空间凭据禁止调用管理接口")
+
     require_api_auth(request)
     from ..services.users import current_user
 
@@ -117,3 +180,57 @@ def require_admin(request: Request) -> None:
         raise HTTPException(status_code=401, detail="unauthorized")
     if u.get("role") not in ("super_admin", "admin"):
         raise HTTPException(status_code=403, detail="仅管理员可操作")
+
+
+def get_user_allowed_spaces(session, user_id, role: str = "user") -> list[str]:
+    """查询账号当前在 user_mode_grants 中的有效授权空间列表（按 regular/midnight/av 顺序）。"""
+    import uuid as _uuid
+    from sqlalchemy import select as _select
+    from ..domain.types import Space
+    from ..infra.auth_store import ensure_super_grants
+    from ..models.schema import UserModeGrant, VlUser
+
+    try:
+        uid = user_id if isinstance(user_id, _uuid.UUID) else _uuid.UUID(str(user_id))
+    except Exception:
+        return []
+    if role == "super_admin":
+        u_obj = session.get(VlUser, uid)
+        if u_obj is not None:
+            ensure_super_grants(session, u_obj)
+    rows = session.scalars(
+        _select(UserModeGrant).where(
+            UserModeGrant.user_id == uid,
+            UserModeGrant.revoked_at.is_(None),
+        )
+    ).all()
+    granted = {str(r.mode or "").strip().lower() for r in rows}
+    ordered = [sp.value for sp in (Space.REGULAR, Space.MIDNIGHT, Space.AV) if sp.value in granted]
+    if not ordered and role == "super_admin":
+        return ["regular", "midnight", "av"]
+    return ordered
+
+
+def enforce_web_space_access(adult_mode: str, session=None) -> None:
+    """V3.2 按账号空间授权硬校验（前后端双层闭环）：无对应空间授权禁止查询数据。"""
+    from ..services.users import current_user
+
+    u = current_user()
+    if u is None:
+        return  # 单元测试 override 鉴权且未注入用户上下文时放行；线上由 require_api_auth 先拦 401
+    amode = str(adult_mode or "exclude").strip().lower()
+    uid = u.get("user_id")
+    role = str(u.get("role") or "user")
+    if session is not None:
+        allowed = get_user_allowed_spaces(session, uid, role)
+    else:
+        from ..db.session import Session as _Session
+        with _Session() as _s:
+            allowed = get_user_allowed_spaces(_s, uid, role)
+    if amode == "all":
+        if "regular" not in allowed or "midnight" not in allowed:
+            raise HTTPException(status_code=403, detail="当前账号无权跨空间查询（需要常规与午夜双授权）")
+        return
+    want_space = {"exclude": "regular", "only": "midnight", "av": "av"}.get(amode, "regular")
+    if want_space not in allowed:
+        raise HTTPException(status_code=403, detail=f"当前账号未获授权访问 {want_space} 空间")

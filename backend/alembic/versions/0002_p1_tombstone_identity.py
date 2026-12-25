@@ -1,4 +1,4 @@
-"""P1 v2.5.22：墓碑快照字段 + works TMDB 部分唯一索引（无重复才建）。"""
+"""0002 P1：墓碑快照字段 + works TMDB 部分唯一索引（衔接实库 alembic_version=0002）。"""
 import sqlalchemy as sa
 from alembic import op
 
@@ -19,19 +19,27 @@ def upgrade() -> None:
     if "year_snapshot" not in cols:
         op.add_column("tombstones", sa.Column("year_snapshot", sa.Integer(), nullable=True))
     if bind.dialect.name == "postgresql":
-        dup = bind.execute(sa.text(
-            "SELECT count(*) FROM (SELECT 1 FROM works WHERE tmdb_id <> '' "
-            "AND merged_into_work_id IS NULL GROUP BY tmdb_id, media_type "
-            "HAVING count(*) > 1) t")).scalar()
+        dup = bind.execute(
+            sa.text(
+                "SELECT count(*) FROM (SELECT 1 FROM works WHERE tmdb_id <> '' "
+                "AND merged_into_work_id IS NULL GROUP BY tmdb_id, media_type "
+                "HAVING count(*) > 1) t"
+            )
+        ).scalar()
         if not dup:
             op.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_works_tmdb_type "
                 "ON works (tmdb_id, media_type) "
-                "WHERE tmdb_id <> '' AND merged_into_work_id IS NULL")
+                "WHERE tmdb_id <> '' AND merged_into_work_id IS NULL"
+            )
 
 
 def downgrade() -> None:
-    op.execute("DROP INDEX IF EXISTS uq_works_tmdb_type")
-    op.drop_column("tombstones", "year_snapshot")
-    op.drop_column("tombstones", "title_snapshot")
-    op.drop_column("tombstones", "media_type")
+    bind = op.get_bind()
+    if bind.dialect.name == "postgresql":
+        op.execute("DROP INDEX IF EXISTS uq_works_tmdb_type")
+    insp = sa.inspect(bind)
+    cols = {c["name"] for c in insp.get_columns("tombstones")}
+    for col in ("year_snapshot", "title_snapshot", "media_type"):
+        if col in cols:
+            op.drop_column("tombstones", col)
