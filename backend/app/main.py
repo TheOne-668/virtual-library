@@ -170,20 +170,12 @@ app.add_middleware(SecurityHeadersMiddleware)
 
 
 class EmbyModePrefixMiddleware:
-    """三档媒体库模式各一个 Emby 虚拟库地址（v2.3.68，老板定）。
+    """三空间独立虚拟库地址（V3 M1）：/regular、/midnight、/AV 与自定义隐蔽别名。
 
-    播放器把 /regular（常规·隐藏午夜）、/full（全库含午夜）、/midnight（纯午夜）
-    各加为一个 Emby 服务器：请求先剥掉模式前缀再走原 Emby 协议路由，并把模式
-    固定进请求上下文，首页库清单/搜索/详情/播放全程按该档隔离，互不串。
-    兼容播放器两种拼法：基址后拼 /emby/... 或直接拼 /System/...；也兼容
-    /emby/regular 形式。无前缀旧地址已停用（v2.5.50），协议请求返回 410，取图除外。
+    - 支持 VL_SPACE_PATHS 自定义空间别名与隐藏默认前缀；
+    - 支持 VL_DISABLE_FULL_MODE=1 时将 /full 与 /全库统一返回固定 410 过渡提示（零侧信道）；
+    - 无前缀旧地址 Emby 协议请求一律 410（Web 预览取图除外）。
     """
-
-    _PREFIXES = tuple(
-        ((f"/emby/{slug}" if alias else f"/{slug}"), mode)
-        for alias in ("emby", "")
-        for slug, mode in EMBY_SLUG_MODES.items()
-    )
 
     def __init__(self, app):
         self.app = app
@@ -192,27 +184,69 @@ class EmbyModePrefixMiddleware:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
+        from .domain.auth.space_routes import space_to_legacy_emby_mode
+        from .gateway.emby.full_deprecation import (
+            full_deprecation_response_bytes,
+            is_full_mode_disabled,
+            is_full_mode_path,
+            load_space_route_config,
+        )
+
         path = str(scope.get("path") or "/")
-        for prefix, mode in sorted(self._PREFIXES, key=lambda x: -len(x[0])):
-            if path == prefix or path.startswith(prefix + "/"):
-                rest = path[len(prefix):] or "/"
-                scope = dict(scope)
-                scope["path"] = rest
-                scope["raw_path"] = rest.encode("utf-8")
-                scope["vl_emby_mode"] = mode
-                token = set_emby_mode_override(mode)
-                try:
-                    await self.app(scope, receive, send)
-                finally:
-                    reset_emby_mode_override(token)
+
+        # 1. /full (/全库) 停用过渡拦截：无论有无凭据，返回完全一致的固定 410 响应
+        if is_full_mode_path(path):
+            if is_full_mode_disabled():
+                body = full_deprecation_response_bytes()
+                await send({
+                    "type": "http.response.start",
+                    "status": 410,
+                    "headers": [
+                        (b"content-type", b"application/json; charset=utf-8"),
+                        (b"cache-control", b"no-store"),
+                        (b"content-length", str(len(body)).encode()),
+                    ],
+                })
+                await send({"type": "http.response.body", "body": body})
                 return
-        # v2.5.50 旧地址（无模式后缀）停用：播放器协议请求必须带
-        # /regular、/full 或 /midnight；Web 预览取图/上传封面仍放行。
+            # 过渡开关未开启时兼容存量 /full 剥离
+            for pref in ("/emby/full", "/emby/全库", "/full", "/全库"):
+                if path.lower() == pref.lower() or path.lower().startswith(pref.lower() + "/"):
+                    rest = path[len(pref):] or "/"
+                    scope = dict(scope)
+                    scope["path"] = rest
+                    scope["raw_path"] = rest.encode("utf-8")
+                    scope["vl_emby_mode"] = "normal"
+                    token = set_emby_mode_override("normal")
+                    try:
+                        await self.app(scope, receive, send)
+                    finally:
+                        reset_emby_mode_override(token)
+                    return
+
+        # 2. 三空间路由匹配（支持 /regular、/midnight、/AV 及自定义隐蔽路径）
+        matched = load_space_route_config().match_path(path)
+        if matched is not None:
+            space, rest = matched
+            mode = space_to_legacy_emby_mode(space)
+            scope = dict(scope)
+            scope["path"] = rest
+            scope["raw_path"] = rest.encode("utf-8")
+            scope["vl_emby_mode"] = mode
+            scope["vl_space"] = space.value
+            token = set_emby_mode_override(mode)
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                reset_emby_mode_override(token)
+            return
+
+        # 3. 无前缀旧地址停用：播放器协议请求必须带有效空间前缀；Web 预览取图仍放行。
         _emby_roots = ("/emby/", "/System/", "/Users/", "/Items/",
                        "/Videos/", "/Sessions/", "/Library/", "/Persons")
         if path.startswith(_emby_roots) and "/Images/" not in path:
-            body = ('{"detail":"旧地址已停用，请在地址后加 /常规、'
-                    '/全库 或 /午夜 后重新添加服务器"}').encode("utf-8")
+            body = ('{"detail":"旧地址已停用，请使用常规 (/regular)、'
+                    '午夜 (/midnight) 或 AV (/AV) 独立入口"}').encode("utf-8")
             await send({"type": "http.response.start", "status": 410,
                         "headers": [(b"content-type", b"application/json; charset=utf-8"),
                                     (b"content-length", str(len(body)).encode())]})
@@ -348,7 +382,9 @@ class UserContextMiddleware:
 
         req = _Req(scope)
         token = (req.cookies.get(SESSION_COOKIE) or "").strip() or extract_emby_token(req)
+        token_supplied = bool(token)
         user = None
+        resolved_cred = None
         auth_ok = False
         auth_source = None
         trusted = is_trusted_request(req)
@@ -356,22 +392,48 @@ class UserContextMiddleware:
             user, auth_ok, auth_source = self._admin(), True, "api_token"
         elif token:
             try:
+                from .infra.auth_store import resolve_credential as _resolve_v3_cred
+                from .models.schema import VlUser as _VlUser
+                from .services.users import user_public as _user_pub
+                import uuid as _uuid
+
                 with Session() as s:
-                    user = resolve_token(s, token)
+                    resolved_cred = _resolve_v3_cred(s, token)
+                    if resolved_cred is not None:
+                        u_row = s.get(_VlUser, _uuid.UUID(resolved_cred.ctx.user_id))
+                        if u_row is not None and u_row.enabled:
+                            user = _user_pub(u_row)
             except Exception:
+                resolved_cred = None
                 user = None
             auth_ok = user is not None
             if auth_ok:
-                auth_source = "session"
+                auth_source = resolved_cred.ctx.cred_type.value if resolved_cred else "session"
         super_has_password = None
         super_username = None
         trusted_super_available = False
-        if user is None and trusted:
+        # 若显式传入了无效/已撤销凭据，严禁回落为内网自动超管（fail-closed）
+        if user is None and trusted and not token_supplied:
             admin = self._admin()
             super_has_password = bool(admin.get("has_password"))
             super_username = admin.get("username")
-            # 老板定：超级管理员设了密码，内网也输密码；没设密码，内网自动进入。
-            trusted_super_available = not super_has_password
+            # 检查当前访问空间是否设置了独立空间锁密码（设了则该空间内网也必须输密码）
+            space_locked = False
+            try:
+                from .gateway.emby.full_deprecation import load_space_route_config
+                from .infra.auth_store import is_space_password_locked
+                import uuid as _uuid
+
+                matched_space = load_space_route_config().match_path(str(scope.get("path") or "/"))
+                if matched_space is not None and admin.get("user_id"):
+                    with Session() as _s_lock:
+                        space_locked = is_space_password_locked(
+                            _s_lock, _uuid.UUID(str(admin["user_id"])), matched_space[0]
+                        )
+            except Exception:
+                space_locked = False
+            # 老板定：超级管理员设了密码或该空间设了独立锁密码，内网也必须输密码。
+            trusted_super_available = (not super_has_password) and (not space_locked)
             if trusted_super_available:
                 user = admin
                 auth_source = "trusted_super"
@@ -380,6 +442,8 @@ class UserContextMiddleware:
         scope = dict(scope)
         scope["vl_auth_ok"] = auth_ok
         scope["vl_auth_source"] = auth_source
+        scope["vl_token_supplied"] = token_supplied
+        scope["vl_resolved_cred"] = resolved_cred
         scope["vl_trusted"] = trusted
         scope["vl_trusted_super_available"] = trusted_super_available
         scope["vl_super_has_password"] = super_has_password
@@ -397,18 +461,38 @@ app.add_middleware(EmbyModePrefixMiddleware)
 app.add_middleware(UserContextMiddleware)
 
 
-_FAVICON_SVG = (
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
-    '<rect width="64" height="64" rx="14" fill="#111621"/>'
-    '<path d="M26 20v24l20-12z" fill="#f5b942"/></svg>'
-)
+def _brand_asset(name: str, media_type: str) -> Response:
+    from fastapi.responses import FileResponse
+
+    fp = STATIC_DIR / name
+    if fp.is_file():
+        return FileResponse(str(fp), media_type=media_type,
+                            headers={"Cache-Control": "public, max-age=604800"})
+    # 源码仓库不含二进制 logo 时的兜底（预构建镜像含正式圆形 logo 文件）
+    svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+           '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
+           '<stop offset="0" stop-color="#7c3aed"/><stop offset="1" stop-color="#2563eb"/>'
+           '</linearGradient></defs><circle cx="50" cy="50" r="48" fill="url(#g)"/>'
+           '<text x="50" y="62" font-family="Arial,sans-serif" font-size="34" font-weight="700"'
+           ' fill="#fff" text-anchor="middle">VL</text></svg>')
+    return Response(content=svg, media_type="image/svg+xml",
+                    headers={"Cache-Control": "public, max-age=604800"})
 
 
 @app.get("/favicon.ico")
 def favicon():
-    """站点图标（v2.4.30）：内联 SVG 消浏览器默认请求 404 日志噪音。"""
-    return Response(content=_FAVICON_SVG, media_type="image/svg+xml",
-                    headers={"Cache-Control": "public, max-age=604800"})
+    """站点图标（v3.5.9）：VL 紫蓝渐变 logo 裁切版多尺寸 ico。"""
+    return _brand_asset("favicon.ico", "image/x-icon")
+
+
+@app.get("/logo.png")
+def brand_logo():
+    return _brand_asset("logo.png", "image/png")
+
+
+@app.get("/apple-touch-icon.png")
+def apple_touch_icon():
+    return _brand_asset("apple-touch-icon.png", "image/png")
 
 
 # v2.5.47 性能：管理台单文件 515KB，旧实现每请求由 GZipMiddleware
@@ -452,9 +536,72 @@ def setup_page(request: Request):
     return _static_page("setup.html", request)
 
 
-@app.get("/")
-def index(request: Request):
+@app.get("/legacy")
+def legacy_index(request: Request):
+    """旧版单文件前端应急兜底入口（主入口 / 已全面切换至 Vue 3 + TypeScript）。"""
     return _static_page("index.html", request)
+
+
+V3_DIST_DIR = STATIC_DIR / "v3"
+
+
+def _serve_v3_entry() -> Response:
+    from fastapi.responses import FileResponse
+
+    entry = V3_DIST_DIR / "index.html"
+    if not entry.is_file():
+        return Response(content="V3 frontend bundle not built yet", status_code=503)
+    return FileResponse(str(entry), headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/assets/{asset_path:path}")
+def v3_assets(asset_path: str):
+    """托管 Vite 构建产出的带内容哈希静态资源（1 年强缓存）。"""
+    from fastapi.responses import FileResponse
+
+    clean = str(asset_path or "").lstrip("/")
+    if not clean or ".." in clean:
+        return Response(status_code=404)
+    assets_root = (V3_DIST_DIR / "assets").resolve()
+    candidate = (assets_root / clean).resolve()
+    if str(candidate).startswith(str(assets_root)) and candidate.is_file():
+        return FileResponse(str(candidate), headers={"Cache-Control": "public, max-age=31536000, immutable"})
+    return Response(status_code=404)
+
+
+@app.get("/")
+@app.get("/board")
+@app.get("/library")
+@app.get("/watch")
+@app.get("/history")
+@app.get("/persons")
+@app.get("/ratings")
+@app.get("/collections")
+@app.get("/subscriptions")
+@app.get("/missing")
+@app.get("/tombstones")
+@app.get("/guide")
+@app.get("/login")
+@app.get("/settings")
+@app.get("/settings/{subpath:path}")
+def index_v3_primary(subpath: str = ""):
+    """V3.4.0 主入口全面切换：Vue 3 + TypeScript + Vite SPA（运行时零 Node 依赖）。"""
+    return _serve_v3_entry()
+
+
+@app.get("/v3")
+@app.get("/v3/{subpath:path}")
+def v3_spa_compat(subpath: str = ""):
+    """兼容阶段一 /v3/* 书签与旧链接。"""
+    from fastapi.responses import FileResponse
+
+    clean = str(subpath or "").lstrip("/")
+    if clean and ".." not in clean:
+        candidate = (V3_DIST_DIR / clean).resolve()
+        if str(candidate).startswith(str(V3_DIST_DIR.resolve())) and candidate.is_file():
+            cache_hdr = "public, max-age=31536000, immutable" if clean.startswith("assets/") else "no-cache"
+            return FileResponse(str(candidate), headers={"Cache-Control": cache_hdr})
+    return _serve_v3_entry()
 
 
 app.include_router(setup_router)

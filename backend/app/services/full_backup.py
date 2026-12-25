@@ -27,7 +27,7 @@ from ..core import config
 from ..db.session import Session
 from ..models.schema import Base
 
-EXCLUDE_TABLES = {"vl_sessions"}
+EXCLUDE_TABLES = {"vl_sessions", "api_tokens", "admin_tokens"}
 FULL_PREFIX = "vl-full-"
 FULL_SUFFIX = ".jsonl"
 FULL_ENC_SUFFIX = ".jsonl.enc"  # 旧加密备份兼容
@@ -53,23 +53,53 @@ def _tables():
     return [t for t in Base.metadata.sorted_tables if t.name not in EXCLUDE_TABLES]
 
 
-def export_full_backup(encrypt: bool = False) -> str:
-    """导出真全量备份，返回文件路径。原子落盘（tmp+replace）。"""
+def export_full_backup(encrypt: bool = False, *, exclude_av: bool = False) -> str:
+    """导出真全量备份，返回文件路径。原子落盘（tmp+replace）。
+
+    M4 安全红线：
+    - 始终排除 vl_sessions / api_tokens / admin_tokens（凭据材料绝不落明文备份，
+      保留 vl_users.permission_version 与 user_mode_grants.space_permission_version，
+      确保恢复后已撤销凭据永不复活）；
+    - exclude_av=True 时跳过 AV 空间记录（用于上传云端 WebDAV 隐私分区）。
+    """
     config.BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    name = f"{FULL_PREFIX}{ts}.jsonl" + (".enc" if encrypt else "")
+    av_tag = "-noav" if exclude_av else ""
+    name = f"{FULL_PREFIX}{ts}{av_tag}.jsonl" + (".enc" if encrypt else "")
     fp = config.BACKUP_DIR / name
     tmp = config.BACKUP_DIR / f".{name}.tmp"
     body_lines: list[str] = []
     counts: dict[str, int] = {}
     with Session() as s:
+        av_work_ids: set[uuid.UUID] = set()
+        if exclude_av:
+            from ..models.schema import Work
+
+            for wid in s.scalars(
+                select(Work.work_id).where(
+                    (Work.classification_state == "av") | (Work.primary_category == "AV")
+                )
+            ).all():
+                av_work_ids.add(wid)
+
         for table in _tables():
+            if exclude_av and table.name in ("av_work_meta", "file_fingerprints"):
+                counts[table.name] = 0
+                continue
             rows = s.execute(select(table)).mappings().all()
-            counts[table.name] = len(rows)
+            kept_rows = []
             for row in rows:
+                d = dict(row)
+                if exclude_av and av_work_ids and d.get("work_id") in av_work_ids:
+                    continue
+                if exclude_av and d.get("space") == "av":
+                    continue
+                kept_rows.append(d)
+            counts[table.name] = len(kept_rows)
+            for d in kept_rows:
                 body_lines.append(json.dumps(
                     {"kind": "row", "table": table.name,
-                     "data": {k: _serialize(v) for k, v in dict(row).items()}},
+                     "data": {k: _serialize(v) for k, v in d.items()}},
                     ensure_ascii=False, default=str))
     body = "\n".join(body_lines)
     manifest = {
@@ -79,6 +109,7 @@ def export_full_backup(encrypt: bool = False) -> str:
         "tables": counts, "total_rows": sum(counts.values()),
         "body_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
         "excluded_tables": sorted(EXCLUDE_TABLES), "encrypted": bool(encrypt),
+        "exclude_av": bool(exclude_av),
     }
     payload = json.dumps(manifest, ensure_ascii=False) + "\n" + body + ("\n" if body else "")
     try:
@@ -164,14 +195,16 @@ def verify_full_backup(filename: str) -> dict:
             "total_rows": manifest.get("total_rows")}
 
 
-def restore_full_backup(filename: str) -> dict:
-    """原子恢复：先全量校验，再单事务按主键 upsert；失败整笔回滚，不删现有数据。"""
+def restore_full_backup(filename: str, *, reset_space_passwords: bool = True) -> dict:
+    """原子恢复：先全量校验，再单事务按主键 upsert；恢复后执行 V3.1 安全重置与 Porn 禁用守护。"""
     try:
         manifest, rows_by_table = _parse_and_validate(filename)
     except Exception as exc:
         return {"ok": False, "file": filename, "error": str(exc)}
     tables = {t.name: t for t in _tables()}
     applied: dict[str, int] = {}
+    security_reset: dict = {}
+    porn_guarded = 0
     with Session() as s:
         try:
             for table in _tables():  # sorted_tables 已按外键依赖排序
@@ -209,6 +242,15 @@ def restore_full_backup(filename: str) -> dict:
                     for data in rows:
                         _upsert(data)
                 applied[table.name] = len(rows)
+
+            # V3.1 (P0-3 / P1-11)：强制重置 user_mode_grants 权限版本与旧空间锁密，杜绝旧授权复活
+            from ..infra.auth_store import reset_grants_after_backup_restore
+            from ..infra.source_calibrator import enforce_phase1_porn_disabled
+
+            security_reset = reset_grants_after_backup_restore(
+                s, reset_space_passwords=reset_space_passwords
+            )
+            porn_guarded = enforce_phase1_porn_disabled(s)
             s.commit()
         except Exception as exc:
             s.rollback()
@@ -216,6 +258,8 @@ def restore_full_backup(filename: str) -> dict:
                     "error": f"恢复失败已整笔回滚：{type(exc).__name__}: {exc}"[:300]}
     return {"ok": True, "file": filename, "atomic": True,
             "tables": applied, "total_rows": sum(applied.values()),
+            "security_reset": security_reset,
+            "porn_sources_enforced_disabled": porn_guarded,
             "app_version": manifest.get("app_version")}
 
 

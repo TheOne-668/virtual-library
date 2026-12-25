@@ -13,6 +13,7 @@ from enum import StrEnum
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     DateTime,
     Float,
     ForeignKey,
@@ -89,14 +90,16 @@ class Work(Base):
     is_played: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     playback_position_ticks: Mapped[int] = mapped_column(BigInteger, default=0)
     last_played_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
-    # 个人评分与重刷体系（1~10 整数分 + 独立重刷标记 + 重刷次数 + 情景短签 + 一句话短评）
-    personal_rating: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    # 个人评分与重刷体系（对齐实库 double precision，兼容 1~10 整数与半星分）
+    personal_rating: Mapped[float | None] = mapped_column(Float, nullable=True, index=True)
     # 个人评分最后修改时刻（v2.5.26）：与 Trakt rated_at 比新旧，最新修改为准；清分也更新
     personal_rating_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     rewatch_worthy: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     rewatch_count: Mapped[int] = mapped_column(Integer, default=0)
     personal_tags: Mapped[list] = mapped_column(JSONB_, default=list)
     personal_note: Mapped[str] = mapped_column(Text, default="")
+    # M0 ORM 对齐：补齐实库已存在但旧 ORM 遗漏的 personal_review 列
+    personal_review: Mapped[str] = mapped_column(Text, default="")
     is_pinned: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     pinned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -150,10 +153,18 @@ class Source(Base):
     __tablename__ = "sources"
     source_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
     kind: Mapped[str] = mapped_column(String(32), default="emby")  # emby | emby_favorites | mp | trakt | douban | imdb
+    # M1/V3.1：来源四角色（owned_media 基本盘 / ledger_index 记账索引 / provider_stream 供源池 / integration 外部业务集成）
+    role: Mapped[str] = mapped_column(String(32), default="owned_media")
+    # M1：整服默认采集大域（film 影视域 / av AV 域 / ignore 忽略），单库可覆盖
+    default_sync_domain: Mapped[str] = mapped_column(String(16), default="film")
     name: Mapped[str] = mapped_column(String(128), unique=True)
     base_url: Mapped[str] = mapped_column(String(512), default="")
     secret_ref: Mapped[str] = mapped_column(String(128), default="env:EMBY_NEW_APIKEY")
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    # V3.1 (P1-8)：显式分离扫描能力、播放选线能力与默认基本盘标记
+    scan_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    playback_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    is_default_base: Mapped[bool] = mapped_column(Boolean, default=False)
     config_json: Mapped[dict] = mapped_column(JSONB_, default=dict)
     health_status: Mapped[str] = mapped_column(String(32), default="unknown")
     last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -170,6 +181,8 @@ class SourceLibrary(Base):
     emby_library_id: Mapped[str] = mapped_column(String(128))
     name: Mapped[str] = mapped_column(String(256), default="")
     collection_type: Mapped[str] = mapped_column(String(64), default="")
+    # M1：库级采集大域覆盖（NULL = 继承 Source.default_sync_domain；显式 film | av | ignore）
+    sync_domain: Mapped[str | None] = mapped_column(String(16), nullable=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     last_complete_scan_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -197,6 +210,9 @@ class ResourceVersion(Base):
     video_codec: Mapped[str] = mapped_column(String(32), default="")
     dynamic_range: Mapped[str] = mapped_column(String(32), default="SDR")
     source_type: Mapped[str] = mapped_column(String(32), default="")
+    # M3：AV 版本层属性（剥离 -C/-U/-UC 后下沉版本层，驱动有码/无码破解精准分流）
+    censor_edition: Mapped[str] = mapped_column(String(32), default="unknown")  # censored | uncensored_cracked | uncensored_leaked | uncensored_native | unknown
+    zh_sub_type: Mapped[str] = mapped_column(String(32), default="unknown")  # hardsub_zh | softsub_zh | ai_zh | none | unknown
     high_bitrate: Mapped[bool] = mapped_column(Boolean, default=False)
     quality_signals: Mapped[dict] = mapped_column(JSONB_, default=dict)
     audio_summary: Mapped[dict] = mapped_column(JSONB_, default=dict)
@@ -347,6 +363,9 @@ class Collection(Base):
     owner_user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
     name: Mapped[str] = mapped_column(String(256))
     description: Mapped[str] = mapped_column(Text, default="")
+    # M0 ORM 对齐：补齐实库已存在但旧 ORM 遗漏的 kind / rule_json 列
+    kind: Mapped[str] = mapped_column(String(32), default="manual")
+    rule_json: Mapped[dict] = mapped_column(JSONB_, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
@@ -458,6 +477,8 @@ class VlUser(Base):
     password_hash: Mapped[str] = mapped_column(String(256), default="")
     role: Mapped[str] = mapped_column(String(16), default="user")  # super_admin | admin | user
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    # M1：撤权水位版本号，每次收回授权/改密/全局撤权递增，缓存按版本即刻失效
+    permission_version: Mapped[int] = mapped_column(Integer, default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -467,20 +488,82 @@ class VlSession(Base):
     """登录会话（Web cookie / 播放器 AccessToken 共用）：只存 token 的 sha256。"""
 
     __tablename__ = "vl_sessions"
+    __table_args__ = (
+        CheckConstraint(
+            "mode_scope IS NULL OR mode_scope IN ('regular', 'midnight', 'av')",
+            name="ck_vl_sessions_mode_scope",
+        ),
+    )
     token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("vl_users.user_id"), index=True)
     kind: Mapped[str] = mapped_column(String(16), default="web")  # web | emby
+    # M1：单空间 scope（新签发必填 regular|midnight|av；NULL 仅兼容存量未迁移会话并由严格校验拦截）
+    mode_scope: Mapped[str | None] = mapped_column(String(16), nullable=True, index=True)
+    permission_version: Mapped[int] = mapped_column(Integer, default=1)
     device: Mapped[str] = mapped_column(String(256), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class UserModeGrant(Base):
+    """M1 三空间显式授权表（无第四 full scope）。"""
+
+    __tablename__ = "user_mode_grants"
+    __table_args__ = (
+        CheckConstraint("mode IN ('regular', 'midnight', 'av')", name="ck_user_mode_grants_mode"),
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("vl_users.user_id"), primary_key=True)
+    mode: Mapped[str] = mapped_column(String(16), primary_key=True)
+    can_read: Mapped[bool] = mapped_column(Boolean, default=True)
+    can_write_state: Mapped[bool] = mapped_column(Boolean, default=True)
+    can_play: Mapped[bool] = mapped_column(Boolean, default=True)
+    can_export: Mapped[bool] = mapped_column(Boolean, default=False)
+    login_alias: Mapped[str | None] = mapped_column(String(64), nullable=True)  # 可选：分空间独立登录用户名
+    space_password_hash: Mapped[str | None] = mapped_column(String(256), nullable=True)  # 可选：分空间独立锁密码哈希
+    space_permission_version: Mapped[int] = mapped_column(Integer, default=1)  # 分空间撤权水位（改锁只踢本空间）
+    granted_by: Mapped[str] = mapped_column(String(64), default="system")
+    granted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ApiToken(Base):
+    """M1 单空间 API 凭据（标量 mode_scope，无数组、无 full、无通配）。"""
+
+    __tablename__ = "api_tokens"
+    __table_args__ = (
+        CheckConstraint("mode_scope IN ('regular', 'midnight', 'av')", name="ck_api_tokens_mode_scope"),
+        Index("ix_api_tokens_user_mode", "user_id", "mode_scope"),
+    )
+    token_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("vl_users.user_id"), index=True)
+    mode_scope: Mapped[str] = mapped_column(String(16), nullable=False)
+    purpose: Mapped[str] = mapped_column(String(128), default="client")
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    permission_version: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AdminToken(Base):
+    """M1 物理独立的管理凭据（仅限 /api/admin/*，禁止播放与个人状态写）。"""
+
+    __tablename__ = "admin_tokens"
+    token_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("vl_users.user_id"), index=True)
+    purpose: Mapped[str] = mapped_column(String(128), default="admin")
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    permission_version: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class UserWorkState(Base):
-    """普通用户对一部作品的个人状态 overlay（收藏/评分/已看/进度/置顶/追看手动标记）。
-
-    管理员不走此表（沿用 works 个人字段，零迁移）；普通用户读时 overlay 到作品副本，
-    写时只写本表，绝不污染共享基本盘与管理员数据。
-    """
+    """全员单轨（含超管）对一部作品的个人状态权威表（收藏/评分/已看/进度/手动锁/诚实三时间）。"""
 
     __tablename__ = "user_work_state"
     __table_args__ = (Index("ix_uws_user_fav", "user_id", "is_favorite"),)
@@ -492,6 +575,13 @@ class UserWorkState(Base):
     is_played: Mapped[bool] = mapped_column(Boolean, default=False)
     playback_position_ticks: Mapped[int] = mapped_column(BigInteger, default=0)
     last_played_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # M2：手动锁 + 诚实三时间（真实观看 / 真实 ticks 变动观测 / 同步元数据）
+    manual_locked: Mapped[bool] = mapped_column(Boolean, default=False)
+    manual_locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_played_source: Mapped[str] = mapped_column(String(32), default="")
+    watched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     personal_rating: Mapped[int | None] = mapped_column(Integer, nullable=True)
     personal_rating_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     rewatch_worthy: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -506,7 +596,7 @@ class UserWorkState(Base):
 
 
 class UserEpisodeState(Base):
-    """普通用户单集已看/进度 overlay（管理员沿用 episodes 字段）。"""
+    """全员单轨（含超管）单集已看/进度/手动锁与诚实三时间权威表。"""
 
     __tablename__ = "user_episode_state"
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("vl_users.user_id"), primary_key=True)
@@ -514,7 +604,188 @@ class UserEpisodeState(Base):
     is_played: Mapped[bool] = mapped_column(Boolean, default=False)
     playback_position_ticks: Mapped[int] = mapped_column(BigInteger, default=0)
     last_played_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    manual_locked: Mapped[bool] = mapped_column(Boolean, default=False)
+    manual_locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_played_source: Mapped[str] = mapped_column(String(32), default="")
+    watched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class FavoriteSuppression(Base):
+    """M2 收藏取消持续抑制（与墓碑分离：不删账本，只阻止自动同步/评分≥8 复活收藏）。"""
+
+    __tablename__ = "favorite_suppressions"
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("vl_users.user_id"), primary_key=True)
+    work_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("works.work_id"), primary_key=True, index=True)
+    reason: Mapped[str] = mapped_column(String(64), default="manual_unfavorite")
+    suppressed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class PlaybackEvent(Base):
+    """M2 幂等播放与个人状态事件审计日志（防重放、防回声、记录手动锁拒绝）。"""
+
+    __tablename__ = "playback_events"
+    __table_args__ = (Index("ix_pe_user_work_created", "user_id", "work_id", "created_at"),)
+    event_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    idempotency_key: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("vl_users.user_id"), index=True)
+    work_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("works.work_id"), index=True)
+    episode_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("episodes.episode_id"), nullable=True, index=True)
+    source_kind: Mapped[str] = mapped_column(String(32), default="emby")  # manual | client_player | emby | trakt | vidora(compat)
+    client_kind: Mapped[str] = mapped_column(String(32), default="emby_gateway")  # emby_gateway | web_ui | native_client | sync_worker
+    action: Mapped[str] = mapped_column(String(32), default="progress")  # progress | played | unplayed | favorite | unfavorite
+    ticks: Mapped[int] = mapped_column(BigInteger, default=0)
+    is_played: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    event_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    origin_event_id: Mapped[str] = mapped_column(String(128), default="")
+    outcome: Mapped[str] = mapped_column(String(32), default="applied")  # applied | rejected_manual_lock | echo_verified | stale | duplicate
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class UserWorkProjection(Base):
+    """M2 写时维护的“一剧一条”读投影表（Emby Resume 与 Web 观看队列唯一查询源）。"""
+
+    __tablename__ = "user_work_projection"
+    __table_args__ = (
+        Index("ix_uwp_user_space_resume", "user_id", "space", "in_resume", "resume_sort_at"),
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("vl_users.user_id"), primary_key=True)
+    work_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("works.work_id"), primary_key=True, index=True)
+    space: Mapped[str] = mapped_column(String(16), default="regular")  # regular | midnight | av
+    in_resume: Mapped[bool] = mapped_column(Boolean, default=False)
+    resume_episode_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("episodes.episode_id"), nullable=True)
+    resume_ticks: Mapped[int] = mapped_column(BigInteger, default=0)
+    resume_sort_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    watch_state: Mapped[str] = mapped_column(String(16), default="unwatched")  # unwatched | watching | watched
+    favorite_state: Mapped[str] = mapped_column(String(16), default="none")  # none | want | loved
+    watched_episode_count: Mapped[int] = mapped_column(Integer, default=0)
+    total_episode_count: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class SyncOutbox(Base):
+    """M2 PG Outbox 外推队列：支持 SKIP LOCKED 异步消费与强制 GET 回读验真。"""
+
+    __tablename__ = "sync_outbox"
+    __table_args__ = (Index("ix_outbox_status_next", "status", "next_retry_at"),)
+    outbox_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    target_source_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("sources.source_id"), index=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("vl_users.user_id"), index=True)
+    work_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("works.work_id"), index=True)
+    episode_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("episodes.episode_id"), nullable=True)
+    action_type: Mapped[str] = mapped_column(String(32), default="push_progress")  # push_progress | push_played | push_unplayed
+    payload_json: Mapped[dict] = mapped_column(JSONB_, default=dict)
+    origin_event_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    status: Mapped[str] = mapped_column(String(32), default="pending", index=True)  # pending | sent | verified | verify_failed | read_only_source | dead_letter
+    retry_count: Mapped[int] = mapped_column(Integer, default=0)
+    next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_readback_json: Mapped[dict] = mapped_column(JSONB_, default=dict)
+    last_error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class PlaybackRoutingLog(Base):
+    """M2 播放选线与故障切换审计表（绝不静默冒充用户所选线路）。"""
+
+    __tablename__ = "playback_routing_logs"
+    __table_args__ = (Index("ix_prl_user_work_played", "user_id", "work_id", "played_at"),)
+    log_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("vl_users.user_id"), index=True)
+    space: Mapped[str] = mapped_column(String(16), default="regular")
+    work_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("works.work_id"), index=True)
+    episode_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("episodes.episode_id"), nullable=True)
+    requested_line: Mapped[str] = mapped_column(String(256), default="")
+    actual_line: Mapped[str] = mapped_column(String(256), default="")
+    is_fallback: Mapped[bool] = mapped_column(Boolean, default=False)
+    fallback_reason: Mapped[str] = mapped_column(String(256), default="")
+    result: Mapped[str] = mapped_column(String(32), default="ok")  # ok | failed
+    played_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class AvWorkMeta(Base):
+    """M3 AV 独立域作品扩展元信息（公共头 Works + AV 扩展表，一作一账不分裂）。"""
+
+    __tablename__ = "av_work_meta"
+    __table_args__ = (
+        Index("ix_avm_canonical_code", "canonical_code"),
+        Index("ix_avm_creator_group", "creator_group"),
+    )
+    work_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("works.work_id"), primary_key=True)
+    identity_track: Mapped[str] = mapped_column(String(32), default="strict_code")  # strict_code | episodic | western_scene | uncoded_fingerprint
+    canonical_code: Mapped[str] = mapped_column(String(128), default="")
+    actresses: Mapped[list] = mapped_column(JSONB_, default=list)
+    studio: Mapped[str] = mapped_column(String(128), default="")
+    series_name: Mapped[str] = mapped_column(String(256), default="")
+    release_date: Mapped[str] = mapped_column(String(32), default="")
+    is_episodic: Mapped[bool] = mapped_column(Boolean, default=False)
+    creator_group: Mapped[str] = mapped_column(String(128), default="")  # 碎片小视频创作者/主播/目录聚合合集键
+    duration_seconds: Mapped[int] = mapped_column(Integer, default=0)
+    primary_av_category: Mapped[str] = mapped_column(String(64), default="有码")
+    version_categories: Mapped[list] = mapped_column(JSONB_, default=list)  # 版本驱动的多分类（如 ["有码", "无码破解", "VR专区"]）
+    av_tags: Mapped[list] = mapped_column(JSONB_, default=list)  # V3.1 多标签（VR / FC2 / 中文字幕 / 无码破解 等）
+    has_zh_sub: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_playable: Mapped[bool] = mapped_column(Boolean, default=False)  # 自有基本盘/外部 AV 供源服为 True，115 仅索引恒 False
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class AvWorkIdentifier(Base):
+    """V3.5 AV 跨服统一标识索引表（一作多键：norm_code / raw_code / dmm_cid / javdb_id / fc2_id / western_scene / episodic_key）。"""
+
+    __tablename__ = "av_work_identifiers"
+    __table_args__ = (
+        UniqueConstraint("id_type", "id_value", name="uq_av_work_identifier"),
+        Index("ix_avi_work_id", "work_id"),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    work_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("works.work_id"), index=True)
+    id_type: Mapped[str] = mapped_column(String(32))  # norm_code | raw_code | dmm_cid | javdb_id | fc2_id | western_scene | episodic_key
+    id_value: Mapped[str] = mapped_column(String(160))
+    confidence: Mapped[float] = mapped_column(Float, default=0.95)
+    source_kind: Mapped[str] = mapped_column(String(32), default="filename_rule")  # manual | avdb | emby_provider_id | filename_rule
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class FileFingerprint(Base):
+    """M3 无番号资产（探花/私拍/主播）三层指纹表：gcid > 体积+时长+去噪标题哈希 > source:item 兜底。"""
+
+    __tablename__ = "file_fingerprints"
+    __table_args__ = (
+        Index("ix_ff_gcid", "gcid"),
+        Index("ix_ff_norm_hash", "norm_title_hash"),
+        Index("ix_ff_source_item", "source_item_key"),
+    )
+    fingerprint_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    work_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("works.work_id"), index=True)
+    resource_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("resource_versions.resource_id"), nullable=True)
+    gcid: Mapped[str] = mapped_column(String(64), default="")
+    size_bytes: Mapped[int] = mapped_column(BigInteger, default=0)
+    duration_seconds: Mapped[int] = mapped_column(Integer, default=0)
+    norm_title_hash: Mapped[str] = mapped_column(String(64), default="")
+    source_item_key: Mapped[str] = mapped_column(String(256), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ClassificationDecision(Base):
+    """M3 多源分类决策事实表（记录多源证据与人工锁，驱动主分类投影）。"""
+
+    __tablename__ = "classification_decisions"
+    __table_args__ = (Index("ix_cd_work_space", "work_id", "space"),)
+    decision_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=new_uuid)
+    work_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("works.work_id"), index=True)
+    space: Mapped[str] = mapped_column(String(16), default="regular")
+    source_kind: Mapped[str] = mapped_column(String(32), default="auto_rule")  # auto_rule | source_library | manual_single | manual_batch
+    category: Mapped[str] = mapped_column(String(64), default="")
+    confidence: Mapped[float] = mapped_column(Float, default=0.8)
+    evidence_json: Mapped[dict] = mapped_column(JSONB_, default=dict)
+    locked: Mapped[bool] = mapped_column(Boolean, default=False)
+    decision_status: Mapped[str] = mapped_column(String(32), default="confirmed")  # pending | conflict_pending | confirmed | undone
+    previous_space: Mapped[str] = mapped_column(String(16), default="")
+    previous_category: Mapped[str] = mapped_column(String(64), default="")
+    reviewed_by: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class ProviderRequestHourly(Base):

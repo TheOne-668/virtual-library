@@ -721,13 +721,24 @@ def apply_assessment(work, assessment: dict, *, manual_single: bool = False,
             work.category_source = "auto"
     return old_state != state or old_review != review
 
+def is_av_visible(work) -> bool:
+    """AV 独立空间作品：与常规/午夜严格互斥，绝不混入常规或午夜视图。"""
+    return (getattr(work, "classification_state", "") == "av"
+            or getattr(work, "primary_category", "") == "AV")
+
+
 def is_midnight_visible(work) -> bool:
-    # 两轴为准，primary_category 兼容存量/手工构造对象
+    # 两轴为准，primary_category 兼容存量/手工构造对象；AV 作品永不进入午夜
+    if is_av_visible(work):
+        return False
     return (getattr(work, "classification_state", "") == "midnight"
             or getattr(work, "primary_category", "") == "午夜剧场")
 
+
 def is_regular_visible(work) -> bool:
-    """常规模式可见：非午夜且已确认；pending 低置信不进常规、全库可见。"""
+    """常规模式可见：非午夜、非 AV 且已确认；pending 低置信不进常规。"""
+    if is_av_visible(work):
+        return False
     review = getattr(work, "review_status", "") or "confirmed"
     return not is_midnight_visible(work) and review != "pending"
 

@@ -584,6 +584,8 @@ def overview(session: Session, force_refresh: bool = False) -> dict:
             "visible": bool(b.visible),
             "enabled": bool(b.enabled),
             "deleted": b.deleted_at is not None,
+            "exists": b.deleted_at is None,
+            "works_count": count,
             "count": count,
             # 初始源卡：默认多少部 / 开启后成功显示多少部（当前实际显示）
             "default_count": default_count,
