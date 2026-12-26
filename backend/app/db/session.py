@@ -947,6 +947,34 @@ def _ensure_columns() -> None:
     with engine.begin() as conn:
         for sql in stmts:
             conn.execute(text(sql))
+        # v3.5.11：旧版数据卷直升时，create_all 只建新表、不给旧表补新列；
+        # 按 ORM 元数据通用补齐所有缺失列（幂等），避免 sources.role 等列缺失启动即崩。
+        from sqlalchemy import inspect as _inspect
+        _insp = _inspect(conn)
+        _existing_tables = set(_insp.get_table_names())
+        for _table in Base.metadata.sorted_tables:
+            if _table.name not in _existing_tables:
+                continue
+            _have = {c["name"] for c in _insp.get_columns(_table.name)}
+            for _col in _table.columns:
+                if _col.name in _have:
+                    continue
+                _type_sql = _col.type.compile(dialect=conn.dialect)
+                _default_sql = ""
+                _d = _col.default.arg if _col.default is not None else None
+                if isinstance(_d, bool):
+                    _default_sql = " DEFAULT " + ("TRUE" if _d else "FALSE")
+                elif isinstance(_d, (int, float)):
+                    _default_sql = f" DEFAULT {_d}"
+                elif isinstance(_d, str):
+                    _default_sql = " DEFAULT '" + _d.replace("'", "''") + "'"
+                elif isinstance(_d, dict):
+                    _default_sql = " DEFAULT '{}'::jsonb"
+                elif isinstance(_d, list):
+                    _default_sql = " DEFAULT '[]'::jsonb"
+                conn.execute(text(
+                    f'ALTER TABLE "{_table.name}" ADD COLUMN IF NOT EXISTS "{_col.name}" {_type_sql}{_default_sql}'))
+                logger.info("[migrate] added column %s.%s", _table.name, _col.name)
 
 
 def _ensure_identity_unique_index() -> None:
