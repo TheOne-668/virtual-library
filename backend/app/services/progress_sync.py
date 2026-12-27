@@ -284,13 +284,17 @@ def _is_manual_locked(obj) -> bool:
     return isinstance(meta, dict) and bool(meta.get("manual_locked"))
 
 
-def apply_progress_candidate(obj, ticks: Any, last_played: Optional[datetime]) -> str:
+def apply_progress_candidate(obj, ticks: Any, last_played: Optional[datetime],
+                             remote_played: Optional[bool] = None) -> str:
     """最近观看为准合并一条进度到 Work/Episode（只改 ticks+last_played_at）。
 
     返回 updated / stale / same / zero / unknown_time / manual_locked。
     M2 铁律：
     1. 人工锁最高优先级（manual_locked=True 时自动同步零容忍覆盖）；
-    2. 已看不回退：不动 is_played；ticks<=0 不清断点；
+    2. 已看不回退：远程明确 Played=False 且有断点（在看中）时清
+       is_played（v3.5.28：此前只增不减，存量已看标记永不清除，
+       《凡人修仙传》E206 实体服在看、虚拟服 Resume 被过滤）；
+       ticks<=0 不清断点；
     3. 同步补时间绝不刷新 progress_observed_at（防污染继续观看排序）。
     """
     if _is_manual_locked(obj):
@@ -313,21 +317,37 @@ def apply_progress_candidate(obj, ticks: Any, last_played: Optional[datetime]) -
             return "unknown_time"
         obj.playback_position_ticks = ticks_i
         record_last_played(obj, _sync_stamp(obj), "sync")
+        if remote_played is False:
+            obj.is_played = False
         return "updated"
     if cur_last is not None and cand_last <= cur_last:
+        if ticks_i == cur_ticks and remote_played is False:
+            obj.is_played = False  # 远程在看中与 VL 断点一致：清存量已看
+            return "updated"
         return "same" if ticks_i == cur_ticks else "stale"
     if ticks_i == cur_ticks and cur_last is not None:
         # 同进度、时间更新：只刷新最近观看（真重看到同一位置也成立）
         record_last_played(obj, cand_last, "emby")
+        if remote_played is False:
+            obj.is_played = False
         return "updated"
     obj.playback_position_ticks = ticks_i
     record_last_played(obj, cand_last, "emby")
     _stamp_progress_observed(obj)
+    if remote_played is False:
+        obj.is_played = False
     return "updated"
 
 
-def _touch_parent_work(session, work: Work, last_played: Optional[datetime]) -> None:
-    """单集进度更新时，父剧最近观看跟随（只前进、不改整剧 ticks/is_played）。"""
+def _touch_parent_work(session, work: Work, last_played: Optional[datetime], *, clear_played: bool = False) -> None:
+    """更新父作品的最近观看时间（只前进、不改整剧 ticks）。
+
+    P0-1/C11：默认 clear_played=False，严禁把外部已看（_apply_played_work /
+    _apply_played_episode）刚置上的 work.is_played=True 清回 False；
+    仅在单集断点在看中（_apply_remote_item）显式传 clear_played=True 时清除整剧已看。
+    """
+    if clear_played and not _is_manual_locked(work):
+        work.is_played = False
     if not last_played or _is_blocked_fake_last(work, last_played):
         return
     record_last_played(work, _aware(last_played), "emby")
@@ -413,7 +433,8 @@ class _ProgressClient:
         from .stream_resolver import _source_credentials, line_mode_for_base, line_route_key
         self.source_id = str(src.source_id)
         self.name = src.name
-        base, tok, uid, _pub = _source_credentials(src)
+        # C10：子线路全部停用仅停播片选线，进度同步允许回退 base_url / 首条配置线
+        base, tok, uid, _pub = _source_credentials(src, allow_disabled_lines=True)
         self.base = (base or "").rstrip("/")
         self.token = tok or ""
         self.user_id = uid or ""
@@ -535,13 +556,58 @@ def _has_external_id(item_or_work) -> bool:
                 or str(getattr(item_or_work, "imdb_id", "") or "").strip())
 
 
+def _is_av_work(work: Any) -> bool:
+    return (str(getattr(work, "classification_state", "") or "").lower() == "av"
+            or str(getattr(work, "primary_category", "") or "") == "AV")
+
+
+def _is_av_source(src: Any) -> bool:
+    dom = str(getattr(src, "default_sync_domain", "") or "").strip().lower()
+    if dom == "av":
+        return True
+    nm = str(getattr(src, "name", "") or "").lower()
+    return "porn" in nm or "🔞" in nm
+
+
+def _extract_av_code_from_item(item: Dict[str, Any]) -> str:
+    """从远程 Emby AV 条目（标题/原名/路径）提取规范化番号。"""
+    try:
+        from ..services.stream_resolver import _extract_av_codes_from_text
+    except Exception:
+        return ""
+    texts = [
+        str(item.get("Name") or ""),
+        str(item.get("OriginalTitle") or ""),
+        str(item.get("Path") or ""),
+    ]
+    for txt in texts:
+        codes = _extract_av_codes_from_text(txt)
+        if codes:
+            return str(next(iter(codes))).strip().upper()
+    return ""
+
+
+def _work_can_sync_progress(session, work: Any) -> bool:
+    if _has_external_id(work):
+        return True
+    if _is_av_work(work):
+        try:
+            from ..models.schema import AvWorkMeta
+            am = session.get(AvWorkMeta, work.work_id)
+            return bool(am and str(am.canonical_code or "").strip() and not str(am.canonical_code).startswith("EPISODIC:"))
+        except Exception:
+            return False
+    return False
+
+
 class _AlignIndex:
-    """VL 已有作品对齐索引：TMDB/IMDb 唯一映射 + 该服已知资源条目 ID。
-    多部同 TMDB（存量合并问题）不猜，标 ambiguous 跳过。"""
+    """VL 已有作品对齐索引：TMDB/IMDb 唯一映射 + AV 规范番号映射 + 该服已知资源条目 ID。
+    多部同 TMDB/同番号（存量合并问题）不猜，标 ambiguous 跳过。"""
 
     def __init__(self, session, source_id):
         self.by_tmdb: Dict[Tuple[str, str], Optional[uuid.UUID]] = {}
         self.by_imdb: Dict[str, Optional[uuid.UUID]] = {}
+        self.by_av_code: Dict[str, Optional[uuid.UUID]] = {}
         for wid, mt, tmdb, imdb in session.execute(
                 select(Work.work_id, Work.media_type, Work.tmdb_id, Work.imdb_id)
                 .where(Work.merged_into_work_id.is_(None))).all():
@@ -551,6 +617,18 @@ class _AlignIndex:
             if imdb:
                 k2 = str(imdb).strip().lower()
                 self.by_imdb[k2] = wid if k2 not in self.by_imdb else None
+        try:
+            from ..models.schema import AvWorkMeta
+            for wid, code in session.execute(
+                    select(AvWorkMeta.work_id, AvWorkMeta.canonical_code)
+                    .join(Work, Work.work_id == AvWorkMeta.work_id)
+                    .where(Work.classification_state == "av",
+                           Work.merged_into_work_id.is_(None))).all():
+                ck = str(code or "").strip().upper()
+                if ck and not ck.startswith("EPISODIC:"):
+                    self.by_av_code[ck] = wid if ck not in self.by_av_code else None
+        except Exception:
+            pass
         # 该服已知条目：emby_item_id -> (work_id, episode_id|None)
         self.by_remote: Dict[str, Tuple[uuid.UUID, Optional[uuid.UUID]]] = {}
         rows = session.execute(
@@ -571,6 +649,20 @@ class _AlignIndex:
                 return wid
         if imdb:
             return self.by_imdb.get(str(imdb).strip().lower())
+        return None
+
+    def work_id_for_av(self, item: Dict[str, Any]) -> Optional[uuid.UUID]:
+        code = _extract_av_code_from_item(item)
+        if not code:
+            return None
+        wid = self.by_av_code.get(code)
+        if wid:
+            return wid
+        # 兼容无短横线比较键
+        norm = code.replace("-", "").replace("_", "").upper()
+        for k, v in self.by_av_code.items():
+            if v and k.replace("-", "").replace("_", "").upper() == norm:
+                return v
         return None
 
 
@@ -604,11 +696,14 @@ def _pull_source(session, src: Source, client: _ProgressClient,
         if on_progress:
             on_progress("正在拉取播放进度…")
         start = 0
+        _is_av_src = _is_av_source(src)
+        _pull_types = "Movie,Video" if _is_av_src else "Movie,Episode"
+        _pull_fields = "ProviderIds,SeriesId,Path,OriginalTitle" if _is_av_src else "ProviderIds,SeriesId"
         while len(items) < _PULL_CAP:
             _pp = {"Recursive": "true", "Filters": "IsResumable",
-                        "IncludeItemTypes": "Movie,Episode",
+                        "IncludeItemTypes": _pull_types,
                         "EnableUserData": "true",
-                        "Fields": "ProviderIds,SeriesId",
+                        "Fields": _pull_fields,
                         "SortBy": "DatePlayed", "SortOrder": "Descending",
                         "StartIndex": start, "Limit": _PULL_PAGE}
             try:
@@ -686,9 +781,11 @@ def _apply_remote_item(session, src, client, index, ledger, it):
         if known[1]:
             episode = session.get(Episode, known[1])
     if work is None:
-        if itype == "Movie":
+        if itype in ("Movie", "Video"):
             pids = it.get("ProviderIds") or {}
             wid = index.work_id_for("movie", _pid(pids, "Tmdb"), _pid(pids, "Imdb"))
+            if not wid and _is_av_source(src):
+                wid = index.work_id_for_av(it)
             work = session.get(Work, wid) if wid else None
         elif itype == "Episode":
             series_id = str(it.get("SeriesId") or "")
@@ -706,8 +803,8 @@ def _apply_remote_item(session, src, client, index, ledger, it):
             return "skipped", None
     if work is None or work.merged_into_work_id is not None:
         return "unmatched", None  # VL 没有的作品不新建（收藏/历史独立口径）
-    if not _has_external_id(work):
-        return "skipped", None  # 无 TMDB/IMDb 直接过滤（v2.5.40）
+    if not _has_external_id(work) and not _is_av_work(work):
+        return "skipped", None  # 无 TMDB/IMDb 且非 AV 直接过滤（v2.5.40 / v3.5.50）
     if itype == "Episode" and episode is None:
         episode = _find_episode(session, work.work_id,
                                 it.get("ParentIndexNumber"), it.get("IndexNumber"))
@@ -721,10 +818,11 @@ def _apply_remote_item(session, src, client, index, ledger, it):
                     _aware(obj.last_played_at)) and \
             ticks == int(obj.playback_position_ticks or 0):
         return "echo", work.work_id
-    outcome = apply_progress_candidate(obj, ticks, last)
+    outcome = apply_progress_candidate(obj, ticks, last,
+                                       remote_played=bool(ud.get("Played")))
     if outcome == "updated":
         if episode is not None:
-            _touch_parent_work(session, work, last)
+            _touch_parent_work(session, work, last, clear_played=True)
         _after_progress_updated(session, work, obj, episode is not None)
         # v2.5.75 治本：拉播放进度（在看中）也要记来源服。此前只在
         # 收藏/已看历史阶段记 personal_sync_sources，只有断点证据的
@@ -781,8 +879,34 @@ def _fetch_series(client: _ProgressClient, series_id: str,
     return out
 
 
-def _search_remote_work(client: _ProgressClient, work: Work) -> Optional[Dict[str, Any]]:
-    """在目标服按 TMDB（不行再 IMDb）精确找 Movie/Series 条目，验 ProviderIds。"""
+def _search_remote_work(client: _ProgressClient, work: Work, session=None) -> Optional[Dict[str, Any]]:
+    """在目标服按 TMDB/IMDb（或 AV 规范番号）精确找 Movie/Video/Series 条目。"""
+    if _is_av_work(work):
+        code = ""
+        try:
+            from ..models.schema import AvWorkMeta
+            if session is not None:
+                am = session.get(AvWorkMeta, work.work_id)
+                code = str(getattr(am, "canonical_code", "") or "").strip().upper()
+        except Exception:
+            code = ""
+        if not code or code.startswith("EPISODIC:"):
+            return None
+        norm_expect = code.replace("-", "").replace("_", "").upper()
+        try:
+            data = client.get_json(
+                f"/Users/{client.user_id}/Items",
+                params={"Recursive": "true", "IncludeItemTypes": "Movie,Video",
+                        "SearchTerm": code, "EnableUserData": "true",
+                        "Fields": "Path,OriginalTitle,ProviderIds", "Limit": 15})
+        except Exception:
+            return None
+        for c in (data.get("Items") or []) if isinstance(data, dict) else []:
+            got_code = _extract_av_code_from_item(c)
+            if got_code and got_code.replace("-", "").replace("_", "").upper() == norm_expect:
+                return c
+        return None
+
     item_type = "Movie" if work.media_type == "movie" else "Series"
     tokens = []
     if work.tmdb_id:
@@ -866,7 +990,7 @@ def _fetch_work_items(client, session, src, work: Work, counts) -> List[Dict[str
         if series_id:
             remote = {"Id": series_id, "Type": "Series"}
     if remote is None:
-        remote = _search_remote_work(client, work)
+        remote = _search_remote_work(client, work, session=session)
     if not remote:
         counts["unmatched"] += 1
         return []
@@ -884,6 +1008,10 @@ def _fetch_work_items(client, session, src, work: Work, counts) -> List[Dict[str
 # 体裁/分级/标签，简介演职员由 TMDB 补全与基本盘同步补。
 _PERSONAL_FIELDS = ("ProviderIds,Genres,ProductionLocations,CommunityRating,"
                     "OfficialRating,ProductionYear,OriginalTitle,SeriesId,Tags")
+_AV_PERSONAL_FIELDS = (
+    "ProviderIds,Path,OriginalTitle,PremiereDate,ProductionYear,Studios,"
+    "RunTimeTicks,Tags,Overview,People,MediaSources,ImageTags,CommunityRating"
+)
 _PERSONAL_PAGE = 1000
 _PERSONAL_CAP = 50000
 # v2.5.44 防污染守卫：单服单轮收藏+历史 distinct 作品超此数直接中止该服
@@ -893,11 +1021,12 @@ _PERSONAL_WORK_GUARD = 3000
 
 
 def _fetch_filtered_items(client: _ProgressClient, filter_name: str,
-                          item_types: str) -> Tuple[List[Dict[str, Any]], int, bool]:
+                          item_types: str, *, fields: Optional[str] = None) -> Tuple[List[Dict[str, Any]], int, bool]:
     """分页拉全某类条目（收藏/已看），不设 500 部小上限；安全上限防失控。
     逐条校验 UserData（v2.5.39）：个别服忽略 Filters 返回全库
     （UHD IsPlayed 返回 29975 条），不校验会把全库误记已看来源。"""
     _ud_key = {"IsFavorite": "IsFavorite", "IsPlayed": "Played"}.get(filter_name)
+    _use_fields = fields or _PERSONAL_FIELDS
     items: List[Dict[str, Any]] = []
     start = 0
     total = 0
@@ -906,7 +1035,7 @@ def _fetch_filtered_items(client: _ProgressClient, filter_name: str,
     while fetched_raw < _PERSONAL_CAP:
         _params = {"Recursive": "true", "Filters": filter_name,
                     "IncludeItemTypes": item_types,
-                    "EnableUserData": "true", "Fields": _PERSONAL_FIELDS,
+                    "EnableUserData": "true", "Fields": _use_fields,
                     "SortBy": "DatePlayed", "SortOrder": "Descending",
                     "StartIndex": start, "Limit": _page_limit[0]}
         # v2.5.81 部分 Emby 分支忽略 Filters（UHD 返回全库），
@@ -1051,23 +1180,195 @@ def _played_clear_allowed(remote_last, vl_last) -> bool:
     return vl_last is None or remote_last >= vl_last
 
 
+def _ensure_remote_av_work(session, src: Source, item: Dict[str, Any],
+                           dead_work_ids: set, intake_kind: str):
+    """C12 边界 A（选项 2）：为外部 AV 服收藏/已看的库外番号自动建 AV intent 意向档。
+
+    4 道硬守卫：
+    1. 严拒 Emby 0 字节目录/合集空壳（is_emby_empty_shell）；
+    2. 必须提取出有效规范番号（非空、非 EPISODIC:）；
+    3. 严守墓碑与防复活指纹（is_av_tombstoned）；
+    4. 建档绝不写 TMDB/IMDb、不挂假本地 ResourceVersion（asset_status='intent', is_playable=False）。
+    """
+    from ..domain.av.classifier import classify_av_work
+    from ..domain.av.identity import (
+        clean_and_rank_av_people,
+        extract_av_identifiers,
+        is_emby_empty_shell,
+        parse_av_identity,
+    )
+    from ..infra.av_store import _register_av_identifiers
+    from ..models.schema import AvWorkMeta, IntakeRecord
+    from .tombstone_service import is_av_tombstoned
+
+    itype = str(item.get("Type") or "")
+    if itype not in ("Movie", "Video"):
+        return None, "filtered_no_id"
+    title = str(item.get("Name") or "").strip()
+    orig_title = str(item.get("OriginalTitle") or "").strip()
+    raw_path = str(item.get("Path") or "").strip()
+    if not title:
+        return None, "filtered_no_id"
+
+    code = _extract_av_code_from_item(item)
+    if not code or code.startswith("EPISODIC:"):
+        return None, "filtered_no_id"
+
+    # 守卫 1：空壳拦截
+    ms_list = [m for m in (item.get("MediaSources") or []) if isinstance(m, dict)]
+    valid_ms_cnt = sum(1 for m in ms_list if int(m.get("Size") or 0) > 0)
+    dur_sec = int(int(item.get("RunTimeTicks") or 0) // 10_000_000)
+    raw_people = [p for p in (item.get("People") or []) if isinstance(p, dict)]
+    studios = item.get("Studios") or []
+    studio_nm = str(studios[0].get("Name") or "").strip() if (studios and isinstance(studios[0], dict)) else ""
+    if is_emby_empty_shell(
+        raw_path or title,
+        media_sources_count=valid_ms_cnt,
+        duration_seconds=dur_sec,
+        is_folder=bool(item.get("IsFolder")),
+        item_type=itype,
+        has_code=bool(code),
+        has_actresses=bool(raw_people),
+        has_studio=bool(studio_nm),
+        has_overview=bool(str(item.get("Overview") or "").strip()),
+    ):
+        return None, "filtered_no_id"
+
+    # 守卫 3：墓碑与防复活指纹检查
+    if is_av_tombstoned(session, canonical_code=code, title=title, dead_work_ids=dead_work_ids):
+        return None, False
+
+    # 幂等复查是否已存在同规范番号 AV 作品
+    exist_m = session.scalar(select(AvWorkMeta).where(AvWorkMeta.canonical_code == code))
+    if exist_m is not None:
+        exist_w = session.get(Work, exist_m.work_id)
+        if exist_w is not None and exist_w.merged_into_work_id is None:
+            if is_av_tombstoned(session, work_id=exist_w.work_id, dead_work_ids=dead_work_ids):
+                return None, False
+            return exist_w, False
+
+    # 守卫 4：构建纯 AV 意向作品（零 TMDB/IMDb、is_playable=False）
+    now = utcnow()
+    rdate = str(item.get("PremiereDate") or "")[:10]
+    yr = None
+    try:
+        if item.get("ProductionYear"):
+            yr = int(item["ProductionYear"])
+        elif len(rdate) >= 4 and rdate[:4].isdigit():
+            yr = int(rdate[:4])
+    except Exception:
+        yr = None
+    try:
+        rating = float(item["CommunityRating"]) if item.get("CommunityRating") is not None else None
+    except Exception:
+        rating = None
+
+    actresses_raw = tuple(
+        str(p.get("Name") or "").strip()
+        for p in raw_people
+        if str(p.get("Type") or "Actor").strip().lower() in ("actor", "actress", "")
+        and str(p.get("Name") or "").strip()
+    )
+    structured_people, ranked_actresses = clean_and_rank_av_people(
+        raw_people, actresses=actresses_raw, title=title,
+    )
+    ident = parse_av_identity(
+        raw_path or title,
+        title=title,
+        original_title=orig_title,
+        studio=studio_nm,
+        tags=tuple(str(t) for t in (item.get("Tags") or []) if t),
+        actresses=tuple(ranked_actresses),
+        duration_seconds=dur_sec,
+    )
+    cls_res = classify_av_work(ident, [])
+    mj: Dict[str, Any] = {
+        "av_primary_source_id": str(src.source_id),
+        "av_primary_item_id": str(item.get("Id") or ""),
+    }
+    if structured_people:
+        mj["av_people"] = structured_people
+    if isinstance(item.get("ImageTags"), dict) and item.get("ImageTags"):
+        mj["av_image_tags"] = dict(item["ImageTags"])
+
+    w = Work(
+        media_type="movie",
+        canonical_title=(title if code in title.upper() else f"{code} {title}")[:512],
+        original_title=orig_title[:512],
+        year=yr,
+        overview=str(item.get("Overview") or ""),
+        rating=rating,
+        tmdb_id="",
+        imdb_id="",
+        douban_id="",
+        primary_category="AV",
+        classification_state="av",
+        review_status="confirmed",
+        asset_status="intent",
+        emby_primary_item_id=str(item.get("Id") or ""),
+        meta_json=mj,
+        intake_tags=[f"{src.name} 收藏/历史"],
+        first_seen_at=now,
+        last_seen_at=now,
+    )
+    session.add(w)
+    session.flush()
+
+    meta = AvWorkMeta(
+        work_id=w.work_id,
+        identity_track=ident.identity_track or "strict_code",
+        canonical_code=code,
+        actresses=list(ranked_actresses),
+        studio=studio_nm[:128],
+        release_date=rdate,
+        is_episodic=False,
+        duration_seconds=dur_sec,
+        primary_av_category=cls_res.primary_category or "有码",
+        version_categories=list(cls_res.version_categories or [cls_res.primary_category or "有码"]),
+        av_tags=list(cls_res.av_tags or []),
+        has_zh_sub=bool(cls_res.has_zh_sub or "中字" in title or "-C" in title.upper()),
+        is_playable=False,
+        updated_at=now,
+    )
+    session.add(meta)
+    ikeys = extract_av_identifiers(ident)
+    if not any(k[1] == code for k in ikeys):
+        ikeys.append(("norm_code", code, 0.95, "emby_personal_sync"))
+    _register_av_identifiers(session, w.work_id, ikeys, now)
+
+    session.add(IntakeRecord(
+        work_id=w.work_id,
+        intake_kind=intake_kind,
+        intake_key=f"avpersonal:{src.source_id.hex}:{code}",
+        label=f"{src.name} AV 收藏/历史",
+        detail={"source_id": str(src.source_id), "code": code, "emby_item_id": str(item.get("Id") or "")},
+        first_seen_at=now,
+        last_seen_at=now,
+    ))
+    session.flush()
+    return w, True
+
+
 def _apply_favorite(session, src: Source, work: Work) -> bool:
-    """外服收藏单向进 VL 想看 want（v2.5.90，只增不减，取消不传播）。
-    VL 手动取消过（optout）且当前未收藏时不强行加回，返回 False（P1-4）。"""
+    """C7 契约（方式 1）：
+    - AV 独立域媒体源（🔞Porn / Porn服（直连））与 AV 作品同步红心 = 真收藏 loved；
+    - 7 台外部影视 Emby 服同步红心 = 想看 want（不污染 VL 精选收藏）；
+    - 只增不减，取消不传播；VL 手动取消过（optout）不强行加回。
+    """
     if _fav_optout(work) and not work.is_favorite:
         return False
-    work.is_favorite = True
-    from .watch_queue import ensure_want_intent
-    ensure_want_intent(work)  # 播放器收藏=want，VL 再点升级真收藏
-    if not session.get(Favorite, work.work_id):
-        session.add(Favorite(work_id=work.work_id,
-                             note=f"{src.name} 收藏同步（单向进虚拟库）"))
+    is_av = _is_av_work(work) or _is_av_source(src)
+    from .watch_queue import apply_work_favorite
+    note = f"{src.name} AV 收藏同步（真收藏）" if is_av else f"{src.name} 收藏同步（单向进虚拟库）"
+    apply_work_favorite(session, work, True, note=note, auto=True, loved=is_av)
     return True
 
 
 def _apply_played_work(session, work: Work, ud: Dict[str, Any]) -> bool:
-    """外服已看单向进 VL（只增不减，未看不传播、不回退）。"""
+    """外服已看单向进 VL（只增不减，未看不传播、不回退；遵守人工锁与 P0-1 不误清 is_played）。"""
     if not ud.get("Played"):
+        return False
+    if _is_manual_locked(work):
         return False
     changed = not work.is_played
     work.is_played = True
@@ -1076,7 +1377,7 @@ def _apply_played_work(session, work: Work, ud: Dict[str, Any]) -> bool:
         last = None
     vl_last_before = _aware(work.last_played_at)
     if last:
-        _touch_parent_work(session, work, last)
+        _touch_parent_work(session, work, last, clear_played=False)
     ticks = int(ud.get("PlaybackPositionTicks") or 0)
     if ticks <= 0:
         # P0-2：远程已看时间不新于 VL 断点时间时不清断点、不覆盖观看状态
@@ -1097,6 +1398,8 @@ def _apply_played_episode(session, work: Work, episode: Episode,
                           ud: Dict[str, Any]) -> bool:
     if not ud.get("Played"):
         return False
+    if _is_manual_locked(episode):
+        return False
     changed = not episode.is_played
     episode.is_played = True
     last = parse_dt(ud.get("LastPlayedDate"))
@@ -1106,7 +1409,7 @@ def _apply_played_episode(session, work: Work, episode: Episode,
     if last:
         if record_last_played(episode, last, "emby"):
             changed = True
-        _touch_parent_work(session, work, last)
+        _touch_parent_work(session, work, last, clear_played=False)
     ticks = int(ud.get("PlaybackPositionTicks") or 0)
     if ticks <= 0:
         if _played_clear_allowed(last, vl_last_before):  # P0-2 同作品口径
@@ -1167,9 +1470,12 @@ def _pull_personal_source(session, src: Source, client: _ProgressClient,
                 if (e.get("UserData") or {}).get("Played")]
             counts["history_episodes_fetched"] = len(episode_items)
     else:
+        _is_av_src_fetch = _is_av_source(src)
+        _pers_types = "Movie,Series,Video" if _is_av_src_fetch else "Movie,Series"
+        _pers_fields = _AV_PERSONAL_FIELDS if _is_av_src_fetch else _PERSONAL_FIELDS
         if on_progress:
             on_progress("正在拉取收藏列表…")
-        fav_items, _t, trunc = _fetch_filtered_items(client, "IsFavorite", "Movie,Series")
+        fav_items, _t, trunc = _fetch_filtered_items(client, "IsFavorite", _pers_types, fields=_pers_fields)
         counts["favorites_fetched"] = len(fav_items)
         counts["truncated"] += 1 if trunc else 0
         for it in fav_items:
@@ -1177,7 +1483,7 @@ def _pull_personal_source(session, src: Source, client: _ProgressClient,
                   played=bool((it.get("UserData") or {}).get("Played")))
         if on_progress:
             on_progress(f"已拉取收藏 {len(fav_items)} 条，正在拉取观看历史…")
-        hist_items, _t, trunc = _fetch_filtered_items(client, "IsPlayed", "Movie,Series")
+        hist_items, _t, trunc = _fetch_filtered_items(client, "IsPlayed", _pers_types, fields=_pers_fields)
         counts["history_works_fetched"] = len(hist_items)
         counts["truncated"] += 1 if trunc else 0
         for it in hist_items:
@@ -1233,14 +1539,37 @@ def _pull_personal_source(session, src: Source, client: _ProgressClient,
             "请核查该服筛选是否失效后再手动同步")
         return counts
 
+    is_av_src = _is_av_source(src)
+    av_index = _AlignIndex(session, src.source_id) if is_av_src else None
     touched = set()
     processed = 0
     for rec in work_flags.values():
         item = rec["item"]
         try:
-            work, created = _ensure_remote_work(
-                session, src, item, dead,
-                "emby_favorite" if rec["fav"] else "emby_history")
+            work = None
+            created = False
+            if is_av_src and av_index is not None:
+                rid = str(item.get("Id") or "")
+                known = av_index.by_remote.get(rid)
+                if known:
+                    cand = session.get(Work, known[0])
+                    if cand is not None and cand.merged_into_work_id is None and cand.work_id not in dead:
+                        work = cand
+                if work is None:
+                    awid = av_index.work_id_for_av(item)
+                    if awid and awid not in dead:
+                        cand = session.get(Work, awid)
+                        if cand is not None and cand.merged_into_work_id is None:
+                            work = cand
+            if work is None:
+                if is_av_src:
+                    work, created = _ensure_remote_av_work(
+                        session, src, item, dead,
+                        "emby_favorite" if rec["fav"] else "emby_history")
+                else:
+                    work, created = _ensure_remote_work(
+                        session, src, item, dead,
+                        "emby_favorite" if rec["fav"] else "emby_history")
             if work is None:
                 counts["filtered_no_id" if created == "filtered_no_id"
                        else "tombstone_skipped"] += 1
@@ -1381,7 +1710,7 @@ def _vl_progress_entries(session, only_work_id=None):
     if only_work_id is not None:
         mq = mq.where(Work.work_id == only_work_id)
     for w in session.scalars(mq).all():
-        if _has_external_id(w):  # 无 TMDB/IMDb 不分发（v2.5.40）
+        if _work_can_sync_progress(session, w):  # 无 TMDB/IMDb 且非有码 AV 不分发
             entries.append((w, None))
     eq = (select(Episode, Work).join(Work, Work.work_id == Episode.work_id)
           .where(Episode.playback_position_ticks > 0,
@@ -1411,7 +1740,7 @@ def _locate_remote(client, session, src, work: Work,
                 return data
         except Exception:
             pass  # 已知条目失效则走搜索定位
-    remote_work = _search_remote_work(client, work)
+    remote_work = _search_remote_work(client, work, session=session)
     if not remote_work:
         return None
     if episode is None:

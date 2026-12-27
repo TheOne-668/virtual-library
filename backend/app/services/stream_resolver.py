@@ -26,7 +26,7 @@ import httpx
 from sqlalchemy import select
 
 from ..core import config
-from ..db.session import get_provider_settings, get_sync_policy_settings, prefix_emby_url, save_provider_settings, save_sync_policy_settings
+from ..db.session import get_emby_mode_override, get_provider_settings, get_sync_policy_settings, prefix_emby_url, save_provider_settings, save_sync_policy_settings
 from ..models.schema import CollectionItem, Episode, ProviderLineStatus, Source, Tombstone, Work, utcnow
 from .base_sources import display_source_name, line_source_name, plain_line_source_name, source_custom_name
 from . import provider_stats as _pstats
@@ -150,11 +150,13 @@ def normalize_category_scope(raw_scope: Any) -> List[str]:
     return list(dict.fromkeys(valid))
 
 
-def work_matches_provider_scope(work: Work, scope: List[str]) -> bool:
+def work_matches_provider_scope(work: Work, scope: List[str], source_domain: str = "") -> bool:
     norm = normalize_category_scope(scope)
     is_av = str(getattr(work, "classification_state", "") or "") == "av" or str(work.primary_category or "") == "AV"
     if "all" in norm:
-        # 默认 "all" 仅覆盖常规与午夜影视，绝不自动把常规影视供源池串到 AV 独立域
+        # AV 域专属源默认仅服务 AV；其余影视源默认仅覆盖常规与午夜影视，绝不自动串到 AV 独立域
+        if str(source_domain or "").strip().lower() == "av":
+            return is_av
         return not is_av
     sc = "av" if is_av else CATEGORY_TO_SCOPE.get(work.primary_category or "", "movie" if work.media_type == "movie" else "tv")
     return sc in norm
@@ -494,6 +496,19 @@ def _register_stream_url(stream_key: str, direct_url: str, meta: Dict[str, Any])
         _STREAM_URL_REGISTRY.pop(stream_key, None)
         return False
     _prune_caches()
+    # v3.5.23 代理键绑定登记时空间：StreamProxy 入口跨空间使用 404，
+    # 常规 token 拿到 AV 代理键也不能取流（选线校验空间归属）
+    meta = dict(meta or {})
+    if not meta.get("vl_mode"):
+        try:
+            meta["vl_mode"] = get_emby_mode_override() or ""
+        except Exception:
+            meta["vl_mode"] = ""
+    if not meta["vl_mode"]:
+        # 后台无空间上下文重登记不得洗掉已绑定空间
+        _prev = _STREAM_URL_REGISTRY.get(stream_key)
+        if _prev and (_prev[2] or {}).get("vl_mode"):
+            meta["vl_mode"] = _prev[2]["vl_mode"]
     # 重登记同一键时移到队尾，配合 _prune_caches 的队首淘汰即 LRU
     _STREAM_URL_REGISTRY.pop(stream_key, None)
     _STREAM_URL_REGISTRY[stream_key] = (_now_ts() + TOKEN_TTL_SECONDS, direct_url, meta)
@@ -555,17 +570,28 @@ def cached_streams_for_work(
     now = _now_ts()
     best: List[Dict[str, Any]] = []
     best_exp = 0.0
-    for (wid, sn, en, _sig), (exp, streams) in list(_RESOLVE_CACHE.items()):
-        if wid == work_id_hex and sn == season_num and en == episode_num and exp > now and exp > best_exp:
-            best, best_exp = list(streams or []), exp
+    for (wid, sn, en, _sig), entry in list(_RESOLVE_CACHE.items()):
+        if wid == work_id_hex and sn == season_num and en == episode_num:
+            if str(_sig or "").endswith(":all"):
+                continue  # C13：列表默认展示遵循纯无码过滤，不串读 include_all_av_versions 缓存
+            exp = entry[0]
+            streams = entry[1]
+            if exp > now and exp > best_exp:
+                best, best_exp = list(streams or []), exp
     if best:
         return best
     if session is not None and work is not None and season_num == -1 and episode_num == -1:
+        # v3.5.26 列表批量调用早退：无 DB 缓存标记的作品不查
+        # provider 设置/源列表（列表 50 条逐部查设置拖慢载荷）
+        _meta_pc = work.meta_json if isinstance(work.meta_json, dict) else {}
+        if not isinstance(_meta_pc.get("provider_streams_cache"), dict):
+            return []
         ps = get_provider_settings(session)
         all_provs = list_provider_sources(session)
+        is_av = _is_av_work(work)
         providers = [
             p for p in all_provs
-            if p["provider_enabled"] and p["configured"] and work_matches_provider_scope(work, p.get("category_scope") or ["all"])
+            if p["provider_enabled"] and p["configured"] and work_matches_provider_scope(work, p.get("category_scope") or ["all"], p.get("default_sync_domain", ""))
         ]
         providers_by_id = {p["source_id"]: p for p in providers}
         hydrated = _try_hydrate_from_db_cache(
@@ -575,7 +601,13 @@ def cached_streams_for_work(
             meta = work.meta_json if isinstance(work.meta_json, dict) else {}
             pref_key = str(meta.get("preferred_stream_key") or "")
             combined = hydrated + _custom_backup_streams(work)
-            combined = sort_streams(combined, ps["sort_strategy"], ps.get("sort_chain") or [], pref_key)
+            if is_av:
+                av_ctx = _work_av_context(session, work)
+                combined = _local_av_base_streams(session, work, av_ctx) + combined
+                combined = sort_streams(combined, ps["sort_strategy"], ps.get("sort_chain") or [], pref_key, is_av=True)
+                combined, _, _ = _apply_av_pure_filter(combined, is_uncensored_work=av_ctx["is_uncensored_work"], include_all=False)
+            else:
+                combined = sort_streams(combined, ps["sort_strategy"], ps.get("sort_chain") or [], pref_key)
             _annotate_stream_display(combined, pref_key)
             return combined
     return []
@@ -710,17 +742,31 @@ def route_mode_for_url(url: str, session=None) -> Tuple[str, str]:
 
 
 
-def _source_credentials(src: Source) -> Tuple[str, str, str, str]:
-    """解析 Emby 源的 (base_url, token, user_id, public_url)，不对外泄露。"""
+def _source_credentials(src: Source, *, allow_disabled_lines: bool = False) -> Tuple[str, str, str, str]:
+    """解析 Emby 源的 (base_url, token, user_id, public_url)，不对外泄露。
+
+    C10 契约：播片选线遵循已启用线路（全部禁用则 base=""）；进度/收藏/历史同步
+    传 allow_disabled_lines=True，在播片线路全禁用时回退 src.base_url 或首条配置线。
+    """
     cfg = src.config_json if isinstance(src.config_json, dict) else {}
-    base = (src.base_url or "").strip().rstrip("/")
+    raw_base = (src.base_url or "").strip().rstrip("/")
+    base = raw_base
     _enabled = enabled_line_urls(cfg, base)
     if _enabled:
         # v2.4.74 默认走测速缓存最快线（搜索/同步/直链基址同口径）
         base = _pstats.ranked_line_urls(str(src.source_id), _enabled)[0]
     elif isinstance(cfg.get("lines"), list) and cfg.get("lines"):
-        base = ""  # 线路全禁用：该服不参与同步/播放
-    tok = str(cfg.get("access_token") or cfg.get("api_key") or "").strip()
+        if allow_disabled_lines:
+            first_line = next(
+                (str(ln.get("url") or "").strip().rstrip("/")
+                 for ln in cfg.get("lines") if isinstance(ln, dict) and str(ln.get("url") or "").strip()),
+                "",
+            )
+            base = raw_base or first_line
+        else:
+            base = ""  # 线路全禁用：该服不参与播片选线
+    from .provider_credentials import resolve_access_token
+    tok = resolve_access_token(cfg)
     uid = str(cfg.get("user_id") or "").strip()
     if src.secret_ref == "env:EMBY_NEW_APIKEY" or (not tok and src.name == config.SOURCE_NAME):
         if not base:
@@ -773,6 +819,8 @@ def list_provider_sources(session) -> List[Dict[str, Any]]:
                 "line_name": line_source_name(r),
                 "custom_name": source_custom_name(r),
                 "kind": r.kind,
+                "role": str(getattr(r, "role", "") or ""),
+                "default_sync_domain": str(getattr(r, "default_sync_domain", "film") or "film"),
                 "role_label": role_label,
                 "base_url": base,
                 "public_url": str(cfg.get("public_url") or ""),
@@ -1002,6 +1050,429 @@ def _extract_ms_summary(ms: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+_UNCENSORED_AV_CATEGORIES = frozenset({"原生无码", "无码流出", "无码破解"})
+
+
+def _is_av_work(work: Work) -> bool:
+    return (
+        str(getattr(work, "classification_state", "") or "") == "av"
+        or str(getattr(work, "primary_category", "") or "") == "AV"
+    )
+
+
+def _norm_av_code_cmp(code: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(code or "").strip().upper())
+
+
+def _extract_av_codes_from_text(text: str) -> List[str]:
+    """从远程 Emby 条目名称或路径提取标准主番号（严格复用 identity 解析规则，绝不模糊匹配）。"""
+    from app.domain.av.identity import (
+        _CARIB_HEYZO_RE,
+        _COMPACT_CODE_RE,
+        _FC2_RE,
+        _JP_DATE_CODE_RE,
+        _NON_CODE_PREFIXES,
+        _SINGLE_ALPHA_CODE_RE,
+        _STD_CODE_RE,
+        normalize_av_code,
+    )
+
+    s = str(text or "").strip()
+    if not s:
+        return []
+    found: List[str] = []
+
+    def _add(c: str) -> None:
+        cu = str(c or "").strip().upper()
+        if cu and cu not in found:
+            found.append(cu)
+
+    for m in _FC2_RE.finditer(s):
+        _add(f"FC2-PPV-{m.group(1)}")
+        _add(f"FC2-{m.group(1)}")
+    for m in _CARIB_HEYZO_RE.finditer(s):
+        _add(f"{m.group(1).upper().replace('_', '-')}-{m.group(2).upper().replace('_', '-')}")
+    for m in _SINGLE_ALPHA_CODE_RE.finditer(s):
+        norm_c, aliases = normalize_av_code(m.group(1), m.group(2))
+        _add(norm_c)
+        for al in aliases:
+            _add(al)
+    for m in _STD_CODE_RE.finditer(s):
+        pref = m.group(1).upper()
+        if pref in _NON_CODE_PREFIXES or pref.isdigit():
+            continue
+        norm_c, aliases = normalize_av_code(pref, m.group(2))
+        _add(norm_c)
+        for al in aliases:
+            _add(al)
+    for m in _COMPACT_CODE_RE.finditer(s):
+        pref = m.group(1).upper()
+        if pref in _NON_CODE_PREFIXES or pref.isdigit():
+            continue
+        norm_c, aliases = normalize_av_code(pref, m.group(2))
+        _add(norm_c)
+        for al in aliases:
+            _add(al)
+    for m in _JP_DATE_CODE_RE.finditer(s):
+        _add(f"{m.group(1)}-{m.group(2)}")
+    return found
+
+
+def _av_item_matches_codes(item: Dict[str, Any], target_codes: List[str]) -> bool:
+    if not target_codes:
+        return False
+    target_norm = {_norm_av_code_cmp(c) for c in target_codes if _norm_av_code_cmp(c)}
+    if not target_norm:
+        return False
+    blobs = [
+        str(item.get("Name") or ""),
+        str(item.get("OriginalTitle") or ""),
+        str(item.get("Path") or ""),
+    ]
+    for ms in (item.get("MediaSources") or []):
+        if isinstance(ms, dict):
+            blobs.append(str(ms.get("Path") or ""))
+            blobs.append(str(ms.get("Name") or ""))
+    for b in blobs:
+        if not b:
+            continue
+        for c in _extract_av_codes_from_text(b):
+            if _norm_av_code_cmp(c) in target_norm:
+                return True
+    return False
+
+
+def _classify_av_stream_attrs(
+    text_blob: str,
+    *,
+    censor_hint: str = "",
+    has_zh_hint: bool = False,
+    height: int = 0,
+    is_native_uncensored_work: bool = False,
+) -> Dict[str, Any]:
+    """识别 AV 单条播放线路的版本特征（无码破解/LTX/流出/原生/有码/中字/VR/4K）。"""
+    from app.domain.av.identity import _VR_TOKEN_RE, detect_version_attributes
+    from app.domain.types import CensorEdition, ZhSubType
+
+    blob = str(text_blob or "")
+    edition, zh_sub, _ = detect_version_attributes(blob)
+    is_ltx = bool(re.search(r"LTX", blob, re.I))
+    is_vr = bool(_VR_TOKEN_RE.search(blob))
+
+    if censor_hint in ("uncensored_cracked", "uncensored_leaked", "uncensored_native", "censored"):
+        eff_censor = censor_hint
+        if edition == CensorEdition.UNCENSORED_CRACKED:
+            eff_censor = "uncensored_cracked"
+        elif edition == CensorEdition.UNCENSORED_LEAKED and eff_censor != "uncensored_cracked":
+            eff_censor = "uncensored_leaked"
+    elif edition != CensorEdition.UNKNOWN:
+        eff_censor = edition.value
+    elif is_native_uncensored_work:
+        eff_censor = "uncensored_native"
+    else:
+        eff_censor = "censored"
+
+    has_zh = bool(has_zh_hint or zh_sub != ZhSubType.NONE)
+    is_uncensored = eff_censor in ("uncensored_cracked", "uncensored_leaked", "uncensored_native")
+
+    tags: List[str] = []
+    if eff_censor == "uncensored_cracked":
+        tags.append("无码破解·LTX" if is_ltx else "无码破解")
+    elif eff_censor == "uncensored_leaked":
+        tags.append("无码流出")
+    elif eff_censor == "uncensored_native":
+        tags.append("原生无码")
+    else:
+        tags.append("有码")
+    if has_zh:
+        tags.append("中字")
+    if is_vr:
+        tags.append("VR")
+    if int(height or 0) >= 2000 or re.search(r"(?:^|[^0-9A-Z])(?:4K|2160P)(?=$|[^0-9A-Z])", blob, re.I):
+        tags.append("4K")
+
+    return {
+        "av_censor": eff_censor,
+        "av_is_uncensored": is_uncensored,
+        "av_has_zh": has_zh,
+        "av_is_ltx": is_ltx,
+        "av_tags": tags,
+    }
+
+
+def _work_av_context(session, work: Work) -> Dict[str, Any]:
+    from app.models.schema import AvWorkIdentifier, AvWorkMeta
+
+    am = session.get(AvWorkMeta, work.work_id)
+    primary_cat = str(getattr(am, "primary_av_category", "") or "")
+    canonical_code = str(getattr(am, "canonical_code", "") or "").strip().upper()
+    codes: List[str] = []
+
+    def _push(val: str) -> None:
+        v = str(val or "").strip().upper()
+        if not v or v.startswith(("EPISODIC:", "WESTERN:")):
+            return
+        if v not in codes:
+            codes.append(v)
+
+    _push(canonical_code)
+    try:
+        idents = session.scalars(
+            select(AvWorkIdentifier).where(AvWorkIdentifier.work_id == work.work_id)
+        ).all()
+        for idr in idents:
+            if str(idr.id_type or "") in ("strict_code", "av_code", "code", "fc2"):
+                _push(idr.id_value)
+    except Exception:
+        pass
+    if canonical_code.startswith("FC2-PPV-"):
+        _push("FC2-" + canonical_code[len("FC2-PPV-"):])
+
+    return {
+        "primary_av_category": primary_cat,
+        "canonical_code": canonical_code,
+        "codes": codes,
+        "is_uncensored_work": primary_cat in _UNCENSORED_AV_CATEGORIES,
+        "is_native_uncensored_work": primary_cat == "原生无码",
+    }
+
+
+def _local_av_base_streams(session, work: Work, av_ctx: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """直接读取本地已入库 AV 基本盘（如 🔞Porn）全部 ResourceVersion 作为零延迟线路。"""
+    from app.models.schema import ResourceVersion
+
+    rows = session.execute(
+        select(ResourceVersion, Source)
+        .join(Source, Source.source_id == ResourceVersion.source_id)
+        .where(
+            ResourceVersion.work_id == work.work_id,
+            Source.role == "owned_media",
+            Source.enabled.is_(True),
+            Source.playback_enabled.is_(True),
+        )
+    ).all()
+    if not rows:
+        return []
+    out: List[Dict[str, Any]] = []
+    for rv, src in rows:
+        if str(rv.availability or "") != "current":
+            continue
+        fn = str(rv.file_name or "")
+        sz = int(rv.size_bytes or 0)
+        if sz <= 0 and "." not in fn:
+            continue
+        base, tok, uid, pub = _source_credentials(src)
+        if not base or not tok or not rv.emby_item_id:
+            continue
+        cfg = src.config_json if isinstance(src.config_json, dict) else {}
+        prio = int(cfg.get("provider_priority", 1) or 1)
+        rid = str(rv.emby_item_id)
+        ms_id = str(rv.media_source_id or rid)
+        container = str(rv.container or "mp4").lower()
+        if container == "strm" or not container:
+            container = "mp4"
+        qs = _stream_qs(ms_id, tok, uid)
+        direct_url = f"{(pub or base).rstrip('/')}/emby/Videos/{rid}/stream.{container}?{qs}"
+        proxy_url = f"{base.rstrip('/')}/emby/Videos/{rid}/stream.{container}?{qs}"
+        skey = "pvs_" + hashlib.sha256(
+            f"{src.source_id}|{rid}|{ms_id}".encode("utf-8")
+        ).hexdigest()[:20]
+        sname = plain_line_source_name(line_source_name(src))
+        _register_stream_url(skey, direct_url, {
+            "source_name": sname,
+            "file_name": fn,
+            "source_id": str(src.source_id),
+            "remote_item_id": rid,
+            "remote_media_source_id": ms_id,
+            "provider_base_url": base,
+            "container": container,
+            "proxy_url": proxy_url,
+        })
+        h = int(rv.height or 0)
+        if h <= 0:
+            if re.search(r"(?:4K|2160P)", fn, re.I):
+                h = 2160
+            elif re.search(r"1080P", fn, re.I):
+                h = 1080
+        res_lbl = "2160p" if h >= 2000 else ("1080p" if h >= 1000 else (f"{h}p" if h > 0 else ""))
+        vc = str(rv.video_codec or "").upper()
+        q_lbl = " ".join(x for x in (res_lbl, vc) if x) or (rv.dynamic_range or "原盘")
+        has_zh = str(getattr(rv, "zh_sub_type", "none") or "none") not in ("none", "unknown", "")
+        av_attrs = _classify_av_stream_attrs(
+            f"{fn} {work.canonical_title or ''}",
+            censor_hint=str(getattr(rv, "censor_edition", "") or ""),
+            has_zh_hint=has_zh,
+            height=h,
+            is_native_uncensored_work=bool(av_ctx.get("is_native_uncensored_work")),
+        )
+        out.append({
+            "stream_key": skey,
+            "source_id": str(src.source_id),
+            "source_name": sname,
+            "source_kind": "emby",
+            "provider_priority": prio,
+            "provider_rank": 0,
+            "remote_item_id": rid,
+            "matched_av_code": str(av_ctx.get("canonical_code") or ""),
+            "remote_media_source_id": ms_id,
+            "is_custom_backup": False,
+            "line_note": "",
+            "line_host": urllib.parse.urlparse(base).netloc,
+            "provider_base_url": base,
+            "media_source_id": ms_id,
+            "file_name": fn,
+            "container": container,
+            "size_bytes": sz,
+            "bitrate": int(rv.bitrate or 0),
+            "runtime_ticks": 0,
+            "width": int(rv.width or 0),
+            "height": h,
+            "video_codec": vc,
+            "dynamic_range": str(rv.dynamic_range or "SDR"),
+            "quality_label": q_lbl,
+            "audio_summary": "",
+            "subtitle_summary": "中字" if av_attrs["av_has_zh"] else "",
+            "media_streams": [],
+            "supports_transcoding": True,
+            "transcoding_sub_protocol": "hls",
+            "transcoding_container": "ts",
+            "default_audio_stream_index": -1,
+            "default_subtitle_stream_index": -1,
+            **av_attrs,
+        })
+    return out
+
+
+def _apply_av_pure_filter(
+    streams: List[Dict[str, Any]],
+    *,
+    is_uncensored_work: bool,
+    include_all: bool,
+) -> Tuple[List[Dict[str, Any]], int, bool]:
+    """无码纯净单向过滤：
+    - 主分类为无码系（原生无码/无码流出/无码破解）且未点「显示全部」时，仅保留无码线路（+自定义备用）；
+    - 仅当全网+本地连 1 条无码线路都找不到时，自动兜底保留可用有码源防断播（fallback=True）；
+    - 有码作品默认展示全部线路（保留发现外服破解版的能力）。"""
+    if not streams or not is_uncensored_work:
+        return list(streams), 0, False
+    uncensored = [
+        s for s in streams
+        if s.get("av_is_uncensored") or s.get("is_custom_backup")
+    ]
+    hidden_cnt = max(0, len(streams) - len(uncensored))
+    if include_all:
+        return list(streams), hidden_cnt, False
+    if uncensored:
+        return uncensored, hidden_cnt, False
+    # 兜底：无码全无，回退展示有码可用源
+    return list(streams), 0, True
+
+
+def _query_provider_person_items(src: Source, person_name: str, limit: int = 60) -> List[Dict[str, Any]]:
+    """C20 契约：向单个已启用 AV 供源服按标准 Emby /emby/Persons -> PersonIds 拉取女优库外作品。
+
+    优先精确匹配 /emby/Persons?SearchTerm= 返回的 PersonId，再查 /emby[/Users/{uid}]/Items?PersonIds=
+    （兼容 Movie,Video）；若该服 Persons 检索未命中，则回退 SearchTerm 关键词搜索。
+    """
+    kw = str(person_name or "").strip()
+    if not kw or src is None:
+        return []
+    sid = str(src.source_id)
+    if is_provider_in_cooldown(sid):
+        return []
+    _allowed, _why = _pstats.circuit_allows(sid)
+    if not _allowed:
+        return []
+    base_url, token, user_id, _pub = _source_credentials(src, allow_disabled_lines=False)
+    if not base_url or not token:
+        return []
+    mode = line_mode_for_base(src, base_url)
+    rkey = line_route_key(sid, base_url)
+    headers = {"X-Emby-Token": token, "Accept": "application/json"}
+    uid_prefix = f"/Users/{user_id}" if user_id else ""
+    cap = max(1, min(int(limit or 60), 100))
+    fields = "Path,Overview,ProductionYear,PremiereDate,Studios,CommunityRating,ImageTags,OriginalTitle"
+
+    def _get(path: str, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        try:
+            resp, _used = _route.routed_request(
+                "GET",
+                f"{base_url}/emby{path}",
+                route_mode=mode,
+                route_key=rkey,
+                headers=headers,
+                params=params,
+                timeout=8.0,
+                follow_redirects=True,
+            )
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    items: List[Dict[str, Any]] = []
+    # 1. 标准 Emby /emby/Persons?SearchTerm= 精确定位女优 Id
+    pdata = _get("/Persons", {"SearchTerm": kw, "Limit": 12})
+    person_id = ""
+    if pdata:
+        kw_low = kw.lower()
+        p_cands = [x for x in (pdata.get("Items") or []) if isinstance(x, dict)]
+        for pc in p_cands:
+            pname = str(pc.get("Name") or "").strip().lower()
+            if pname == kw_low and pc.get("Id"):
+                person_id = str(pc["Id"])
+                break
+        if not person_id:
+            for pc in p_cands:
+                pname = str(pc.get("Name") or "").strip().lower()
+                if (kw_low in pname or pname in kw_low) and pc.get("Id"):
+                    person_id = str(pc["Id"])
+                    break
+    if person_id:
+        idata = _get(
+            f"{uid_prefix}/Items",
+            {
+                "PersonIds": person_id,
+                "Recursive": "true",
+                "IncludeItemTypes": "Movie,Video",
+                "Fields": fields,
+                "SortBy": "PremiereDate,ProductionYear,SortName",
+                "SortOrder": "Descending",
+                "Limit": cap,
+            },
+        )
+        if idata:
+            items = [x for x in (idata.get("Items") or []) if isinstance(x, dict)]
+
+    # 2. 若 Persons 未命中，退回 SearchTerm 兜底
+    if not items:
+        sdata = _get(
+            f"{uid_prefix}/Items",
+            {
+                "SearchTerm": kw,
+                "Recursive": "true",
+                "IncludeItemTypes": "Movie,Video",
+                "Fields": fields,
+                "Limit": cap,
+            },
+        )
+        if sdata:
+            items = [x for x in (sdata.get("Items") or []) if isinstance(x, dict)]
+
+    out: List[Dict[str, Any]] = []
+    for it in items:
+        rec = dict(it)
+        rec["_provider_source_id"] = sid
+        out.append(rec)
+    return out
+
+
+# 兼容旧函数名引用
+_query_provider_raw_search_items = _query_provider_person_items
+
+
 def _query_single_emby_provider(
     provider: Dict[str, Any],
     base_url: str,
@@ -1018,8 +1489,11 @@ def _query_single_emby_provider(
     episode_num: Optional[int],
     client_identity: Optional[Dict[str, str]] = None,
     fallback_device_id: str = "",
+    av_codes: Optional[List[str]] = None,
+    is_av: bool = False,
+    is_native_uncensored_work: bool = False,
 ) -> Tuple[List[Dict[str, Any]], int, str]:
-    """对单个 Emby 供源服按单部作品 TMDB/IMDb ID 实时查询可播线路（带限流熔断、设备透传与同服备用节点容灾）。"""
+    """对单个 Emby 供源服实时查询可播线路（影视按 TMDB/IMDb 精确匹配；AV 按规范化主番号严格匹配并全量收拢多版本）。"""
     t0 = time.monotonic()
     if not base_url or not token:
         return [], 0, "未配置地址或凭据"
@@ -1114,6 +1588,108 @@ def _query_single_emby_provider(
                                 _params2["UserId"] = user_id
                             return _get(_url2, _params2, endpoint, _retried=True)
                     return _r
+
+                if is_av:
+                    av_list = [str(x).strip() for x in (av_codes or []) if str(x).strip()]
+                    if not av_list:
+                        return [], int((time.monotonic() - t0) * 1000), ""
+                    matched_items: List[Dict[str, Any]] = []
+                    seen_item_ids: set = set()
+                    for q_code in av_list[:2]:
+                        r = _get(
+                            f"{api_base}{uid_prefix}/Items",
+                            {
+                                "Recursive": "true",
+                                "IncludeItemTypes": "Movie,Video",
+                                "SearchTerm": q_code,
+                                "Fields": "MediaSources,ProviderIds,Path,OriginalTitle,ProductionYear",
+                                "Limit": 25,
+                            },
+                            "items",
+                        )
+                        if r.status_code in (401, 403):
+                            return [], int((time.monotonic() - t0) * 1000), f"HTTP {r.status_code} 供源授权失效（token 无效，已记账熔断）"
+                        if r.status_code == 200:
+                            for c in (r.json().get("Items") or []):
+                                cid = str(c.get("Id") or "")
+                                if cid and cid not in seen_item_ids and _av_item_matches_codes(c, av_list):
+                                    seen_item_ids.add(cid)
+                                    matched_items.append(c)
+                        elif r.status_code >= 500:
+                            raise httpx.HTTPStatusError(f"HTTP {r.status_code}", request=r.request, response=r)
+                        elif r.status_code >= 400:
+                            return [], int((time.monotonic() - t0) * 1000), f"HTTP {r.status_code} 供源请求被拒"
+                        if matched_items:
+                            break
+                    if sid:
+                        clear_provider_cooldown(sid)
+                    if not matched_items:
+                        return [], int((time.monotonic() - t0) * 1000), ""
+                    out: List[Dict[str, Any]] = []
+                    pub_api_base = cand_pub + "/emby"
+                    for target_item in matched_items[:12]:
+                        remote_item_id = str(target_item.get("Id") or "")
+                        media_sources = list(target_item.get("MediaSources") or [])
+                        if not media_sources and remote_item_id:
+                            pbr = _get(
+                                f"{api_base}/Items/{remote_item_id}/PlaybackInfo",
+                                {"UserId": user_id} if user_id else None,
+                                "playback_info",
+                            )
+                            if pbr.status_code == 200:
+                                media_sources = list(pbr.json().get("MediaSources") or [])
+                        item_blob = f"{target_item.get('Name') or ''} {target_item.get('OriginalTitle') or ''} {target_item.get('Path') or ''}"
+                        for ms in media_sources:
+                            if not isinstance(ms, dict):
+                                continue
+                            summary = _extract_ms_summary(ms)
+                            ms_id = summary["media_source_id"] or remote_item_id
+                            container = summary["container"] or "mp4"
+                            qs = _stream_qs(ms_id, token, user_id)
+                            direct_url = f"{pub_api_base}/Videos/{remote_item_id}/stream.{container}?{qs}"
+                            proxy_url = f"{api_base}/Videos/{remote_item_id}/stream.{container}?{qs}"
+                            stream_key = "pvs_" + hashlib.sha256(
+                                f"{provider['source_id']}|{remote_item_id}|{ms_id}".encode("utf-8")
+                            ).hexdigest()[:20]
+                            av_attrs = _classify_av_stream_attrs(
+                                f"{ms.get('Path') or ''} {ms.get('Name') or ''} {summary['file_name']} {item_blob}",
+                                height=int(summary.get("height") or 0),
+                                is_native_uncensored_work=is_native_uncensored_work,
+                            )
+                            rec = {
+                                "stream_key": stream_key,
+                                "source_id": provider["source_id"],
+                                "source_name": provider.get("line_name") or provider["name"],
+                                "source_kind": provider["kind"],
+                                "provider_priority": provider["provider_priority"],
+                                "provider_rank": provider["rank"],
+                                "remote_item_id": remote_item_id,
+                                "matched_tmdb_id": "",
+                                "matched_av_code": av_list[0],
+                                "remote_media_source_id": ms_id,
+                                "is_custom_backup": False,
+                                "line_note": cand_note,
+                                "line_host": urllib.parse.urlparse(cand_base).netloc,
+                                "provider_base_url": cand_base,
+                                **summary,
+                                **av_attrs,
+                            }
+                            _register_stream_url(stream_key, direct_url, {
+                                "source_name": provider.get("line_name") or provider["name"],
+                                "file_name": summary["file_name"],
+                                "source_id": provider["source_id"],
+                                "remote_item_id": remote_item_id,
+                                "remote_media_source_id": ms_id,
+                                "provider_base_url": cand_base,
+                                "container": container,
+                                "proxy_url": proxy_url,
+                            })
+                            out.append(rec)
+                            if len(out) >= 16:
+                                break
+                        if len(out) >= 16:
+                            break
+                    return out, int((time.monotonic() - t0) * 1000), ""
 
                 if prov_tokens:
                     r = _get(
@@ -1352,15 +1928,30 @@ def dedupe_streams(streams):
     return out
 
 
-def sort_streams(streams, strategy: str, sort_chain, pref_key: str = ""):
-    """线路排序（v2.3.60 优化，老板确认）：
-    固定前置可用性（在线可播/精确集优先，离线熔断降级），所有预设与自定义都先过；
-    画质口径按选片定稿：规格（片源）> 动态范围 > 分辨率 > 高码 HQ > 码率/体积（100Mbps 上限内、超限降级）。
-    - server_first 服优先：可用性 > 服 > 规格 > 动态 > 分辨率 > HQ > 码率
-    - quality_first 画质优先：可用性 > 规格 > 动态 > 分辨率 > HQ > 码率 > 服兜底
-    - hybrid 混合（推荐）：可用性 > 规格 > 动态 > 分辨率 > HQ > 码率档 > 服 > 精确码率（同档比服）
-    - custom：可用性固定前置，其余按用户已保存排序链（不擅自覆盖），末尾补服/码率兜底。
-    字幕（中文优先）/音轨/编码有数据，作为末尾 tie-break；单片首选永远第一。"""
+def sort_streams(streams, strategy: str, sort_chain, pref_key: str = "", *, is_av: bool = False):
+    """线路排序（v2.3.60 影视默认链；V3.5.49 AV 方案 A：基本盘优先 + 无码/破解 > 中字 > 分辨率 > 码率）。"""
+    if is_av:
+        _censor_rank_map = {
+            "uncensored_cracked": 0,
+            "uncensored_leaked": 1,
+            "uncensored_native": 2,
+            "censored": 3,
+        }
+
+        def _av_key(st):
+            pref = 0 if (pref_key and st.get("stream_key") == pref_key) else 1
+            avail = -_availability_score(st)
+            is_base = 0 if st.get("source_kind") == "emby" else 1
+            c_rank = _censor_rank_map.get(str(st.get("av_censor") or "censored"), 3)
+            ltx_rank = 0 if st.get("av_is_ltx") else 1
+            zh_rank = 0 if (st.get("av_has_zh") or _subtitle_score(st) > 0) else 1
+            res_rank = -_res_score(int(st.get("height") or 0))
+            srv_rank = int(st.get("provider_priority", 500))
+            sz_rank = -int(st.get("size_bytes") or 0)
+            return (pref, avail, is_base, c_rank, ltx_rank, zh_rank, res_rank, srv_rank, sz_rank)
+
+        return dedupe_streams(sorted(streams, key=_av_key))
+
     def dims(st):
         br = int(st.get("bitrate") or 0)
         return {
@@ -1418,8 +2009,9 @@ def _annotate_stream_display(all_streams: List[Dict[str, Any]], pref_key: str) -
         note = str(st.get("line_note") or "").strip()
         if note in ("主线路", role_tag, str(st.get("source_name") or "")):
             note = ""
+        av_badge = " · ".join(st.get("av_tags") or []) if st.get("av_tags") else ""
         line_tag = " · ".join(x for x in (role_tag, st["source_name"], note) if x)
-        parts = [line_tag, st.get("quality_label") or "", st["size_label"], st["bitrate_label"]]  # v2.5.14 哥哥定：聚合线路不再标注本地/网盘
+        parts = [line_tag, av_badge, st.get("quality_label") or "", st["size_label"], st["bitrate_label"]]  # v2.5.14 哥哥定：聚合线路不再标注本地/网盘
         st["display_name"] = " · ".join(x for x in parts if x)
         if st.get("file_name"):
             st["display_name"] += f" | {st['file_name']}"
@@ -1497,8 +2089,12 @@ def _try_hydrate_from_db_cache(
         return None
     # v2.3.77：旧缓存可能含标题兜底误配（如 2026《悲惨世界》缓存 2012 版线路），
     # 无 TMDB 精确匹配凭证的缓存一律失效，强制按新口径重探。
-    if entries and work.tmdb_id:
+    if entries and work.tmdb_id and not _is_av_work(work):
         if any(str(e.get("matched_tmdb_id") or "") != str(work.tmdb_id) for e in entries if isinstance(e, dict)):
+            return None
+    if _is_av_work(work) and providers_by_id:
+        # V3.5.49：此前 AV 旧缓存无 matched_av_code（或因旧无 TMDB 逻辑写成了空 available/missing），失效重探一次
+        if not pc.get("av_code_probed"):
             return None
     cred_cache: Dict[str, Tuple[str, str, str, str, str]] = {}
     hydrated: List[Dict[str, Any]] = []
@@ -1539,6 +2135,20 @@ def _try_hydrate_from_db_cache(
             "remote_media_source_id": ms_id, "provider_base_url": base,
             "container": container, "proxy_url": proxy_url,
         })
+        _av_extra = {}
+        if _is_av_work(work) or ent.get("av_censor") or ent.get("matched_av_code"):
+            _is_native_unc = False
+            try:
+                _is_native_unc = bool(_work_av_context(session, work).get("is_native_uncensored_work"))
+            except Exception:
+                _is_native_unc = False
+            _av_extra = _classify_av_stream_attrs(
+                f"{ent.get('file_name') or ''} {work.canonical_title or ''}",
+                censor_hint=str(ent.get("av_censor") or ""),
+                has_zh_hint=bool(ent.get("av_has_zh")),
+                height=int(ent.get("height") or 0),
+                is_native_uncensored_work=_is_native_unc,
+            )
         hydrated.append({
             "stream_key": skey,
             "source_id": sid,
@@ -1548,6 +2158,7 @@ def _try_hydrate_from_db_cache(
             "provider_rank": p["rank"],
             "remote_item_id": rid,
             "remote_media_source_id": ms_id,
+            "matched_av_code": str(ent.get("matched_av_code") or ""),
             "is_custom_backup": False,
             # 线路名以当前配置为准（v2.4.39 改名即同步，不等 30 天缓存过期）
             "line_note": notes_by_url.get(str(ent.get("line_url") or "").rstrip("/"), note0 or str(ent.get("line_note") or "")),
@@ -1572,6 +2183,7 @@ def _try_hydrate_from_db_cache(
             "transcoding_container": str(ent.get("transcoding_container") or "ts"),
             "default_audio_stream_index": int(ent.get("default_audio_stream_index", -1)),
             "default_subtitle_stream_index": int(ent.get("default_subtitle_stream_index", -1)),
+            **_av_extra,
         })
     return hydrated
 
@@ -1584,6 +2196,7 @@ def resolve_streams_for_work(
     client_identity: Optional[Dict[str, str]] = None,
     max_age_override_days: Optional[int] = None,
     on_demand: bool = False,
+    include_all_av_versions: bool = False,
 ) -> Dict[str, Any]:
     """点进全服聚合：读取内存热缓存 → 30 天 PostgreSQL 持久化缓存 → 实时并发探测（按适用范围过滤 + 并发去重锁）。"""
     ps = get_provider_settings(session)
@@ -1591,9 +2204,22 @@ def resolve_streams_for_work(
     sort_chain = list(ps.get("sort_chain") or ["source_type", "hdr", "resolution", "hq", "bitrate", "server"])
     cache_days = int(ps.get("cache_days") or 30)
     missing_cache_days = int(ps.get("missing_cache_days") or 7)
+    is_av = _is_av_work(work)
+    av_ctx = _work_av_context(session, work) if is_av else {
+        "primary_av_category": "",
+        "canonical_code": "",
+        "codes": [],
+        "is_uncensored_work": False,
+        "is_native_uncensored_work": False,
+    }
+    local_av_streams = _local_av_base_streams(session, work, av_ctx) if is_av else []
+    local_base_sids = {str(st.get("source_id") or "") for st in local_av_streams}
     providers = [
         p for p in list_provider_sources(session)
-        if p["provider_enabled"] and p["configured"] and work_matches_provider_scope(work, p.get("category_scope") or ["all"])
+        if p["provider_enabled"]
+        and p["configured"]
+        and work_matches_provider_scope(work, p.get("category_scope") or ["all"], p.get("default_sync_domain", ""))
+        and not (is_av and p["source_id"] in local_base_sids)
     ]
     providers_by_id = {p["source_id"]: p for p in providers}
 
@@ -1602,19 +2228,22 @@ def resolve_streams_for_work(
     meta = work.meta_json if isinstance(work.meta_json, dict) else {}
     pref_key = str(meta.get("preferred_stream_key") or "")
     custom_sig = str(len(meta.get("custom_backups") or []))
+    av_sig = f"av:{int(include_all_av_versions)}:{int(av_ctx['is_uncensored_work'])}:{len(local_av_streams)}" if is_av else "film"
     eligible_sig = hashlib.md5(",".join(sorted(p["source_id"] for p in providers)).encode("utf-8")).hexdigest()[:12]
     prov_sig = hashlib.md5(
         (
-            f"{strategy}|{'-'.join(sort_chain)}|{pref_key}|{custom_sig}|"
+            f"{strategy}|{'-'.join(sort_chain)}|{pref_key}|{custom_sig}|{av_sig}|"
             + ",".join(f"{p['source_id']}:{p['provider_priority']}" for p in providers)
         ).encode("utf-8")
-    ).hexdigest()[:12]
+    ).hexdigest()[:12] + (":all" if include_all_av_versions else "")
     cache_key = (work.work_id.hex, season_num, episode_num, prov_sig)
 
     if not force_refresh and max_age_override_days is None:
         cached = _RESOLVE_CACHE.get(cache_key)
         if cached and cached[0] > _now_ts():
             streams = cached[1]
+            c_hidden = int(cached[2]) if len(cached) > 2 else 0
+            c_fallback = bool(cached[3]) if len(cached) > 3 else False
             return {
                 "work_id": str(work.work_id),
                 "title": work.canonical_title,
@@ -1623,9 +2252,14 @@ def resolve_streams_for_work(
                 "preferred_stream_key": pref_key,
                 "cached": True,
                 "cache_source": "memory",
+                "is_av": is_av,
+                "is_uncensored_work": av_ctx["is_uncensored_work"],
+                "av_hidden_censored_count": c_hidden,
+                "av_showing_all_versions": bool(include_all_av_versions),
+                "av_fallback_censored": c_fallback,
                 "quality_comparison": summarize_quality_comparison(streams),
                 "streams": streams,
-                "provider_count": len(providers),
+                "provider_count": len(providers) + len(local_base_sids),
             }
 
     wlock = _get_work_lock(work.work_id.hex)
@@ -1634,6 +2268,8 @@ def resolve_streams_for_work(
             cached = _RESOLVE_CACHE.get(cache_key)
             if cached and cached[0] > _now_ts():
                 streams = cached[1]
+                c_hidden = int(cached[2]) if len(cached) > 2 else 0
+                c_fallback = bool(cached[3]) if len(cached) > 3 else False
                 return {
                     "work_id": str(work.work_id),
                     "title": work.canonical_title,
@@ -1642,9 +2278,14 @@ def resolve_streams_for_work(
                     "preferred_stream_key": pref_key,
                     "cached": True,
                     "cache_source": "memory",
+                    "is_av": is_av,
+                    "is_uncensored_work": av_ctx["is_uncensored_work"],
+                    "av_hidden_censored_count": c_hidden,
+                    "av_showing_all_versions": bool(include_all_av_versions),
+                    "av_fallback_censored": c_fallback,
                     "quality_comparison": summarize_quality_comparison(streams),
                     "streams": streams,
-                    "provider_count": len(providers),
+                    "provider_count": len(providers) + len(local_base_sids),
                 }
 
         # 30 天 PostgreSQL 持久化缓存（整部级别，重启不丢、0 外服请求）
@@ -1657,6 +2298,7 @@ def resolve_streams_for_work(
             # 熔断/限流/401 自动重登在单源查询内照常。开关关闭走旧缓存策略。
             if (db_hydrated is not None and not db_hydrated and on_demand
                     and max_age_override_days is None
+                    and providers
                     and _now_ts() - _ON_DEMAND_LAST.get((work.work_id.hex, season_num, episode_num), 0) >= ON_DEMAND_DEDUP_SECONDS):
                 try:
                     _od_enabled = bool(get_sync_policy_settings(session).get("on_demand_query_enabled", True))
@@ -1664,12 +2306,20 @@ def resolve_streams_for_work(
                     _od_enabled = True
                 if _od_enabled:
                     db_hydrated = None
-            if db_hydrated is not None:
-                combined = db_hydrated + _custom_backup_streams(work)
-                combined = sort_streams(combined, strategy, sort_chain, pref_key)
+            if db_hydrated is not None or (is_av and not providers):
+                combined = list(local_av_streams) + list(db_hydrated or []) + _custom_backup_streams(work)
+                combined = sort_streams(combined, strategy, sort_chain, pref_key, is_av=is_av)
+                hidden_cnt = 0
+                fallback_censored = False
+                if is_av:
+                    combined, hidden_cnt, fallback_censored = _apply_av_pure_filter(
+                        combined,
+                        is_uncensored_work=av_ctx["is_uncensored_work"],
+                        include_all=include_all_av_versions,
+                    )
                 _annotate_stream_display(combined, pref_key)
                 _prune_caches()
-                _RESOLVE_CACHE[cache_key] = (_now_ts() + CACHE_TTL_SECONDS, combined)
+                _RESOLVE_CACHE[cache_key] = (_now_ts() + CACHE_TTL_SECONDS, combined, hidden_cnt, fallback_censored)
                 return {
                     "work_id": str(work.work_id),
                     "title": work.canonical_title,
@@ -1677,10 +2327,15 @@ def resolve_streams_for_work(
                     "sort_chain": sort_chain,
                     "preferred_stream_key": pref_key,
                     "cached": True,
-                    "cache_source": "db_30d",
+                    "cache_source": "local_base" if (is_av and not providers) else "db_30d",
+                    "is_av": is_av,
+                    "is_uncensored_work": av_ctx["is_uncensored_work"],
+                    "av_hidden_censored_count": hidden_cnt,
+                    "av_showing_all_versions": bool(include_all_av_versions),
+                    "av_fallback_censored": fallback_censored,
                     "quality_comparison": summarize_quality_comparison(combined),
                     "streams": combined,
-                    "provider_count": len(providers),
+                    "provider_count": len(providers) + len(local_base_sids),
                 }
 
         # 读取凭证并在并发线程池中按单部查询（带设备透传 + 同服启用备用线路列表）
@@ -1704,6 +2359,19 @@ def resolve_streams_for_work(
         remote_streams: List[Dict[str, Any]] = []
         provider_status: List[Dict[str, Any]] = []
         if jobs:
+            # C22 短事务：提前读取 ORM 标量并结束只读事务，避免并发探源线程池阻塞期间占着 PG 事务
+            _w_mt = work.media_type
+            _w_tmdb = work.tmdb_id or ""
+            _w_imdb = work.imdb_id or ""
+            _w_title = work.canonical_title or ""
+            _w_year = work.year
+            _ep_s = episode.season_number if episode else None
+            _ep_n = episode.episode_number if episode else None
+            if session is not None and not session.new and not session.dirty and not session.deleted:
+                try:
+                    session.rollback()
+                except Exception:
+                    pass
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(jobs))) as ex:
                 futs = {
                     ex.submit(
@@ -1714,15 +2382,18 @@ def resolve_streams_for_work(
                         uid,
                         pub,
                         bks,
-                        work.media_type,
-                        work.tmdb_id or "",
-                        work.imdb_id or "",
-                        work.canonical_title or "",
-                        work.year,
-                        episode.season_number if episode else None,
-                        episode.episode_number if episode else None,
+                        _w_mt,
+                        _w_tmdb,
+                        _w_imdb,
+                        _w_title,
+                        _w_year,
+                        _ep_s,
+                        _ep_n,
                         client_identity,
                         dev_id,
+                        av_ctx["codes"] if is_av else None,
+                        is_av,
+                        bool(av_ctx.get("is_native_uncensored_work")),
                     ): p
                     for p, base, tok, uid, pub, bks, dev_id in jobs
                 }
@@ -1767,19 +2438,29 @@ def resolve_streams_for_work(
             except Exception:
                 session.rollback()
 
-        all_streams = list(remote_streams) + _custom_backup_streams(work)
-        all_streams = sort_streams(all_streams, strategy, sort_chain, pref_key)
+        all_streams_full = list(local_av_streams) + list(remote_streams) + _custom_backup_streams(work)
+        all_streams_full = sort_streams(all_streams_full, strategy, sort_chain, pref_key, is_av=is_av)
+        hidden_cnt = 0
+        fallback_censored = False
+        if is_av:
+            all_streams, hidden_cnt, fallback_censored = _apply_av_pure_filter(
+                all_streams_full,
+                is_uncensored_work=av_ctx["is_uncensored_work"],
+                include_all=include_all_av_versions,
+            )
+        else:
+            all_streams = all_streams_full
         _annotate_stream_display(all_streams, pref_key)
 
         _prune_caches()
-        _RESOLVE_CACHE[cache_key] = (_now_ts() + CACHE_TTL_SECONDS, all_streams)
+        _RESOLVE_CACHE[cache_key] = (_now_ts() + CACHE_TTL_SECONDS, all_streams, hidden_cnt, fallback_censored)
         if on_demand:
             _ON_DEMAND_LAST[(work.work_id.hex, season_num, episode_num)] = _now_ts()
 
         # 写入 30 天 PostgreSQL 持久化缓存（无密钥、无冗长 media_streams）+ 更新橙点可用性
         # v2.4.53：任一供源 401/熔断且无线路时不写「缺源」缓存——token 失效不是真缺源，
         # 旧逻辑误标橙点且 7 天内不再重探，换好 token 也看不到资源。
-        _auth_blocked = (not all_streams) and any(
+        _auth_blocked = (not all_streams_full) and any(
             ("授权失效" in str(x.get("error") or "")) or ("熔断" in str(x.get("error") or ""))
             for x in provider_status
         )
@@ -1792,12 +2473,15 @@ def resolve_streams_for_work(
                 w_db = session.get(Work, work.work_id)
                 if w_db:
                     m_new = dict(w_db.meta_json or {})
-                    avail_val = "available" if len(all_streams) > 0 else "missing"
+                    avail_val = "available" if len(all_streams_full) > 0 else "missing"
                     persist_entries = [
                         {
                             "source_id": st["source_id"],
                             "remote_item_id": st.get("remote_item_id") or "",
                             "matched_tmdb_id": st.get("matched_tmdb_id") or "",
+                            "matched_av_code": st.get("matched_av_code") or "",
+                            "av_censor": st.get("av_censor") or "",
+                            "av_has_zh": bool(st.get("av_has_zh")),
                             "remote_media_source_id": st.get("remote_media_source_id") or "",
                             "line_note": st.get("line_note") or "",
                             "line_url": st.get("provider_base_url") or "",
@@ -1825,13 +2509,14 @@ def resolve_streams_for_work(
                     now_iso = utcnow().isoformat()
                     prev_avail = m_new.get("provider_availability")
                     m_new["provider_availability"] = avail_val
-                    m_new["provider_line_count"] = len(all_streams)
+                    m_new["provider_line_count"] = len(all_streams_full)
                     m_new["provider_checked_at"] = now_iso
-                    m_new["provider_best_quality"] = all_streams[0].get("quality_label") if all_streams else ""
+                    m_new["provider_best_quality"] = all_streams_full[0].get("quality_label") if all_streams_full else ""
                     m_new["provider_streams_cache"] = {
                         "eligible_sig": eligible_sig,
                         "checked_at": now_iso,
                         "availability": avail_val,
+                        "av_code_probed": bool(is_av),
                         "entries": persist_entries,
                     }
                     w_db.meta_json = m_new
@@ -1857,10 +2542,15 @@ def resolve_streams_for_work(
             "preferred_stream_key": pref_key,
             "cached": False,
             "cache_source": "live",
+            "is_av": is_av,
+            "is_uncensored_work": av_ctx["is_uncensored_work"],
+            "av_hidden_censored_count": hidden_cnt,
+            "av_showing_all_versions": bool(include_all_av_versions),
+            "av_fallback_censored": fallback_censored,
             "quality_comparison": summarize_quality_comparison(all_streams),
             "streams": all_streams,
             "provider_status": provider_status,
-            "provider_count": len(providers),
+            "provider_count": len(providers) + len(local_base_sids),
         }
 
 
@@ -2441,10 +3131,26 @@ def build_emby_media_sources(item_id: str, resolved_streams: List[Dict[str, Any]
         raw_streams = sanitize_media_streams(
             list(st.get("media_streams") or []), str(st.get("provider_base_url") or ""))
         if not raw_streams:
-            raw_streams = [
-                {"Codec": "hevc", "Type": "Video", "Index": 0, "Height": st.get("height") or 2160, "Width": st.get("width") or 3840, "IsDefault": True, "IsExternal": False},
-                {"Codec": "aac", "Type": "Audio", "Index": 1, "Channels": 2, "IsDefault": True, "IsExternal": False},
-            ]
+            # v3.5.26 去造假：上游无流信息时只下发已知字段，绝不编
+            # 4K/hevc/aac。宽高/编码有实测或文件名证据才组视频轨，
+            # 全无证据 MediaStreams 宁缺勿造为空。
+            _vw, _vh = int(st.get("width") or 0), int(st.get("height") or 0)
+            _vc = str(st.get("video_codec") or "").strip().lower()
+            if _vw or _vh or _vc:
+                _vstream: Dict[str, Any] = {"Type": "Video", "Index": 0,
+                                            "IsDefault": True, "IsExternal": False}
+                if _vc:
+                    _vstream["Codec"] = _vc
+                if _vw:
+                    _vstream["Width"] = _vw
+                if _vh:
+                    _vstream["Height"] = _vh
+                _dr = str(st.get("dynamic_range") or "").strip()
+                if _dr and _dr.upper() != "SDR":
+                    _vstream["VideoRange"] = "DOVI" if _dr.upper() in ("DV", "DOVI") else "HDR10"
+                raw_streams = [_vstream]
+            else:
+                raw_streams = []
         d_audio, d_sub = _default_stream_indexes(raw_streams)
         if isinstance(st.get("default_audio_stream_index"), int) and st["default_audio_stream_index"] >= 0:
             d_audio = int(st["default_audio_stream_index"])
@@ -2458,19 +3164,21 @@ def build_emby_media_sources(item_id: str, resolved_streams: List[Dict[str, Any]
                 (st.get("display_name") or st.get("source_name") or "线路"), container),
             "Type": "Default",
             "Container": container,
-            "Size": int(st.get("size_bytes") or 4_294_967_296),
+            "Size": int(st.get("size_bytes") or 0),
             "Name": (st.get("display_name") or st.get("source_name") or "线路"),
             "IsRemote": False,
             "IsInfiniteStream": False,
             "RequiresOpening": False,
             "RequiresClosing": False,
             "ReadAtNativeFramerate": False,
-            "RunTimeTicks": int(st.get("runtime_ticks") or 72_000_000_000),
+            "RunTimeTicks": int(st.get("runtime_ticks") or 0),
             "SupportsTranscoding": supports_tc,
             "SupportsDirectStream": True,
             "SupportsDirectPlay": True,
             "DirectStreamUrl": prefix_emby_url(f"/emby/Videos/{item_id}/stream.{container}?Static=true&MediaSourceId={skey}"),
-            "Bitrate": int(st.get("bitrate") or 12_000_000),
+            "Bitrate": int(st.get("bitrate") or 0),
+            "Width": int(st.get("width") or 0),
+            "Height": int(st.get("height") or 0),
             "MediaStreams": raw_streams,
             "DefaultAudioStreamIndex": d_audio,
             "DefaultSubtitleStreamIndex": d_sub,

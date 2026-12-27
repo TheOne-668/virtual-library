@@ -417,12 +417,16 @@ def eval_smart_playlist_works(
         else:
             curated_erotic_ids = set()
 
+    from .classifier import is_av_visible, is_midnight_visible
+
     now = datetime.now(timezone.utc)
     out: List[Work] = []
 
     for w in works:
+        if is_av_visible(w) or (getattr(w, "review_status", "") or "confirmed") == "pending":
+            continue  # C1/C2/C21：智能片单严禁混入 AV 与未确认 pending 作品
         feat = _features.get(id(w)) if _features else None
-        is_mid = feat["is_mid"] if feat else (w.primary_category == "午夜剧场")
+        is_mid = feat["is_mid"] if feat else is_midnight_visible(w)
         if not allow_midnight and is_mid:
             continue
         if r["top_group"]:

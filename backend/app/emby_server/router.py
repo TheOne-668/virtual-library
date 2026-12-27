@@ -70,6 +70,7 @@ from ..models.schema import (
     utcnow,
 )
 from ..services.classifier import (
+    is_av_visible,
     is_midnight_visible,
     is_regular_visible,
     CATEGORY_COLLECTION_TYPE,
@@ -102,7 +103,8 @@ from ..services.cover_levels import (cover_aspect_ratio_for_key,
 from ..services.custom_covers import (custom_cover_tag, delete_custom_cover,
                                       load_custom_cover, save_custom_cover)
 from ..services.poster_cache import get_or_fetch_poster
-from ..services.perf_cache import (get_alive_works_snapshot, invalidate_light_caches,
+from ..services.perf_cache import (get_alive_works_snapshot, get_cached_response,
+                                   invalidate_light_caches,
                                    patch_work_snapshot, register_cache_invalidator,
                                    register_warm_hook)
 from ..services import users as _users
@@ -288,7 +290,8 @@ def _top_group_works(session, dead: set, group: str, bucket: str = "") -> List[W
     # v2.3.75 老板定：未入库/待观看在大类与地区子片单全部显示
     rows = [
         w for w in _alive_works(session, dead)
-        if category_top_group(w.primary_category or "", w.media_type) == group
+        if _mode_allows_work(w, session)
+        and category_top_group(w.primary_category or "", w.media_type) == group
         and (not bucket or bucket == "recent" or _top_region_bucket(group, w) == bucket)
     ]
     if bucket == "recent":
@@ -371,23 +374,45 @@ def _adult_mode_for_midnight_mode(midnight_mode: Optional[str]) -> str:
     """三模式 -> 队列/百看不厌 adult_mode 的唯一映射。
 
     normal（全库）-> all，living_room（常规）-> exclude，
-    midnight_only（午夜）-> only。待观看封面、ChildCount、成员列表、
-    详情都必须走这里，禁止再用 compute_watch_queue 的默认 exclude，
-    否则全库会少算午夜待观看、纯午夜会算成常规数（140 vs 143 教训）。
+    midnight_only（午夜）-> only，av_only（AV）-> av（v3.5.23 补齐：
+    此前 av_only 落 all，动态入口三空间串台）。未知模式 fail-closed
+    回 exclude，绝不默认 all 泄漏跨空间。待观看封面、ChildCount、
+    成员列表、详情都必须走这里，禁止再用 compute_watch_queue 的
+    默认 exclude，否则全库会少算午夜待观看、纯午夜会算成常规数。
     """
-    return {"midnight_only": "only", "living_room": "exclude"}.get(
-        str(midnight_mode or "normal"), "all")
+    return {"midnight_only": "only", "living_room": "exclude",
+            "av_only": "av", "normal": "all"}.get(
+        str(midnight_mode or ""), "exclude")
 
 
 def _rewatch_adult_mode(session=None, adult_mode: Optional[str] = None) -> str:
     """百看不厌三态口径（与 Web 全库/常规/午夜一致，老板 2026-12-15 定）。"""
     mode = str(adult_mode or "").strip().lower()
-    if mode in ("all", "exclude", "only"):
+    if mode in ("all", "exclude", "only", "av"):
         return mode
     if session is not None:
-        return _adult_mode_for_midnight_mode(
-            get_emby_views_settings(session).get("midnight_mode"))
+        # v3.5.23：认本次请求生效模式（三地址覆盖优先），此前只读存储
+        # 设置，/AV 地址下动态入口按全库算导致常规+午夜泄漏进 AV。
+        return _adult_mode_for_midnight_mode(_effective_midnight_mode(session))
     return "exclude"
+
+
+def _rewatch_base_cond():
+    """百看不厌本体条件（不含空间）：9 分及以上或手动标值得重刷。
+
+    管理员看 Work 本体字段，普通用户看自己的 UserWorkState。
+    空间隔离由调用方叠加（_rewatch_cond / _mode_filter_stmt），
+    首页大海报分档排序（v3.5.44）与百看不厌入口共用此口径，
+    禁止各写一套。
+    """
+    if _users.is_admin():
+        return or_(Work.rewatch_worthy.is_(True), Work.personal_rating >= 9)
+    from ..models.schema import UserWorkState
+
+    return Work.work_id.in_(select(UserWorkState.work_id).where(
+        UserWorkState.user_id == _users.current_user_id(),
+        or_(UserWorkState.rewatch_worthy.is_(True),
+            UserWorkState.personal_rating >= 9)))
 
 
 def _rewatch_cond(session=None, adult_mode: Optional[str] = None):
@@ -396,21 +421,20 @@ def _rewatch_cond(session=None, adult_mode: Optional[str] = None):
     午夜是否纳入跟随三态模式（见 _rewatch_adult_mode），不再恒隔离：
     全库模式含午夜，常规隔离，纯午夜只看午夜子集。
     """
-    if _users.is_admin():
-        base = or_(Work.rewatch_worthy.is_(True), Work.personal_rating >= 9)
-    else:
-        from ..models.schema import UserWorkState
-
-        base = Work.work_id.in_(select(UserWorkState.work_id).where(
-            UserWorkState.user_id == _users.current_user_id(),
-            or_(UserWorkState.rewatch_worthy.is_(True),
-                UserWorkState.personal_rating >= 9)))
+    base = _rewatch_base_cond()
     mode = _rewatch_adult_mode(session, adult_mode)
-    if mode == "all":
-        return (base,)
+    # v3.5.23 两轴统一：AV 永不混入常规/午夜/全库，常规不含午夜与待审核
+    if mode == "av":
+        return (base, _av_work_cond())
     if mode == "only":
-        return (base, Work.primary_category == "午夜剧场")
-    return (base, Work.primary_category != "午夜剧场")
+        return (base, or_(Work.classification_state == "midnight",
+                          Work.primary_category == "午夜剧场"),
+                ~_av_work_cond())
+    if mode == "all":
+        return (base, ~_av_work_cond())
+    return (base, Work.primary_category != "午夜剧场",
+            Work.classification_state != "midnight",
+            ~_av_work_cond(), Work.review_status != "pending")
 
 
 # ---- 三地址固定模式隔离（v2.3.68）----
@@ -454,7 +478,7 @@ def _mode_allows_category(category, session=None) -> bool:
     return _category_allowed(_effective_midnight_mode(session), category)
 
 
-def _mode_allows_work(work, session=None) -> bool:
+def _mode_allows_work(work, session=None, allow_pending: bool = False) -> bool:
     from ..services.classifier import is_av_visible
     if work is None:
         return False
@@ -462,10 +486,70 @@ def _mode_allows_work(work, session=None) -> bool:
     if mm == "living_room":
         return is_regular_visible(work)  # pending 与 AV 均不进常规
     if mm == "midnight_only":
-        return is_midnight_visible(work)
+        # P0-6 / C1：午夜待审核 pending 不得漏入午夜正式主库、计数、Latest、Resume 与搜索
+        return is_midnight_visible(work) and (
+            allow_pending
+            or getattr(work, "review_status", "") != "pending")
     if mm == "av_only":
-        return is_av_visible(work)
-    return not is_av_visible(work)  # 存量兼容 normal 亦绝不混入 AV
+        # v3.5.26 AV pending 不进 AV 主库/计数/搜索/动态入口，
+        # 只在待审核入口出现；v3.5.42 待审核入口直达详情/播放/
+        # 海报须放行（allow_pending），此前成员能列、点开全 404
+        # 播放不了。列表过滤仍走严格口径不放行。
+        return is_av_visible(work) and (
+            allow_pending
+            or getattr(work, "review_status", "") != "pending")
+    return (not is_av_visible(work)) and (
+        allow_pending
+        or getattr(work, "review_status", "") != "pending")  # 存量兼容 normal 亦绝不混入 AV 或 pending
+
+def _adult_mode_allows_work(mode: str, work) -> bool:
+    """adult_mode 档位 -> 成员放行（与 _mode_allows_work 同口径，显式档位版）。"""
+    from ..services.classifier import is_av_visible
+    if work is None:
+        return False
+    if mode == "av":
+        return is_av_visible(work) and getattr(work, "review_status", "") != "pending"
+    if mode == "only":
+        return is_midnight_visible(work) and getattr(work, "review_status", "") != "pending"
+    if mode == "all":
+        return (not is_av_visible(work)) and getattr(work, "review_status", "") != "pending"
+    return is_regular_visible(work)
+
+
+def _dyn_member_filter(session, adult_mode=None):
+    """动态入口成员过滤器：显式 adult_mode 按档位，否则按生效空间。"""
+    if adult_mode:
+        mode = _rewatch_adult_mode(session, adult_mode)
+        return lambda w: _adult_mode_allows_work(mode, w)
+    return lambda w: _mode_allows_work(w, session)
+
+
+def _player_is_movie(work) -> bool:
+    """播放器侧类型口径（v3.5.21，哥哥定）：AV 里番算电影。
+    AV 作品无论库内 media_type 是 movie/tv，播放器一律按 Movie 呈现
+    （单文件无季集，Series 是空壳）；常规/午夜仍按 media_type。"""
+    return getattr(work, "media_type", "") == "movie" or is_av_visible(work)
+
+
+def _player_is_series(work) -> bool:
+    return getattr(work, "media_type", "") == "tv" and not is_av_visible(work)
+
+
+def _player_type(work) -> str:
+    return "Movie" if _player_is_movie(work) else "Series"
+
+
+def _av_work_cond():
+    return or_(Work.classification_state == "av", Work.primary_category == "AV")
+
+
+def _player_movie_cond():
+    return or_(Work.media_type == "movie", _av_work_cond())
+
+
+def _player_series_cond():
+    from sqlalchemy import and_ as _and
+    return _and(Work.media_type == "tv", ~_av_work_cond())
 
 
 def _is_midnight_collection_name(name: str) -> bool:
@@ -501,19 +585,33 @@ def _mode_filter_stmt(stmt, session=None):
     if mm == "midnight_only":
         return stmt.where(Work.primary_category != "AV",
                           Work.classification_state != "av",
+                          Work.review_status != "pending",
                           _or(Work.classification_state == "midnight",
                               Work.primary_category == "午夜剧场"))
     if mm == "av_only":
         return stmt.where(_or(Work.classification_state == "av",
-                              Work.primary_category == "AV"))
-    return stmt.where(Work.primary_category != "AV", Work.classification_state != "av")
+                              Work.primary_category == "AV"),
+                          Work.review_status != "pending")
+    return stmt.where(Work.primary_category != "AV",
+                      Work.classification_state != "av",
+                      Work.review_status != "pending")
+
+
+def _person_fav_amode(mm: str) -> str:
+    """生效模式 -> 人物收藏过滤档：三空间严格隔离，全库见常规+午夜（不混 AV）；
+    未知模式 fail-closed 回常规，绝不默认 all 泄漏跨空间人物（v3.5.12）。"""
+    return {"living_room": "exclude", "midnight_only": "only",
+            "av_only": "av", "normal": "all"}.get(str(mm or ""), "exclude")
+
+
+def _person_fav_scope_for_mode(mm: str) -> str:
+    """生效模式 -> 人物收藏写入 scope；未知模式 fail-closed 写常规。"""
+    return {"midnight_only": "midnight", "av_only": "av"}.get(str(mm or ""), "regular")
 
 
 def _fav_persons(session):
-    """人物收藏按生效模式隔离：常规只见常规、午夜只见午夜、全库见全部。"""
-    mm = _effective_midnight_mode(session)
-    amode = {"living_room": "exclude", "midnight_only": "only"}.get(mm, "all")
-    return get_favorite_persons(session, amode)
+    """人物收藏按生效模式隔离：常规/午夜/AV 各见各的，全库见常规+午夜。"""
+    return get_favorite_persons(session, _person_fav_amode(_effective_midnight_mode(session)))
 
 
 def _strict_mode() -> Optional[str]:
@@ -605,7 +703,8 @@ def _retag_dto_level(dto: Dict[str, Any], level: str) -> Dict[str, Any]:
     tag = _cover_tag(str(dto.get("Id") or ""), old, level=lv)
     dto["Etag"] = tag
     dto["ImageTags"] = {"Primary": tag}
-    dto["BackdropImageTags"] = [tag]
+    dto["BackdropImageTags"] = [
+        hashlib.md5(f"backdrop:{tag}".encode()).hexdigest()[:12]]
     dto["PrimaryImageAspectRatio"] = cover_aspect_ratio_for_key(str(dto.get("Id") or ""), level=lv)
     return dto
 
@@ -649,7 +748,9 @@ def _assert_mode_allows_item(session, item_id: str, force: bool = False) -> None
             wid = ep.work_id if ep else None
     if wid:
         w = session.get(Work, wid)
-        if w and not _mode_allows_work(w, session):
+        # v3.5.42 直达详情/播放/写操作：本空间待审核放行，
+        # 跨空间仍 404（AV pending 只在 AV、午夜 pending 只在午夜）
+        if w and not _mode_allows_work(w, session, allow_pending=True):
             raise HTTPException(status_code=404, detail="item not found")
 
 
@@ -696,34 +797,151 @@ def _det_id(prefix: str, text: str) -> str:
 # 现在：人物详情按确定性 ID 反查全库演职表返回 Person DTO（简介尽量中文），
 # 头像优先 TMDB profile_path 真人照落盘缓存，没有真人照生成姓名首字头像兜底，
 # 保证每个演职员都有图、不裂图。类型/出品方点进去同理不再 404。
-_PERSON_INDEX: Dict[str, Any] = {"at": 0.0, "map": {}}
+_PERSON_INDEX: Dict[str, Any] = {"at": 0.0, "map": {}, "refreshing": False}
+_PERSON_INDEX_LOCK = threading.Lock()
+_PERSON_INDEX_TTL = 300
 _SYNTH_EP_INDEX: Dict[str, Any] = {"at": 0.0, "map": {}}
 _TMDB_PERSON_CACHE: Dict[str, Any] = {}
 
 
-def _person_index(session) -> Dict[str, Dict[str, Any]]:
-    now = time.time()
-    if _PERSON_INDEX["map"] and now - float(_PERSON_INDEX["at"]) < 300:
-        return _PERSON_INDEX["map"]
+def _person_names_of_work(work, av_meta=None) -> set:
+    """作品全部演职员姓名（原名集，ID 须按原名算）统一口径（v3.5.17）。
+
+    常规 people（Name 大写键）+ AV av_people（name 小写键）+
+    av_work_meta.actresses/creator_group 兜底。人物作品列表、动态
+    人物、收藏写入此前只查 people，AV 女优作品整段查不到。"""
+    meta = work.meta_json if isinstance(getattr(work, "meta_json", None), dict) else {}
+    names = set()
+    for raw in list(meta.get("people") or []) + list(meta.get("av_people") or []):
+        if isinstance(raw, dict):
+            nm = str(raw.get("Name") or raw.get("name") or "").strip()
+            if nm:
+                names.add(nm)
+    if av_meta is not None:
+        for a in (getattr(av_meta, "actresses", None) or []):
+            nm = str(a or "").strip()
+            if nm:
+                names.add(nm)
+        cg = str(getattr(av_meta, "creator_group", "") or "").strip()
+        if cg:
+            names.add(cg)
+    return names
+
+
+def _av_meta_map(session, works) -> Dict[Any, Any]:
+    """候选作品的 AvWorkMeta 映射；无 AV 作品时不查库。"""
+    av_ids = [w.work_id for w in works
+              if getattr(w, "classification_state", "") == "av"
+              or getattr(w, "primary_category", "") == "AV"]
+    if not av_ids:
+        return {}
+    try:
+        from ..models.schema import AvWorkMeta
+        return {r.work_id: r for r in session.scalars(
+            select(AvWorkMeta).where(AvWorkMeta.work_id.in_(av_ids))).all()}
+    except Exception:
+        return {}
+
+
+def _genre_names_of_work(work, av_meta=None) -> List[str]:
+    """作品全部类型/分类名统一口径（v3.5.18）。
+
+    常规 works.genres + AV av_work_meta.primary_av_category/
+    version_categories/av_tags。详情页 v3.5.15 起展示 AV 分类，
+    但成员查询只查 works.genres（AV 恒空），点「有码」进去 0 部。
+    详情、成员查询、/Genres 列表、命名实体计数共用此口径。"""
+    out: List[str] = []
+    raw = list(getattr(work, "genres", None) or [])
+    if av_meta is not None:
+        raw += [getattr(av_meta, "primary_av_category", "")]
+        raw += list(getattr(av_meta, "version_categories", None) or [])
+        raw += list(getattr(av_meta, "av_tags", None) or [])
+    for c in raw:
+        c = str(c or "").strip()
+        if c and c not in out:
+            out.append(c)
+    return out
+
+
+def _studio_names_of_work(work, av_meta=None) -> List[str]:
+    """作品全部出品方/片商名统一口径（v3.5.18）：meta.studios + AV studio。"""
+    meta = work.meta_json if isinstance(getattr(work, "meta_json", None), dict) else {}
+    out: List[str] = []
+    for st in (meta.get("studios") or []):
+        nm = _normalize_studio_name(
+            st.get("Name") if isinstance(st, dict) else st)
+        if nm and nm not in out:
+            out.append(nm)
+    if av_meta is not None:
+        nm = _normalize_studio_name(getattr(av_meta, "studio", ""))
+        if nm and nm not in out:
+            out.append(nm)
+    return out
+
+
+def _tag_names_of_work(work, av_meta=None) -> List[str]:
+    """作品 Tags 统一口径（v3.5.25）：intake/personal + AV av_tags
+    + 中字标记。DTO Tags、/Tags 列表、Filters、Tag ParentId 共用。"""
+    out: List[str] = []
+    raw = list(getattr(work, "intake_tags", None) or []) \
+        + list(getattr(work, "personal_tags", None) or [])
+    if av_meta is not None:
+        raw += list(getattr(av_meta, "av_tags", None) or [])
+        if getattr(av_meta, "has_zh_sub", False):
+            raw.append("中文字幕")
+    for c in raw:
+        c = str(c or "").strip()
+        if c and c not in out:
+            out.append(c)
+    return out
+
+
+def _space_buckets(state, category, review) -> List[str]:
+    """作品所属空间桶（与 _mode_filter_stmt 同口径，v3.5.25 / P0-6）：
+    返回该作品在哪些生效模式下可见，供命名实体按空间计数；pending 一律不计入任何正式空间。"""
+    if review == "pending":
+        return []
+    is_av = state == "av" or category == "AV"
+    if is_av:
+        return ["av_only"]
+    is_mid = state == "midnight" or category == "午夜剧场"
+    buckets = ["normal"]
+    if is_mid:
+        buckets.append("midnight_only")
+    else:
+        buckets.append("living_room")
+    return buckets
+
+
+def _build_person_index(session) -> Dict[str, Dict[str, Any]]:
+    """只取 work_id + people/av_people 两字段建索引（v3.5.16）。
+
+    旧版 select(Work) 全列全表扫描冷构建约 7 秒；收藏页并发头像请求
+    各自重复扫描（无锁）把线程池打满，Vidora 端表现为
+    Swift.CancellationError。轻查询冷构建约 1.4 秒。"""
     idx: Dict[str, Dict[str, Any]] = {}
-    rows = session.scalars(
-        select(Work).where(Work.merged_into_work_id.is_(None))
+    rows = session.execute(
+        select(Work.work_id, Work.meta_json["people"], Work.meta_json["av_people"])
+        .where(Work.merged_into_work_id.is_(None))
     ).all()
-    for w in rows:
-        for p in ((w.meta_json or {}).get("people") or []):
-            if not isinstance(p, dict) or not p.get("Name"):
+    for wid, people, av_people in rows:
+        for _is_av_p, p in ([(False, x) for x in (people or [])]
+                            + [(True, x) for x in (av_people or [])]):
+            if not isinstance(p, dict) or not (p.get("Name") or p.get("name")):
                 continue
-            name = str(p["Name"]).strip()
+            name = str(p.get("Name") or p.get("name")).strip()
             if not name:
                 continue
             pid = _det_id("person", name)
             ent = idx.setdefault(pid, {
-                "name": name, "role": "", "type": str(p.get("Type") or "Actor"),
+                "name": name, "role": "", "type": str(p.get("Type") or p.get("type") or ("Director" if str(p.get("role") or "") == "导演" else "Actor")),
                 "profile_path": "", "tmdb_id": "", "source_person_id": "",
-                "work_ids": set(), "roles": [],
+                "work_ids": set(), "roles": [], "is_av": False,
             })
-            ent["work_ids"].add(w.work_id)
-            role = str(p.get("Role") or "").strip()
+            if _is_av_p:
+                ent["is_av"] = True
+            ent["work_ids"].add(wid)
+            role = str(p.get("Role") or p.get("role") or "").strip()
             if role and role not in ent["roles"] and len(ent["roles"]) < 6:
                 ent["roles"].append(role)
             if not ent["role"] and role:
@@ -734,9 +952,72 @@ def _person_index(session) -> Dict[str, Dict[str, Any]]:
                 ent["tmdb_id"] = str(p["TmdbPersonId"])
             if p.get("SourcePersonId") and not ent["source_person_id"]:
                 ent["source_person_id"] = str(p["SourcePersonId"])
-    _PERSON_INDEX["at"] = now
-    _PERSON_INDEX["map"] = idx
+    # av_work_meta 女优/创作者兜底（v3.5.17）：个别作品 actresses 不在
+    # av_people 里（实测 2 部）或只有 creator_group（5 部），不补则
+    # 人物详情计数与作品列表对不上、点进去查无此人。
+    try:
+        from ..models.schema import AvWorkMeta
+        av_rows = session.execute(
+            select(AvWorkMeta.work_id, AvWorkMeta.actresses,
+                   AvWorkMeta.creator_group)
+            .join(Work, Work.work_id == AvWorkMeta.work_id)
+            .where(Work.merged_into_work_id.is_(None))
+        ).all()
+    except Exception:
+        av_rows = []
+    for wid, actresses, creator in av_rows:
+        cands = [(str(a or "").strip(), "女优") for a in (actresses or [])]
+        if str(creator or "").strip():
+            cands.append((str(creator).strip(), "主播/创作者"))
+        for name, role in cands:
+            if not name:
+                continue
+            pid = _det_id("person", name)
+            ent = idx.setdefault(pid, {
+                "name": name, "role": role, "type": "Actor",
+                "profile_path": "", "tmdb_id": "", "source_person_id": "",
+                "work_ids": set(), "roles": [role], "is_av": True,
+            })
+            ent["work_ids"].add(wid)
+            ent["is_av"] = True
     return idx
+
+
+def _refresh_person_index_bg() -> None:
+    try:
+        with Session() as _s:
+            idx = _build_person_index(_s)
+        with _PERSON_INDEX_LOCK:
+            _PERSON_INDEX["map"] = idx
+            _PERSON_INDEX["at"] = time.time()
+    except Exception:
+        pass
+    finally:
+        with _PERSON_INDEX_LOCK:
+            _PERSON_INDEX["refreshing"] = False
+
+
+def _person_index(session) -> Dict[str, Dict[str, Any]]:
+    """人物索引 SWR（v3.5.16）：有旧索引时过期只后台单飞刷新、立即返回
+    旧值，用户请求永不等待全表扫描；冷启动单飞同步构建，并发请求等
+    同一次构建，不再各自重复扫描。"""
+    now = time.time()
+    cached = _PERSON_INDEX["map"]
+    if cached:
+        if now - float(_PERSON_INDEX["at"]) >= _PERSON_INDEX_TTL:
+            with _PERSON_INDEX_LOCK:
+                if not _PERSON_INDEX["refreshing"]:
+                    _PERSON_INDEX["refreshing"] = True
+                    threading.Thread(target=_refresh_person_index_bg,
+                                     daemon=True).start()
+        return cached
+    with _PERSON_INDEX_LOCK:
+        if _PERSON_INDEX["map"]:
+            return _PERSON_INDEX["map"]
+        idx = _build_person_index(session)
+        _PERSON_INDEX["map"] = idx
+        _PERSON_INDEX["at"] = time.time()
+        return idx
 
 
 def _tmdb_person_detail(session, tmdb_id: str) -> Dict[str, Any]:
@@ -766,6 +1047,45 @@ def _has_cjk(text: Any) -> bool:
     return any("\u4e00" <= ch <= "\u9fff" for ch in str(text or ""))
 
 
+def _person_image_tag(pid: str) -> str:
+    """人物头像 tag（v3.5.25 照片指纹）：真人照落盘后 tag 带文件
+    大小+修改时间指纹，照片回填/更换后播放器按新 tag 重拉，
+    不再吃首字兜底或旧照片缓存（v3.5.20 只有 0/1 两档）。"""
+    try:
+        fp = config.POSTER_DIR / "persons" / f"{pid}.jpg"
+        if fp.is_file() and fp.stat().st_size > 1000:
+            st = fp.stat()
+            digest = hashlib.md5(
+                f"{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()[:4]
+            return pid[:8] + digest
+    except Exception:
+        pass
+    return pid[:11] + "0"
+
+
+def _fetch_person_photo_bg(pid: str, profile_path: str) -> None:
+    """TMDB 人物照片后台落盘（v3.5.25）：人物详情拿到 profile_path
+    后异步下载到 persons/{pid}.jpg，tag 指纹随即翻转，播放器下次
+    自动换真图。此前只在头像请求时同步拉、详情回填不落盘。"""
+    if not profile_path:
+        return
+    def _run():
+        try:
+            pdir = config.POSTER_DIR / "persons"
+            pdir.mkdir(parents=True, exist_ok=True)
+            fp = pdir / f"{pid}.jpg"
+            if fp.is_file() and fp.stat().st_size > 1000:
+                return
+            with httpx.Client(timeout=6.0, trust_env=False,
+                              follow_redirects=True) as cli:
+                r = cli.get(f"https://image.tmdb.org/t/p/h632{profile_path}")
+            if r.status_code == 200 and len(r.content) > 1000:
+                fp.write_bytes(r.content)
+        except Exception:
+            pass
+    threading.Thread(target=_run, daemon=True).start()
+
+
 def _person_dto(session, person_id: str, server_id: str) -> Optional[Dict[str, Any]]:
     ent = _person_index(session).get(person_id.lower())
     if not ent:
@@ -782,7 +1102,18 @@ def _person_dto(session, person_id: str, server_id: str) -> Optional[Dict[str, A
     detail = _tmdb_person_detail(session, ent.get("tmdb_id") or "")
     if detail.get("profile_path") and not ent.get("profile_path"):
         ent["profile_path"] = str(detail["profile_path"])
-    cnt = len(ent.get("work_ids") or set())
+    if ent.get("profile_path"):
+        # v3.5.25：TMDB 回填落盘（后台下载，tag 指纹翻转后换真图）
+        _fetch_person_photo_bg(pid, str(ent["profile_path"]))
+    # 计数按当前空间过滤（v3.5.12）：索引是全库的，详情只报本空间作品数
+    _wids = list(ent.get("work_ids") or set())
+    if _wids:
+        _rows = session.scalars(select(Work).where(Work.work_id.in_(_wids))).all()
+        _dead = _active_tombstone_work_ids(session)
+        cnt = sum(1 for _w in _rows
+                  if _w.work_id not in _dead and _mode_allows_work(_w, session))
+    else:
+        cnt = 0
     type_cn = {"Actor": "演员", "Director": "导演", "Writer": "编剧",
                "Producer": "制片人", "Conductor": "指挥"}.get(ent.get("type") or "", "演职人员")
     parts = []
@@ -796,6 +1127,9 @@ def _person_dto(session, person_id: str, server_id: str) -> Optional[Dict[str, A
         parts.append(bio)
     fav = any(str(p.get("person_id") or "").lower() == pid
               for p in _fav_persons(session))
+    if cnt == 0 and not fav:
+        # v3.5.25：纯其他空间人物详情不跨空间下发（女优不进常规等）
+        return None
     dto: Dict[str, Any] = {
         "Name": ent["name"],
         "ServerId": server_id,
@@ -805,7 +1139,7 @@ def _person_dto(session, person_id: str, server_id: str) -> Optional[Dict[str, A
         "Role": ent.get("role") or type_cn,
         "Overview": "\n\n".join(parts),
         "PrimaryImageAspectRatio": 0.6666667,
-        "ImageTags": {"Primary": pid[:12]},
+        "ImageTags": {"Primary": _person_image_tag(pid)},
         "BackdropImageTags": [],
         "ChildCount": cnt,
         "RecursiveItemCount": cnt,
@@ -824,33 +1158,333 @@ def _person_dto(session, person_id: str, server_id: str) -> Optional[Dict[str, A
     return dto
 
 
-def _named_entity_dto(session, item_id: str, server_id: str) -> Optional[Dict[str, Any]]:
-    """类型 Genre / 出品方 Studio 点进去的详情兜底（此前同样 404）。"""
-    rows = session.scalars(
-        select(Work).where(Work.merged_into_work_id.is_(None))
-    ).all()
-    genre_cnt: Dict[str, int] = {}
-    studio_cnt: Dict[str, int] = {}
-    for w in rows:
-        for g in (w.genres or []):
-            if g:
-                genre_cnt[str(g)] = genre_cnt.get(str(g), 0) + 1
-        for st in ((w.meta_json or {}).get("studios") or []):
-            if isinstance(st, dict) and st.get("Name"):
-                studio_cnt[str(st["Name"])] = studio_cnt.get(str(st["Name"]), 0) + 1
-    for name, cnt in genre_cnt.items():
-        if _det_id("genre", name) == item_id.lower():
-            return {"Name": name, "ServerId": server_id, "Id": item_id, "Type": "Genre",
-                    "ChildCount": cnt, "RecursiveItemCount": cnt,
-                    "ImageTags": {"Primary": item_id[:12]},
-                    "UserData": {"IsFavorite": False, "Played": False, "Key": item_id}}
-    for name, cnt in studio_cnt.items():
-        if _det_id("studio", name) == item_id.lower():
-            return {"Name": name, "ServerId": server_id, "Id": item_id, "Type": "Studio",
-                    "ChildCount": cnt, "RecursiveItemCount": cnt,
-                    "ImageTags": {"Primary": item_id[:12]},
-                    "UserData": {"IsFavorite": False, "Played": False, "Key": item_id}}
+
+# ---------------- 人物全集普通未入库合成条目（v3.5.31/3.5.34） ----------------
+# 哥哥定：播放器点演员也显全集。账本内 owned/intent 走原查询；
+# 账本外 outside 复用 Web 人物全集口径（常规/午夜 TMDB
+# combined_credits、AV 走 AVDB/JavDB）生成合成条目下发，
+# 只显示不入账、不计总数；点收藏才登记意向（AV 自动订阅）。
+# 合成 ID 确定性（空间+媒体类型+TMDB/番号），注册表落盘，
+# 详情/海报/收藏按空间复核，跨空间一律 404。
+_OUTSIDE_PERSON_CACHE: Dict[str, Any] = {}
+_OUTSIDE_LOCK = threading.Lock()
+_OUTSIDE_TTL = 3600
+
+
+def _outside_space(session) -> Tuple[str, str]:
+    mm = _effective_midnight_mode(session)
+    return {"living_room": ("regular", "exclude"),
+            "midnight_only": ("midnight", "only"),
+            "av_only": ("av", "av"),
+            "normal": ("all", "all")}.get(mm, ("regular", "exclude"))
+
+
+def _outside_item_id(space: str, item: Dict[str, Any]) -> str:
+    if space == "av":
+        key = str(item.get("number") or item.get("tmdb_id") or "").strip().upper()
+        return _det_id("outside-av", key)
+    return _det_id("outside", f"{space}:{item.get('media_type')}:{item.get('tmdb_id')}")
+
+
+def _outside_registry_path():
+    return config.POSTER_DIR / "outside_person_items.json"
+
+
+def _outside_registry() -> Dict[str, Any]:
+    try:
+        fp = _outside_registry_path()
+        if fp.is_file():
+            import json as _json
+            data = _json.loads(fp.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        pass
+    return {}
+
+
+def _outside_register(entries: Dict[str, Any]) -> None:
+    if not entries:
+        return
+    with _OUTSIDE_LOCK:
+        reg = _outside_registry()
+        reg.update(entries)
+        if len(reg) > 8000:  # 上限防无限增长，保留最近写入
+            reg = dict(list(reg.items())[-8000:])
+        try:
+            fp = _outside_registry_path()
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            import json as _json
+            fp.write_text(_json.dumps(reg, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+
+
+def _outside_lookup(item_id: str) -> Optional[Dict[str, Any]]:
+    ent = _outside_registry().get(str(item_id or "").strip().lower())
+    return ent if isinstance(ent, dict) else None
+
+
+def _outside_person_items(session, person_id: str) -> List[Dict[str, Any]]:
+    """某人物在本空间的普通未入库全集（缓存 1 小时，失败回空不阻塞账本列表）。"""
+    space, amode = _outside_space(session)
+    cache_key = f"{space}:{person_id.lower()}"
+    now = time.time()
+    hit = _OUTSIDE_PERSON_CACHE.get(cache_key)
+    if hit and now - float(hit[0]) < _OUTSIDE_TTL:
+        return list(hit[1])
+    ent = _person_index(session).get(person_id.lower())
+    if not ent or not ent.get("name"):
+        return []
+    name = str(ent["name"])
+    try:
+        from ..api.v1.persons_routes import person_all_works
+        data = person_all_works(name=name, adult_mode=amode)
+    except Exception:
+        if space != "av":
+            return []
+        try:
+            from ..adapters.av_metadata.provider import get_av_person_all_works
+            data = get_av_person_all_works(session, name)
+        except Exception:
+            return []
+    _mid_fav = space == "midnight" and any(
+        str(fp.get("name") or "").strip().lower() == name.lower()
+        and person_fav_scope(fp) == "midnight"
+        for fp in get_favorite_persons(session))
+    out: List[Dict[str, Any]] = []
+    reg: Dict[str, Any] = {}
+    for it in (data.get("items") or []):
+        if not isinstance(it, dict) or it.get("state") != "outside":
+            continue
+        if space == "av" and not str(it.get("number") or "").strip():
+            continue
+        if space != "av" and not str(it.get("tmdb_id") or "").strip():
+            continue
+        if space == "midnight" and not it.get("adult") and not _mid_fav:
+            # 午夜收藏人物全集照显（Web 同口径）；非收藏人物只收
+            # 成人未入库，常规作品不漏进午夜。
+            continue
+        if space == "regular" and it.get("adult"):
+            continue
+        oid = _outside_item_id(space, it)
+        rec = dict(it)
+        rec.update({"_outside_id": oid, "_space": space,
+                    "_person_name": name, "_person_id": person_id.lower()})
+        out.append(rec)
+        reg[oid] = rec
+    _outside_register(reg)
+    # v3.5.50：仅当上游健康（tmdb_ok/avdb_ok）或确有库外条目时才写入 1h 长缓存；
+    # 避免 AVDB 503 / 超时等瞬时故障把空列表缓存整整 1 小时。
+    _upstream_ok = bool(data.get("avdb_ok") if space == "av" else data.get("tmdb_ok"))
+    if _upstream_ok and out:
+        _OUTSIDE_PERSON_CACHE[cache_key] = (now, out)
+    elif _upstream_ok and not data.get("warning"):
+        _OUTSIDE_PERSON_CACHE[cache_key] = (now, out)
+    elif out:
+        # 供源池兜底有数据时短缓存 120s，便于 AVDB 恢复后尽快切回全网全集
+        _OUTSIDE_PERSON_CACHE[cache_key] = (now - max(0, _OUTSIDE_TTL - 120), out)
+    return list(out)
+
+
+def _outside_dto(item: Dict[str, Any], server_id: str) -> Dict[str, Any]:
+    oid = str(item.get("_outside_id") or "")
+    space = str(item.get("_space") or "")
+    is_movie = space == "av" or item.get("media_type") == "movie"
+    year = item.get("year")
+    rel = str(item.get("release_date") or "")[:10]
+    premiere = (f"{rel}T00:00:00.0000000Z" if len(rel) == 10
+                else (f"{year}-01-01T00:00:00.0000000Z" if year else None))
+    roles = [str(r) for r in (item.get("roles") or []) if str(r).strip()]
+    dto: Dict[str, Any] = {
+        "Name": str(item.get("title") or "未命名"),
+        "OriginalTitle": str(item.get("raw_title") or item.get("title") or ""),
+        "ServerId": server_id,
+        "Id": oid,
+        "Etag": oid[:12],
+        "Type": "Movie" if is_movie else "Series",
+        "LocationType": "Virtual",
+        "MediaType": "Video" if is_movie else None,
+        "IsFolder": not is_movie,
+        "CanDownload": False,
+        "PrimaryImageAspectRatio": 0.6666667,
+        "ProductionYear": year,
+        "PremiereDate": premiere,
+        "Overview": str(item.get("overview") or ""),
+        "Taglines": ["普通未入库 · 尚未入库，点收藏登记想看"],
+        "CommunityRating": item.get("rating"),
+        "Genres": ["未入库"],
+        "GenreItems": _genre_items(["未入库"]),
+        "Studios": ([{"Name": str(item["studio"]),
+                      "Id": _det_id("studio", str(item["studio"]))}]
+                    if item.get("studio") else []),
+        "People": [{"Name": str(item.get("_person_name") or ""),
+                    "Id": str(item.get("_person_id") or ""),
+                    "Type": "Actor",
+                    "Role": roles[0] if roles else "演员"}],
+        "ProviderIds": ({} if space == "av" else
+                        {"Tmdb": str(item.get("tmdb_id") or "")}),
+        "ImageTags": {"Primary": oid[:12]},
+        "BackdropImageTags": [],
+        "Tags": ["普通未入库"] + ([str(item["number"])] if item.get("number") else []),
+        "ChildCount": 0 if not is_movie else None,
+        "RecursiveItemCount": 0 if not is_movie else None,
+        "MediaSources": [] if is_movie else None,
+        "UserData": {"PlaybackPositionTicks": 0, "PlayCount": 0,
+                     "IsFavorite": False, "Played": False,
+                     "PlayedPercentage": 0.0, "Key": oid},
+    }
+    return {k: v for k, v in dto.items() if v is not None}
+
+
+def _outside_detail_dto(session, item_id: str, server_id: str):
+    """合成条目详情：空间必须与当前生效空间一致，否则 None（404）。"""
+    ent = _outside_lookup(item_id)
+    if not ent:
+        return None
+    space, _amode = _outside_space(session)
+    if str(ent.get("_space") or "") != space:
+        return None
+    return _outside_dto(ent, server_id)
+
+
+def _outside_poster_bytes(session, item_id: str, authed: bool):
+    """合成条目海报：空间复核 + 落盘缓存；无图返回 None 走首字兜底。"""
+    ent = _outside_lookup(item_id)
+    if not ent:
+        return None
+    space, _amode = _outside_space(session)
+    if str(ent.get("_space") or "") != space:
+        raise HTTPException(status_code=404, detail="image not found")
+    if not authed and space != "regular":
+        raise HTTPException(status_code=404, detail="image not found")
+    try:
+        odir = config.POSTER_DIR / "outside"
+        odir.mkdir(parents=True, exist_ok=True)
+        fp = odir / f"{str(item_id).lower()}.jpg"
+        if fp.is_file() and fp.stat().st_size > 1000:
+            return fp.read_bytes()
+        content = None
+        if space == "av":
+            poster_url = str(ent.get("poster_url") or "")
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(poster_url).query)
+            cover = (qs.get("url") or [""])[0]
+            if cover:
+                from ..adapters.av_metadata.provider import (
+                    fetch_avdb_cover_proxy_bytes)
+                got = fetch_avdb_cover_proxy_bytes(
+                    session, cover, number=str(ent.get("number") or ""))
+                content = got[0] if got else None
+            if not content and ent.get("provider_source_id") and ent.get("provider_item_id"):
+                from ..adapters.av_metadata.provider import (
+                    fetch_av_provider_item_image_bytes)
+                got_p = fetch_av_provider_item_image_bytes(
+                    session,
+                    str(ent.get("provider_source_id")),
+                    str(ent.get("provider_item_id")),
+                )
+                content = got_p[0] if got_p else None
+        else:
+            poster = str(ent.get("poster_path") or "")
+            if poster:
+                with httpx.Client(timeout=8.0, trust_env=False,
+                                  follow_redirects=True) as cli:
+                    r = cli.get(f"https://image.tmdb.org/t/p/w500{poster}")
+                if r.status_code == 200 and len(r.content) > 1000:
+                    content = r.content
+        if content and len(content) > 1000:
+            fp.write_bytes(content)
+            return content
+    except HTTPException:
+        raise
+    except Exception:
+        pass
     return None
+
+
+_NAMED_ENTITY_CACHE: Dict[str, Any] = {"at": 0.0, "map": {}}
+_NAMED_ENTITY_LOCK = threading.Lock()
+
+
+def _named_entity_map(session) -> Dict[str, Dict[str, Any]]:
+    """Genre/Studio/Tag/Year 命名实体映射缓存（v3.5.25 重做）。
+
+    此前计数全库全局（含墓碑、跨空间）：剧情详情常规显示 2558
+    vs 成员 1730，AV 未分类含墓碑虚高。现排除墓碑、按生效空间
+    分桶计数（与 _mode_filter_stmt 同口径），详情/列表/Filters/
+    ParentId 成员四处同源。只取轻字段并缓存 900 秒。"""
+    now = time.time()
+    if _NAMED_ENTITY_CACHE["map"] and now - float(_NAMED_ENTITY_CACHE["at"]) < 900:
+        return _NAMED_ENTITY_CACHE["map"]
+    with _NAMED_ENTITY_LOCK:
+        if _NAMED_ENTITY_CACHE["map"] and time.time() - float(_NAMED_ENTITY_CACHE["at"]) < 900:
+            return _NAMED_ENTITY_CACHE["map"]
+        from types import SimpleNamespace as _NS
+        dead = _active_tombstone_work_ids(session)
+        rows = session.execute(
+            select(Work.work_id, Work.genres, Work.meta_json["studios"],
+                   Work.classification_state, Work.primary_category,
+                   Work.review_status, Work.year, Work.intake_tags,
+                   Work.personal_tags)
+            .where(Work.merged_into_work_id.is_(None))
+        ).all()
+        _works = [_NS(work_id=r[0], genres=r[1], meta_json={"studios": r[2]},
+                      classification_state=r[3], primary_category=r[4],
+                      review_status=r[5], year=r[6], intake_tags=r[7],
+                      personal_tags=r[8])
+                  for r in rows if r[0] not in dead]
+        _amap = _av_meta_map(session, _works)
+        out: Dict[str, Dict[str, Any]] = {}
+
+        def _add(prefix, name, typ, buckets):
+            name = str(name or "").strip()
+            if not name:
+                return
+            ent = out.setdefault(_det_id(prefix, name), {
+                "Name": name, "Type": typ, "cnt": 0, "counts": {}})
+            ent["cnt"] += 1
+            for b in buckets:
+                ent["counts"][b] = ent["counts"].get(b, 0) + 1
+
+        for _w in _works:
+            buckets = _space_buckets(_w.classification_state,
+                                     _w.primary_category, _w.review_status)
+            am = _amap.get(_w.work_id)
+            for g in _genre_names_of_work(_w, am):
+                _add("genre", g, "Genre", buckets)
+            for st in _studio_names_of_work(_w, am):
+                _add("studio", st, "Studio", buckets)
+            for t in _tag_names_of_work(_w, am):
+                _add("tag", t, "Tag", buckets)
+            if _w.year:
+                _add("year", str(_w.year), "Year", buckets)
+        _NAMED_ENTITY_CACHE["map"] = out
+        _NAMED_ENTITY_CACHE["at"] = time.time()
+        return out
+
+
+def _named_count(session, ent) -> int:
+    """命名实体在当前生效空间的成员数（v3.5.25）。"""
+    if not ent:
+        return 0
+    return int((ent.get("counts") or {}).get(
+        _effective_midnight_mode(session), 0))
+
+
+def _named_entity_dto(session, item_id: str, server_id: str) -> Optional[Dict[str, Any]]:
+    """类型/出品方/标签/年份点进去的详情（v3.5.25 计数按空间、
+    不含墓碑；本空间无成员恒 404 不跨空间下发）。"""
+    ent = _named_entity_map(session).get(str(item_id).lower())
+    if not ent:
+        return None
+    cnt = _named_count(session, ent)
+    if cnt <= 0:
+        return None
+    return {"Name": ent["Name"], "ServerId": server_id, "Id": item_id,
+            "Type": ent["Type"], "ChildCount": cnt,
+            "RecursiveItemCount": cnt,
+            "ImageTags": {"Primary": str(item_id)[:12]},
+            "PrimaryImageAspectRatio": 0.6666667,
+            "UserData": {"IsFavorite": False, "Played": False, "Key": item_id}}
 
 
 def _monogram_bytes(name: str, wide: bool = False) -> bytes:
@@ -907,9 +1541,183 @@ def _monogram_bytes(name: str, wide: bool = False) -> bytes:
     return buf.getvalue()
 
 
+# AV 女优照片（v3.5.20）：av_people 入账只有 name/role、源 AV Emby
+# 人物 ImageTags 为空、TMDB 查无此人，旧链路只能出首字兜底图，
+# 播放器详情/收藏页演职员头像没有照片。Web 侧 av-avatar 走 AVDB
+# Gfriends 代理，但 AVDB 登录当前 503 走不通。改直连 Gfriends 官方
+# 仓库索引（jsdelivr CDN，raw.githubusercontent 在 NAS 上 TLS 超时），
+# 简体译名再试日文汉字/繁体变体；索引落盘缓存 7 天，未命中标记
+# 负缓存（真未收录 7 天、网络失败 6 小时）防每次请求都打外网。
+_GF_JP = dict(zip(
+    "纱荣响织优莲实姬泽枫铃宫绪樱爱华岛桥滨冈惠绘绫绿红叶梦纪纯结维绮绚绯绒绢绣续绳绵绸综缎缘缚缝缠缤缩缪龙凤乐时东国",
+    "紗栄響織優蓮実姫沢楓鈴宮緒桜愛華島橋浜岡恵絵綾緑紅葉夢紀純結維綺絢緋絨絹繍続縄綿紬総緞縁縛縫纏繽縮繆龍鳳楽時東国"))
+_GF_TR = dict(zip(
+    "纱荣响织优莲实姬泽枫铃宫绪樱爱华岛桥滨冈惠绘绫绿红叶梦纪纯结维绮绚",
+    "紗榮響織優蓮實姬澤楓鈴宮緒櫻愛華島橋濱岡惠繪綾綠紅葉夢紀純結維綺絢"))
+_GF_INDEX: Dict[str, Any] = {"at": 0.0, "map": {}}
+_GF_LOCK = threading.Lock()
+
+
+def _gf_name_variants(name: str) -> List[str]:
+    out: List[str] = []
+    for cand in (name,
+                 "".join(_GF_JP.get(ch, ch) for ch in name),
+                 "".join(_GF_TR.get(ch, ch) for ch in name),
+                 name.replace(" ", "").replace("　", "")):
+        cand = cand.strip()
+        if cand and cand not in out:
+            out.append(cand)
+    return out
+
+
+def _gf_parse_index(raw: bytes) -> Dict[str, list]:
+    try:
+        import json as _json
+        content = (_json.loads(raw) or {}).get("Content") or {}
+    except Exception:
+        return {}
+    idx: Dict[str, list] = {}
+    for folder, files in content.items():
+        if not isinstance(files, dict):
+            continue
+        for fn, real in files.items():
+            nm = fn[:-4] if str(fn).endswith(".jpg") else str(fn)
+            real_s = str(real or fn)
+            t = 0
+            if "?t=" in real_s:
+                try:
+                    t = int(real_s.rsplit("?t=", 1)[1])
+                except Exception:
+                    t = 0
+            idx.setdefault(nm, []).append((str(folder), real_s.split("?")[0], t))
+    return idx
+
+
+def _gf_download_index() -> bytes:
+    for url in (
+        "https://cdn.jsdelivr.net/gh/gfriends/gfriends@master/Filetree.json",
+        "https://raw.githubusercontent.com/gfriends/gfriends/master/Filetree.json",
+    ):
+        try:
+            with httpx.Client(timeout=10.0, trust_env=False,
+                              follow_redirects=True) as cli:
+                r = cli.get(url)
+            if r.status_code == 200 and len(r.content) > 100000:
+                return r.content
+        except Exception:
+            continue
+    return b""
+
+
+def _gf_refresh_bg(cache_fp) -> None:
+    try:
+        raw = _gf_download_index()
+        if raw:
+            idx = _gf_parse_index(raw)
+            if idx:
+                try:
+                    cache_fp.parent.mkdir(parents=True, exist_ok=True)
+                    cache_fp.write_bytes(raw)
+                except Exception:
+                    pass
+                with _GF_LOCK:
+                    _GF_INDEX["map"] = idx
+                    _GF_INDEX["at"] = time.time()
+    finally:
+        with _GF_LOCK:
+            _GF_INDEX["refreshing"] = False
+
+
+def _gfriends_index() -> Dict[str, list]:
+    """Gfriends Filetree 索引：{姓名: [(folder, real_file, t), ...]}。
+
+    内存 + 落盘双缓存 7 天（v3.5.22 SWR）：有落盘缓存立即用、过期
+    后台刷新，用户头像请求永不等 6.5MB 索引下载；无缓存才同步下。"""
+    now = time.time()
+    if _GF_INDEX["map"] and now - float(_GF_INDEX["at"]) < 7 * 86400:
+        return _GF_INDEX["map"]
+    cache_fp = config.POSTER_DIR / "av" / "gfriends_filetree.json"
+    raw = b""
+    stale = True
+    try:
+        if cache_fp.is_file():
+            raw = cache_fp.read_bytes()
+            stale = now - cache_fp.stat().st_mtime >= 7 * 86400
+    except Exception:
+        raw = b""
+    if raw:
+        idx = _gf_parse_index(raw)
+        if idx:
+            with _GF_LOCK:
+                _GF_INDEX["map"] = idx
+                _GF_INDEX["at"] = now if not stale else now - 7 * 86400 + 3600
+                need_bg = stale and not _GF_INDEX.get("refreshing")
+                if need_bg:
+                    _GF_INDEX["refreshing"] = True
+            if need_bg:
+                threading.Thread(target=_gf_refresh_bg, args=(cache_fp,),
+                                 daemon=True).start()
+            return idx
+    with _GF_LOCK:
+        if _GF_INDEX["map"]:
+            return _GF_INDEX["map"]
+        raw = _gf_download_index()
+        if not raw:
+            return {}
+        idx = _gf_parse_index(raw)
+        if idx:
+            try:
+                cache_fp.parent.mkdir(parents=True, exist_ok=True)
+                cache_fp.write_bytes(raw)
+            except Exception:
+                pass
+            _GF_INDEX["map"] = idx
+            _GF_INDEX["at"] = time.time()
+        return idx
+
+
+def _gfriends_avatar_bytes(name: str):
+    """按姓名（含简体变体）在 Gfriends 索引找照片并下载。
+
+    返回 (bytes|None, 状态)：hit / miss（索引里真没有）/ err（网络）。"""
+    idx = _gfriends_index()
+    if not idx:
+        return None, "err"
+    cands: list = []
+    for variant in _gf_name_variants(name):
+        cands.extend(idx.get(variant) or [])
+    if not cands:
+        return None, "miss"
+    # 非 AI-Fix 优先、同档取最新上传
+    cands.sort(key=lambda c: (c[1].startswith("AI-Fix-"), -c[2]))
+    import urllib.parse as _up
+    for folder, real, _t in cands[:3]:
+        url = ("https://cdn.jsdelivr.net/gh/gfriends/gfriends@master/Content/"
+               + _up.quote(folder) + "/" + _up.quote(real))
+        try:
+            with httpx.Client(timeout=15.0, trust_env=False,
+                              follow_redirects=True) as cli:
+                r = cli.get(url)
+            if (r.status_code == 200 and len(r.content) > 1000
+                    and r.content[:3] in (b"\xff\xd8\xff", b"\x89PN")):
+                return r.content, "hit"
+        except Exception:
+            continue
+    return None, "err"
+
+
 def _person_avatar_bytes(session, person_id: str) -> Optional[bytes]:
     ent = _person_index(session).get(person_id.lower())
     if not ent:
+        # 收藏人物可能不在任何作品演职表里（v3.5.20）：按收藏记录
+        # 构造条目，AV 空间收藏仍能走 Gfriends 照片，不再空白兜底
+        for fp_ in _fav_persons(session):
+            if str(fp_.get("person_id") or "").lower() == person_id.lower():
+                ent = {"name": str(fp_.get("name") or ""), "role": str(fp_.get("role") or ""),
+                       "profile_path": "", "tmdb_id": "", "source_person_id": "",
+                       "is_av": str(fp_.get("scope") or "") == "av"}
+                break
+    if not ent or not str(ent.get("name") or "").strip():
         return None
     pid = _det_id("person", ent["name"])
     pdir = config.POSTER_DIR / "persons"
@@ -917,11 +1725,34 @@ def _person_avatar_bytes(session, person_id: str) -> Optional[bytes]:
     real_fp = pdir / f"{pid}.jpg"
     if real_fp.is_file() and real_fp.stat().st_size > 1000:
         return real_fp.read_bytes()
+    is_av = bool(ent.get("is_av")) or str(ent.get("role") or "") in (
+        "女优", "男优", "主播/创作者", "创作者")
+    gen_fp = pdir / f"{pid}_gen.jpg"
+    gen_fresh = (gen_fp.is_file() and gen_fp.stat().st_size > 1000
+                 and time.time() - gen_fp.stat().st_mtime < 86400)
+    # 负缓存（v3.5.16）：首字兜底图 24 小时内直接返回，不再每次头像请求
+    # 都先同步重试远端抓图（TMDB 超时曾 12 秒/次，收藏页并发即被取消）；
+    # AV 人物例外：Gfriends 未试过/标记过期时绕过负缓存试一次真图
+    # （v3.5.20，否则存量首字图永远挡住照片回填）。
+    gf_marker = pdir / f"{pid}_gf.txt"
+    gf_due = False
+    if is_av:
+        try:
+            if gf_marker.is_file():
+                kind = gf_marker.read_text(encoding="utf-8").strip()
+                ttl = 7 * 86400 if kind == "miss" else 6 * 3600
+                gf_due = time.time() - gf_marker.stat().st_mtime >= ttl
+            else:
+                gf_due = True
+        except Exception:
+            gf_due = True
+    if gen_fresh and not gf_due:
+        return gen_fp.read_bytes()
     # 1. TMDB 真人照
     profile = str(ent.get("profile_path") or "")
     if profile:
         try:
-            with httpx.Client(timeout=12.0, trust_env=False, follow_redirects=True) as cli:
+            with httpx.Client(timeout=5.0, trust_env=False, follow_redirects=True) as cli:
                 r = cli.get(f"https://image.tmdb.org/t/p/h632{profile}")
             if r.status_code == 200 and len(r.content) > 1000:
                 real_fp.write_bytes(r.content)
@@ -943,9 +1774,52 @@ def _person_avatar_bytes(session, person_id: str) -> Optional[bytes]:
                 return fetched[0]
         except Exception:
             pass
-    # 3. 姓名首字头像兜底（单独缓存，真人照回填后自动换真图）
-    gen_fp = pdir / f"{pid}_gen.jpg"
+    # 3. AV 女优照片（v3.5.20）：Web av-avatar 已落盘缓存优先，
+    #    再 Gfriends 直连，最后 AVDB Gfriends 代理（登录恢复后兜底别名）
+    if is_av and gf_due:
+        try:
+            web_fp = (config.POSTER_DIR / "av"
+                      / f"person_{hashlib.md5(ent['name'].lower().encode('utf-8')).hexdigest()}.jpg")
+            if web_fp.is_file() and web_fp.stat().st_size > 1000:
+                data = web_fp.read_bytes()
+                real_fp.write_bytes(data)
+                return data
+        except Exception:
+            pass
+        data, status = _gfriends_avatar_bytes(ent["name"])
+        if data:
+            real_fp.write_bytes(data)
+            try:
+                gf_marker.unlink(missing_ok=True)
+            except Exception:
+                pass
+            return data
+        if status == "miss":
+            # AVDB 别名兜底放后台（v3.5.22）：AVDB 登录失效时同步尝试
+            # 实测拖 35-67 秒，Vidora 会取消请求；后台拿到照片落盘后
+            # tag 翻转，播放器下次自动换真图，本次先回首字图。
+            def _avdb_bg(_name=ent["name"], _real=real_fp, _marker=gf_marker):
+                try:
+                    from ..adapters.av_metadata import search_av_actor_avatar_bytes
+                    with Session() as _s:
+                        got = search_av_actor_avatar_bytes(_s, _name)
+                    if got and got[0] and len(got[0]) > 1000:
+                        _real.write_bytes(got[0])
+                        _marker.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            threading.Thread(target=_avdb_bg, daemon=True).start()
+        try:
+            gf_marker.write_text(status, encoding="utf-8")
+        except Exception:
+            pass
+    # 4. 姓名首字头像兜底（单独缓存，真人照回填后自动换真图）
     if gen_fp.is_file() and gen_fp.stat().st_size > 1000:
+        # 刷新负缓存时间，下次 24 小时后再重试远端
+        try:
+            gen_fp.touch()
+        except Exception:
+            pass
         return gen_fp.read_bytes()
     data = _monogram_bytes(ent["name"])
     gen_fp.write_bytes(data)
@@ -1225,13 +2099,170 @@ def _user_dto(server_id: str, user=None) -> Dict[str, Any]:
 
 def _provider_ids(work: Work) -> Dict[str, str]:
     pids: Dict[str, str] = {}
+    # v3.5.47 大海报待审核混入根因：Vidora 首页大海报候选硬筛
+    # ProviderIds.Tmdb 非空。HasTmdbId 正路已排除 pending，但
+    # v3.5.42 待审核主映射上首页后，Latest/首页行把 pending 条目
+    # 喂进候选池，其中带 TMDB 的误配合集（《适合分手的季节》
+    # 《大浦真奈美》）被选作大海报。AV 身份以番号/JavDB 为准，
+    # 存量 AV 的 tmdb_id 全是合集误配（41 部），下发只会污染
+    # 大海报与跨服聚合；待审核（任意空间）同理不下发 Tmdb，
+    # 入口浏览/详情/播放不受影响，确认归类后常规/午夜恢复。
+    if is_av_visible(work) or getattr(work, "review_status", "") == "pending":
+        return pids  # IMDb/豆瓣/Tvdb 同为误配影视身份，一并下发不得
     if work.tmdb_id:
         pids["Tmdb"] = str(work.tmdb_id)
     if work.imdb_id:
         pids["Imdb"] = str(work.imdb_id)
     if work.douban_id:
         pids["Douban"] = str(work.douban_id)
+    # v3.5.26 Tvdb 有源才补（meta/external 未来入账即下发，无源不编）
+    meta = work.meta_json if isinstance(getattr(work, "meta_json", None), dict) else {}
+    _tvdb = str(meta.get("tvdb_id") or meta.get("tvdb") or "").strip()
+    if _tvdb:
+        pids["Tvdb"] = _tvdb
     return pids
+
+
+def _critic_rating(work) -> Optional[float]:
+    """CriticRating 有源才下发（meta.critic_rating，0-100 口径；
+    存量 14 部有值）。无效/0 不下发，不拿社区评分冒充。"""
+    meta = work.meta_json if isinstance(getattr(work, "meta_json", None), dict) else {}
+    for k in ("critic_rating", "rotten_tomatoes", "rt_rating"):
+        v = meta.get(k)
+        if v in (None, ""):
+            continue
+        try:
+            fv = float(v)
+        except Exception:
+            continue
+        if 0 < fv <= 10:
+            fv = fv * 10
+        if 0 < fv <= 100:
+            return round(fv, 1)
+    return None
+
+
+_STUDIO_LEGAL_SUFFIX = re.compile(
+    r"[,\s]+(inc|llc|ltd|co)\.?$", re.I)
+
+
+def _normalize_studio_name(name: Any) -> str:
+    """片商归一化（v3.5.26，谨慎）：只并写法变体——空白/全半角
+    标点/尾随法律后缀（Inc./LLC/Ltd.），绝不合并异名
+    （Universal Pictures 与 Universal Studios 仍两家）。"""
+    s = str(name or "").strip()
+    s = s.replace("　", " ").replace("．", ".").replace("，", ",")
+    s = re.sub(r"\s+", " ", s).strip(" ,")
+    prev = None
+    while prev != s:
+        prev = s
+        s = _STUDIO_LEGAL_SUFFIX.sub("", s).strip(" ,")
+    return s
+
+
+def _chapters_of(meta: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Chapters 有数据才下发（meta.chapters 上游入账即生效，
+    存量无源返回 []，不编章节）。"""
+    out = []
+    for i, ch in enumerate(meta.get("chapters") or []):
+        if not isinstance(ch, dict):
+            continue
+        ticks = ch.get("StartPositionTicks", ch.get("start_position_ticks",
+                        ch.get("ticks", ch.get("start_ticks"))))
+        try:
+            ticks = int(float(ticks or 0))
+        except Exception:
+            continue
+        out.append({"StartPositionTicks": max(0, ticks),
+                    "Name": str(ch.get("Name") or ch.get("name") or f"章节 {i + 1}"),
+                    "ImageTag": str(ch.get("ImageTag") or ch.get("image_tag") or "")})
+    out.sort(key=lambda c: c["StartPositionTicks"])
+    return out
+
+
+def _extra_image_source(work, kind: str) -> str:
+    """Logo/Banner 图源：meta.logo_path/banner_path 或 AV
+    av_image_tags.Logo/Banner（URL 或 TMDB 路径）；无源返回 ''。"""
+    meta = work.meta_json if isinstance(getattr(work, "meta_json", None), dict) else {}
+    k = kind.lower()
+    src = str(meta.get(f"{k}_path") or meta.get(k) or "").strip()
+    if src:
+        return src
+    tags = meta.get("av_image_tags") or {}
+    if isinstance(tags, dict):
+        return str(tags.get(kind) or tags.get(k) or "").strip()
+    return ""
+
+
+def _extra_image_tag(work, kind: str) -> str:
+    src = _extra_image_source(work, kind)
+    if not src:
+        return ""
+    return hashlib.md5(f"{kind}:{src}".encode()).hexdigest()[:12]
+
+
+_EP_FILENAME_MARK = re.compile(
+    r"(\.(mkv|mp4|avi|ts|m2ts|strm|mov|wmv|flv)$"
+    r"|\bS\d{1,2}E\d{1,4}\b|\b(2160|1440|1080|720|576|480)p\b"
+    r"|WEB[- ]?DL|BluRay|BDRip|Remux|HEVC|x26[45]|H\.?26[45]|AV1"
+    r"|\bSDR\b|\bHDR\b|\bDV\b|10-?bit|\d+fps|AAC|DTS|TrueHD|Atmos)",
+    re.I)
+_EP_JUNK_TOKEN = re.compile(
+    r"^(19|20)\d{2}$|^S\d{1,2}E\d{1,4}$|^(2160|1440|1080|720|576|480)p$"
+    r"|^(WEB-?DL|WEBRip|BluRay|BDRip|Remux|HDTV|HEVC|AVC|x26[45]|H\.?26[45]"
+    r"|AV1|SDR|HDR10?\+?|DV|DoVi|10-?bit|8-?bit|\d+fps|AAC|AC3|EAC3|DTS"
+    r"|TrueHD|Atmos|FLAC|MP3|\d+\.\d+|HQ|EDR|60fps)$", re.I)
+
+
+def _clean_episode_title(title: Any, episode_number: int,
+                         work_title: str = "") -> str:
+    """集名文件名化清理（v3.5.26，存量 847 集）：标题是文件名
+    （含 SxxExx/画质/编码标记）时剥掉剧名/年份/季集/画质段，
+    留真实集名；剥完只剩第N集或为空回退「第 N 集」。正常集名不动。"""
+    raw = str(title or "").strip()
+    fallback = f"第 {episode_number} 集"
+    if not raw:
+        return fallback
+    if not _EP_FILENAME_MARK.search(raw):
+        return raw
+    s = re.sub(r"\.(mkv|mp4|avi|ts|m2ts|strm|mov|wmv|flv)$", "", raw, flags=re.I)
+    s = re.sub(r"-([A-Za-z][A-Za-z0-9]{1,15})$", "", s)  # 发布组后缀
+    # H.264/AAC 2.0 先合并，避免点号切分残留 H/264/2/0
+    s = re.sub(r"\bH\.(26[45])\b", r"H\1", s, flags=re.I)
+    s = re.sub(r"\b(AAC|AC3|EAC3|DTS)\s*\d+\.\d+\b", r"\1", s, flags=re.I)
+    parts = [x.strip() for x in re.split(r"[._\s]+", s) if x.strip()]
+    # 点号切分会拆散英文集名，先按点切段再判 junk，段内空格保留
+    segs = [x.strip() for x in s.split(".") if x.strip()]
+    # 文件名首段为剧名（后接年份/SxxExx/画质段）时剥掉
+    if len(segs) > 2 and (_EP_JUNK_TOKEN.match(segs[1].split()[0])
+                          or re.fullmatch(r"(19|20)\d{2}", segs[1])):
+        segs = segs[1:]
+    kept = []
+    for seg in segs:
+        toks = seg.split()
+        if all(_EP_JUNK_TOKEN.match(tk) for tk in toks):
+            continue
+        if work_title and seg == work_title.strip():
+            continue
+        if re.fullmatch(r"第\s*\d+\s*集", seg):
+            kept.append(re.sub(r"\s+", "", seg))
+            continue
+        clean_toks = [tk for tk in toks
+                      if not _EP_JUNK_TOKEN.match(tk)
+                      and tk.upper() not in ("H", "264", "265")]
+        if clean_toks:
+            kept.append(" ".join(clean_toks))
+    kept = [k for k in kept if k and k != (work_title or "").strip()]
+    if not kept:
+        return fallback
+    # 只剩第N集或含第N集+无意义残段时以第N集为准
+    ep_seg = next((k for k in kept if re.fullmatch(r"第\d+集", k)), "")
+    others = [k for k in kept if k != ep_seg]
+    if ep_seg and not others:
+        return re.sub(r"第(\d+)集", r"第 \1 集", ep_seg)
+    if others:
+        return " ".join(others)
+    return fallback
 
 
 def _infer_resolution(text: Any, width: Any = 0, height: Any = 0):
@@ -1282,20 +2313,41 @@ def _virtual_media_sources(item_id: str, title: str, quality: str = "", runtime_
                            display: str = "", container: str = "mkv", size: int = 0,
                            bitrate: int = 0, width: int = 0, height: int = 0,
                            playable: bool = True, media_source_id: str = "",
-                           direct_item_id: str = "") -> List[Dict[str, Any]]:
-    # 宽高缺失从质量串/展示名/标题推断；实在无信号才默认 1080p
-    width, height = _infer_resolution(f"{quality} {display} {title}", width, height)
-    if not width or not height:
-        width, height = 1920, 1080
-    video_range = "SDR"
+                           direct_item_id: str = "", codec: str = "") -> List[Dict[str, Any]]:
+    # v3.5.26 去造假：宽高只认实测/文件名/质量串证据，无证据不编
+    # 1080p；编码无证据不编 hevc；MediaStreams 无证据为空。
+    width, height = _infer_resolution(f"{quality} {display}", width, height)
+    codec = _infer_codec(f"{quality} {display}", codec)
+    video_range = ""
     if "DV" in quality or "Dolby" in quality:
         video_range = "DOVI"
     elif "HDR" in quality:
         video_range = "HDR10"
-    # Vidora 显示 Path 文件名：绝不能再用 ep_<hash>.mkv，必须带服名/画质/资源名
+    elif "SDR" in quality:
+        video_range = "SDR"
     display = display or (f"[Virtual Library] {title} · {quality}" if quality else f"[Virtual Library] {title}")
     ms_id = media_source_id or item_id
     stream_item_id = direct_item_id or item_id
+    streams: List[Dict[str, Any]] = []
+    if width or height or codec:
+        vstream: Dict[str, Any] = {"Type": "Video", "Index": 0,
+                                   "IsDefault": True, "IsExternal": False}
+        if codec:
+            vstream["Codec"] = codec
+        if width:
+            vstream["Width"] = int(width)
+        if height:
+            vstream["Height"] = int(height)
+        if video_range:
+            vstream["VideoRange"] = video_range
+        if bitrate:
+            vstream["BitRate"] = int(bitrate)
+        _dt = " ".join(x for x in (f"{height}p" if height else "",
+                                   codec.upper(),
+                                   video_range if video_range not in ("", "SDR") else "") if x)
+        if _dt:
+            vstream["DisplayTitle"] = _dt
+        streams = [vstream]
     ms: Dict[str, Any] = {
             "Protocol": "File",
             "Id": ms_id,
@@ -1306,8 +2358,8 @@ def _virtual_media_sources(item_id: str, title: str, quality: str = "", runtime_
             "Name": display,
             "IsRemote": False,
             "SupportsTranscoding": bool(playable),
-            "SupportsDirectStream": True,
-            "SupportsDirectPlay": True,
+            "SupportsDirectStream": bool(playable),
+            "SupportsDirectPlay": bool(playable),
             "IsInfiniteStream": False,
             "RequiresOpening": False,
             "RequiresClosing": False,
@@ -1318,30 +2370,14 @@ def _virtual_media_sources(item_id: str, title: str, quality: str = "", runtime_
             "RunTimeTicks": int(runtime_ticks or 0),
             "DefaultAudioStreamIndex": -1,
             "DefaultSubtitleStreamIndex": -1,
-            "MediaStreams": [
-                {
-                    "Type": "Video",
-                    "Codec": "hevc",
-                    "Width": width,
-                    "Height": height,
-                    "VideoRange": video_range,
-                    "BitRate": int(bitrate or 0),
-                    "DisplayTitle": f"{height}p HEVC" + (f" {video_range}" if video_range != "SDR" else ""),
-                    "IsDefault": True,
-                    "IsExternal": False,
-                    "Index": 0,
-                }
-            ],
+            "MediaStreams": streams,
     }
     if playable:
-        # 真实直链（虚拟服代理）：列表接口也给，播放时按推荐序解析+故障切换；
-        # 不再只有 /virtual 占位让 SenPlayer/Infuse 无链可播。
         ms["DirectStreamUrl"] = prefix_emby_url(
             f"/emby/Videos/{stream_item_id}/stream.{container}?Static=true&MediaSourceId={ms_id}")
         ms["TranscodingSubProtocol"] = "hls"
         ms["TranscodingContainer"] = "ts"
     return [ms]
-
 
 
 def _local_media_sources(session, work: Work, ep: Optional[Episode] = None,
@@ -1375,11 +2411,8 @@ def _local_media_sources(session, work: Work, ep: Optional[Episode] = None,
             display=display, container=(rv.container or "mkv"), size=int(rv.size_bytes or 0),
             bitrate=int(rv.bitrate or 0), width=rw, height=rh,
             media_source_id=f"local_{rv.resource_id.hex}",
+            codec=_infer_codec(rv.file_name, rv.video_codec),
         )[0]
-        codec = _infer_codec(rv.file_name, rv.video_codec)
-        if codec:
-            ms["MediaStreams"][0]["Codec"] = codec
-            ms["MediaStreams"][0]["DisplayTitle"] = f"{rh}p {codec.upper()}" if rh else codec.upper()
         out.append(ms)
     return out
 
@@ -1413,13 +2446,54 @@ def _local_media_sources_map(session, work: Work, eps: List[Episode]) -> Dict[An
                 f"ep_{eid.hex}", work.canonical_title, quality, 0,
                 display=display, container=(rv.container or "mkv"), size=int(rv.size_bytes or 0),
                 bitrate=int(rv.bitrate or 0), width=rw, height=rh,
-                media_source_id=f"local_{rv.resource_id.hex}")[0]
-            codec = _infer_codec(rv.file_name, rv.video_codec)
-            if codec:
-                ms["MediaStreams"][0]["Codec"] = codec
-                ms["MediaStreams"][0]["DisplayTitle"] = f"{rh}p {codec.upper()}" if rh else codec.upper()
+                media_source_id=f"local_{rv.resource_id.hex}",
+                codec=_infer_codec(rv.file_name, rv.video_codec))[0]
             ms_list.append(ms)
         out[eid] = ms_list
+    return out
+
+
+def _local_media_sources_map_works(session, works) -> Dict[Any, List[Dict[str, Any]]]:
+    """列表批量本地归档源（v3.5.26）：一次查整页作品的
+    ResourceVersion 按作品分组，避免逐部 N+1。真实
+    Size/Bitrate/宽高/编码有则下发，无本地资源不造。"""
+    works = [w for w in (works or []) if _player_is_movie(w)]
+    if not works or session is None:
+        return {}
+    by_id = {w.work_id: w for w in works}
+    rows = session.execute(
+        select(ResourceVersion, Source)
+        .join(Source, Source.source_id == ResourceVersion.source_id)
+        .where(ResourceVersion.work_id.in_(list(by_id)))
+    ).all()
+    grouped: Dict[Any, list] = {}
+    for rv, src in rows:
+        grouped.setdefault(rv.work_id, []).append((rv, src))
+    out: Dict[Any, List[Dict[str, Any]]] = {}
+    for wid, lst in grouped.items():
+        w = by_id[wid]
+        lst = sorted(lst, key=lambda r: (0 if r[0].availability == "current" else 1,
+                                         -_resource_dims(r[0])[1],
+                                         -int(r[0].size_bytes or 0)))
+        _keep = {id(rv) for rv in filter_exposed_resources([rv for rv, _ in lst])}
+        ms_list = []
+        for rv, src in lst:
+            if id(rv) not in _keep:
+                continue
+            display = local_resource_display_name(line_source_name(src), rv)
+            rw, rh = _resource_dims(rv, display)
+            quality = f"{rh}p {rv.dynamic_range or ''}".strip() if rh else (rv.dynamic_range or "")
+            ms_list.append(_virtual_media_sources(
+                wid.hex, w.canonical_title, quality,
+                int((w.meta_json or {}).get("runtime_ticks") or 0)
+                if isinstance(w.meta_json, dict) else 0,
+                display=display, container=(rv.container or "mkv"),
+                size=int(rv.size_bytes or 0), bitrate=int(rv.bitrate or 0),
+                width=rw, height=rh,
+                media_source_id=f"local_{rv.resource_id.hex}",
+                codec=_infer_codec(rv.file_name, rv.video_codec))[0])
+        if ms_list:
+            out[wid] = ms_list
     return out
 
 
@@ -1511,7 +2585,8 @@ def _image_content_tag(work, kind: str) -> str:
     换图（poster_path/backdrop_path 变）tag 即变，播放器自动重拉；没换图 tag 不变，
     缓存照常命中、不反复拉图。旧版 tag 写死 work_id，换图后播放器吃旧缓存（白鹿原教训）。"""
     path = str((getattr(work, "backdrop_path", "") if kind == "backdrop" else getattr(work, "poster_path", "")) or "")
-    digest = hashlib.md5(path.encode("utf-8")).hexdigest()[:6]
+    # v3.5.26 tag 按图种区分：Primary/Backdrop/Thumb 同路径也不撞 tag
+    digest = hashlib.md5(f"{kind}:{path}".encode("utf-8")).hexdigest()[:6]
     return f"{work.work_id.hex[:6]}{digest}"
 
 
@@ -1524,6 +2599,231 @@ def _backdrop_image_tag(work) -> str:
     return _image_content_tag(work, "backdrop")
 
 
+def _people_dto(work: Work) -> List[Dict[str, Any]]:
+    """演职员 DTO：常规 meta.people + AV meta.av_people 合并去重（v3.5.15）。
+    AV 入账只写 av_people（name/role 小写键，role=女优/导演），此前详情
+    只读 people，AV 详情演员整段空白。"""
+    meta = work.meta_json if isinstance(work.meta_json, dict) else {}
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    role_type = {"女优": "Actor", "男优": "Actor", "演员": "Actor",
+                 "主播/创作者": "Actor", "创作者": "Actor",
+                 "导演": "Director", "编剧": "Writer", "制片人": "Producer"}
+    for raw in list(meta.get("people") or []) + list(meta.get("av_people") or []):
+        if not isinstance(raw, dict):
+            continue
+        name = str(raw.get("Name") or raw.get("name") or "").strip()
+        if not name or name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        role = str(raw.get("Role") or raw.get("role") or "")
+        typ = str(raw.get("Type") or raw.get("type") or role_type.get(role) or "Actor")
+        out.append({
+            "Name": name,
+            "Id": _det_id("person", name),
+            "Role": role,
+            "Type": typ,
+            "PrimaryImageTag": _person_image_tag(_det_id("person", name)),
+        })
+    # v3.5.26 演职排序：演员在前、导演不排第一（上游 people
+    # 首位常是导演，播放器演职表第一格被导演占）；上限放宽到
+    # 50（存量入账上限 16 是数据源上限，DTO 不再二次截断）。
+    _rank = {"Actor": 0, "Director": 1, "Writer": 2, "Producer": 3}
+    out.sort(key=lambda x: _rank.get(str(x.get("Type") or ""), 4))
+    return out[:50]
+
+
+def _genre_items(genres: List[str]) -> List[Dict[str, Any]]:
+    return [{"Name": g, "Id": _det_id("genre", g)} for g in genres if g]
+
+
+def _thumb_image_tag(work) -> str:
+    """剧照 Thumb 标签：AV 用入账 av_image_tags.Thumb 指纹，其余随背景图走。"""
+    meta = work.meta_json if isinstance(work.meta_json, dict) else {}
+    av_tag = str(((meta.get("av_image_tags") or {}).get("Thumb")) or "")
+    if av_tag:
+        return hashlib.md5(f"thumb:{av_tag}".encode("utf-8")).hexdigest()[:12]
+    return _image_content_tag(work, "thumb")
+
+
+def _av_enrich_dto(dto: Dict[str, Any], work: Work, am,
+                   identifiers: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """AV 条目字段补齐统一出口（v3.5.25）：详情/列表/推荐/Resume
+    共用，进详情前后不再跳变。此前 enrich 只在详情做且只补
+    Genres/Studios/People，RunTimeTicks/番号/Tags/真实日期整段
+    缺失（duration 覆盖 1299/1306、番号 1300、真实日期 1282
+    却从未下发，PremiereDate 是年份拼 1/1）。"""
+    if am is None:
+        return dto
+    cats = _genre_names_of_work(work, am)
+    if cats:
+        dto["Genres"] = cats
+        dto["GenreItems"] = _genre_items(cats)
+    _studio_nm = _normalize_studio_name(getattr(am, "studio", ""))
+    if _studio_nm:
+        dto["Studios"] = [{"Name": _studio_nm,
+                           "Id": _det_id("studio", _studio_nm)}]
+    _have = {str(x.get("Name") or "").strip().lower()
+             for x in (dto.get("People") or []) if isinstance(x, dict)}
+    _extra = [(str(a).strip(), "女优") for a in (am.actresses or [])]
+    if str(am.creator_group or "").strip():
+        _extra.append((str(am.creator_group).strip(), "主播/创作者"))
+    for _nm, _role in _extra:
+        if _nm and _nm.lower() not in _have:
+            _have.add(_nm.lower())
+            dto.setdefault("People", []).append({
+                "Name": _nm, "Id": _det_id("person", _nm),
+                "Role": _role, "Type": "Actor",
+                "PrimaryImageTag": _person_image_tag(_det_id("person", _nm)),
+            })
+    # 片长：duration_seconds -> RunTimeTicks（100ns）
+    dur = int(getattr(am, "duration_seconds", 0) or 0)
+    if dur > 0 and not dto.get("RunTimeTicks"):
+        dto["RunTimeTicks"] = dur * 10_000_000
+        for ms in (dto.get("MediaSources") or []):
+            if isinstance(ms, dict) and not ms.get("RunTimeTicks"):
+                ms["RunTimeTicks"] = dto["RunTimeTicks"]
+    # 番号 ProviderIds + 跨服标识（javdb/dmm/fc2 有则带）
+    pids = dict(dto.get("ProviderIds") or {})
+    code = str(getattr(am, "canonical_code", "") or "").strip()
+    if code:
+        pids.setdefault("AvCode", code)
+    for k, v in (identifiers or {}).items():
+        if v:
+            pids.setdefault(k, v)
+    if pids:
+        dto["ProviderIds"] = pids
+    # Tags：av_tags + 中字标记（与 _tag_names_of_work 同口径并入）
+    tags = list(dto.get("Tags") or [])
+    for t in _tag_names_of_work(work, am):
+        if t not in tags:
+            tags.append(t)
+    if tags:
+        dto["Tags"] = tags
+    # v3.5.36 分级：AV 作品官方分级缺失时按 JP-18+ 下发
+    # （与实体 AV 服大海报/详情显示口径一致），已有值不覆盖
+    if not dto.get("OfficialRating"):
+        dto["OfficialRating"] = "JP-18+"
+    # v3.5.38 CriticRating 与实体 AV 服同口径：mdc-ng 把
+    # JavDB 评分同时写 CommunityRating 与 CriticRating(×10)，
+    # Vidora 大海报/详情徽标读 CriticRating；VL 此前恒缺失。
+    if not dto.get("CriticRating") and work.rating:
+        try:
+            dto["CriticRating"] = round(float(work.rating) * 10, 1)
+        except Exception:
+            pass
+    # 真实首播日期（release_date），不再年份拼 1/1
+    rel = str(getattr(am, "release_date", "") or "").strip()
+    if len(rel) >= 10 and rel[:4].isdigit() and rel[4] == "-":
+        dto["PremiereDate"] = f"{rel[:10]}T00:00:00.0000000Z"
+        dto["ProductionYear"] = int(rel[:4])
+    if str(getattr(am, "series_name", "") or "").strip():
+        dto.setdefault("Taglines", [])
+        _sn = f"系列：{str(am.series_name).strip()}"
+        if _sn not in dto["Taglines"]:
+            dto["Taglines"] = dto["Taglines"] + [_sn]
+    return dto
+
+
+def _enrich_works_dtos(session, works, dtos) -> list:
+    """批量 enrich（v3.5.25）：列表/推荐/Resume/Latest 的 AV 条目
+    一次查 AvWorkMeta+标识表补齐，不逐部查库。非 AV 原样返回。"""
+    works = list(works or [])
+    dtos = list(dtos or [])
+    if len(works) != len(dtos):
+        return dtos
+    # v3.5.26 列表真实轨批量补齐：DTO 无源时先 DB 缓存
+    # （session 直通，无缓存标记早退），再批量本地归档源；
+    # 仍无则保持空 MediaSources 宁缺勿造。
+    _need_ms = [(w, d) for w, d in zip(works, dtos)
+                if isinstance(d, dict) and d.get("Type") == "Movie"
+                and "MediaSources" in d and not d.get("MediaSources")]
+    if _need_ms and session is not None:
+        _local_map = {}
+        try:
+            _local_map = _local_media_sources_map_works(
+                session, [w for w, _d in _need_ms])
+        except Exception:
+            _local_map = {}
+        for w, d in _need_ms:
+            _ms = None
+            try:
+                _ms = _cached_recommended_sources(w.work_id.hex, w, session=session)
+            except Exception:
+                _ms = None
+            _ms = _ms or _local_map.get(w.work_id)
+            if _ms:
+                d["MediaSources"] = _ms
+                d["Path"] = _ms[0]["Path"]
+                d["Container"] = _ms[0].get("Container") or "mkv"
+                _bw, _bh, _bsz, _bbr = _best_ms_dims(_ms)
+                if _bw:
+                    d["Width"], d["Height"] = _bw, _bh
+                if _bsz:
+                    d["Size"] = _bsz
+                if _bbr:
+                    d["Bitrate"] = _bbr
+                _rt = int(d.get("RunTimeTicks") or 0)
+                if _rt:
+                    for _m in _ms:
+                        if not _m.get("RunTimeTicks"):
+                            _m["RunTimeTicks"] = _rt
+    av_works = [w for w in works
+                if getattr(w, "classification_state", "") == "av"
+                or getattr(w, "primary_category", "") == "AV"]
+    if not av_works:
+        return dtos
+    amap = _av_meta_map(session, av_works)
+    idmap: Dict[Any, Dict[str, str]] = {}
+    try:
+        from ..models.schema import AvWorkIdentifier
+        _key = {"javdb_id": "Javdb", "dmm_cid": "Dmm", "fc2_id": "Fc2"}
+        for r in session.scalars(select(AvWorkIdentifier).where(
+                AvWorkIdentifier.work_id.in_([w.work_id for w in av_works]),
+                AvWorkIdentifier.id_type.in_(list(_key)))).all():
+            idmap.setdefault(r.work_id, {})[_key[r.id_type]] = str(r.id_value)
+    except Exception:
+        idmap = {}
+    for w, dto in zip(works, dtos):
+        am = amap.get(w.work_id)
+        if am is not None and isinstance(dto, dict):
+            _av_enrich_dto(dto, w, am, idmap.get(w.work_id))
+    return dtos
+
+
+def _enrich_detail_dto(session, work: Work, dto: Dict[str, Any]) -> Dict[str, Any]:
+    """详情补齐（v3.5.25 与列表共用 _av_enrich_dto 全字段）。"""
+    if getattr(work, "classification_state", "") == "av" \
+            or getattr(work, "primary_category", "") == "AV":
+        try:
+            from ..models.schema import AvWorkMeta
+            am = session.get(AvWorkMeta, work.work_id)
+        except Exception:
+            am = None
+        if am is not None:
+            _ids: Dict[str, str] = {}
+            try:
+                from ..models.schema import AvWorkIdentifier
+                _key = {"javdb_id": "Javdb", "dmm_cid": "Dmm", "fc2_id": "Fc2"}
+                for r in session.scalars(select(AvWorkIdentifier).where(
+                        AvWorkIdentifier.work_id == work.work_id,
+                        AvWorkIdentifier.id_type.in_(list(_key)))).all():
+                    _ids[_key[r.id_type]] = str(r.id_value)
+            except Exception:
+                pass
+            _av_enrich_dto(dto, work, am, _ids)
+    # v3.5.24 剧照多图（哥哥定）：详情 Backdrop 多张下发三空间，
+    # [0] 恒原背景图，[1:] 额外剧照（TMDB/AVDB/上游 Emby 清单缓存）。
+    if dto.get("Type") in ("Movie", "Series"):
+        try:
+            from ..services.backdrop_gallery import backdrop_tags
+            dto["BackdropImageTags"] = backdrop_tags(
+                session, work, _backdrop_image_tag(work))
+        except Exception:
+            pass
+    return dto
+
+
 def _work_dto(
     work: Work,
     server_id: str,
@@ -1531,32 +2831,28 @@ def _work_dto(
     unplayed_count: Optional[int] = None,
     media_sources: Optional[List[Dict[str, Any]]] = None,
     watch_bucket: Optional[str] = None,
+    session=None,
 ) -> Dict[str, Any]:
     item_id = work.work_id.hex
-    emby_type = "Movie" if work.media_type == "movie" else "Series"
+    emby_type = _player_type(work)  # AV 里番算电影（v3.5.21）
     meta = work.meta_json if isinstance(work.meta_json, dict) else {}
     rt = int(meta.get("runtime_ticks") or 0)
     pos = int(work.playback_position_ticks or 0)
-    pct = round(min(99.0, pos * 100.0 / rt), 1) if (rt > 0 and pos > 0 and not work.is_played) else (100.0 if work.is_played else 0.0)
+    pct = round(min(99.0, pos * 100.0 / rt), 1) if (rt > 0 and pos > 0) else (100.0 if work.is_played else 0.0)  # v3.5.28 已看+断点按断点
 
     raw_studios = meta.get("studios") or []
-    studios = [
-        {"Name": str(st.get("Name")), "Id": str(st.get("Id") or _det_id("studio", str(st.get("Name"))))}
-        for st in raw_studios
-        if isinstance(st, dict) and st.get("Name")
-    ]
-    raw_people = meta.get("people") or []
-    people = [
-        {
-            "Name": str(p.get("Name")),
-            "Id": _det_id("person", str(p.get("Name")).strip()),
-            "Role": str(p.get("Role") or ""),
-            "Type": str(p.get("Type") or "Actor"),
-            "PrimaryImageTag": _det_id("person", str(p.get("Name")).strip())[:12],
-        }
-        for p in raw_people
-        if isinstance(p, dict) and p.get("Name")
-    ]
+    # v3.5.25 片商 ID 统一：此前 meta.studios 带上游数字 Id 时直接
+    # 下发，命名实体详情只认 det_id，约 18% 片商点进去 404。
+    # 统一 det_id("studio", name)，列表/详情/成员/搜索同源。
+    studios = []
+    _seen_studio = set()
+    for st in raw_studios:
+        _nm = _normalize_studio_name(
+            st.get("Name") if isinstance(st, dict) else st)
+        if _nm and _nm.lower() not in _seen_studio:
+            _seen_studio.add(_nm.lower())
+            studios.append({"Name": _nm, "Id": _det_id("studio", _nm)})
+    people = _people_dto(work)
     play_cnt = max(1 if work.is_played else 0, int(work.rewatch_count or 0))
     user_data: Dict[str, Any] = {
         "PlaybackPositionTicks": pos,
@@ -1604,6 +2900,7 @@ def _work_dto(
         "Id": item_id,
         "Etag": item_id[:12],
         "DateCreated": _norm_premiere(meta.get("date_created")) or _fmt_emby_dt(work.first_seen_at or work.created_at),
+        "DateLastContentAdded": _norm_premiere(meta.get("date_created")) or _fmt_emby_dt(work.first_seen_at or work.created_at),
         "PremiereDate": _norm_premiere(meta.get("premiere_date")) or (f"{work.year}-01-01T00:00:00.0000000Z" if work.year else None),
         "EndDate": meta.get("end_date"),
         "Status": meta.get("status"),
@@ -1612,21 +2909,27 @@ def _work_dto(
         "MediaType": "Video" if emby_type == "Movie" else None,
         "IsFolder": emby_type == "Series",
         "CanDownload": False,
-        "Chapters": [],
+        "Chapters": _chapters_of(meta),
         "PrimaryImageAspectRatio": 0.6666667,
         "ProductionYear": work.year or (int(str(meta.get("premiere_date"))[:4]) if str(meta.get("premiere_date") or "")[:4].isdigit() else None),
         "Overview": overview_text,
         "Taglines": taglines,
         "CommunityRating": work.rating,
-        "CriticRating": meta.get("critic_rating"),
+        "CriticRating": _critic_rating(work),
         "OfficialRating": meta.get("official_rating"),
         "RunTimeTicks": rt,
         "Genres": list(work.genres or []),
+        "GenreItems": _genre_items(list(work.genres or [])),
         "ProductionLocations": list(work.origin_country or []),
         "Studios": studios,
         "People": people,
         "ProviderIds": _provider_ids(work),
-        "ImageTags": {"Primary": _primary_image_tag(work)},
+        "ImageTags": {k: v for k, v in {
+            "Primary": _primary_image_tag(work),
+            "Thumb": _thumb_image_tag(work),
+            "Logo": _extra_image_tag(work, "Logo"),
+            "Banner": _extra_image_tag(work, "Banner"),
+        }.items() if v},
         "BackdropImageTags": [_backdrop_image_tag(work)],
         "ParentId": WATCHLIST_ID if watch_bucket == "queued" else (WATCHING_ID if watch_bucket in ("watching", "caught_up") else _cat_id(work.primary_category or "其他剧集")),
         "UserData": user_data,
@@ -1637,12 +2940,21 @@ def _work_dto(
         "Tags": list(dict.fromkeys(list(work.intake_tags or []) + list(work.personal_tags or []) + ([f"{work.personal_rating}分"] if work.personal_rating else []))),
     }
     if emby_type == "Movie" and include_virtual_ms:
-        dto["MediaSources"] = (
-            media_sources
-            or _cached_recommended_sources(item_id, work)
-            or _virtual_media_sources(item_id, work.canonical_title, work.best_quality or "", rt))
-        dto["Path"] = dto["MediaSources"][0]["Path"]
-        dto["Container"] = dto["MediaSources"][0].get("Container") or "mkv"
+        # v3.5.26 列表 MediaStreams 用 DB 缓存真实轨：传 session
+        # 直通 30 天 DB 缓存，其次本地归档真实资源；都无则空
+        # MediaSources 宁缺勿造（不再写死 hevc/1080p 假源，
+        # 详情/PlaybackInfo 仍实时选线）。
+        _ms = media_sources or _cached_recommended_sources(
+            item_id, work, session=session)
+        if not _ms and session is not None:
+            try:
+                _ms = _local_media_sources(session, work, runtime_ticks=rt)
+            except Exception:
+                _ms = None
+        dto["MediaSources"] = _ms or []
+        if dto["MediaSources"]:
+            dto["Path"] = dto["MediaSources"][0]["Path"]
+            dto["Container"] = dto["MediaSources"][0].get("Container") or "mkv"
         _bw, _bh, _bsz, _bbr = _best_ms_dims(dto["MediaSources"])
         if _bw:
             dto["Width"], dto["Height"] = _bw, _bh
@@ -1651,6 +2963,53 @@ def _work_dto(
         if _bbr:
             dto["Bitrate"] = _bbr
     return {k: v for k, v in dto.items() if v is not None}
+
+
+_FIELDS_CORE = {
+    "Name", "OriginalTitle", "ServerId", "Id", "Etag", "Type",
+    "LocationType", "MediaType", "IsFolder", "CanDownload",
+    "PrimaryImageAspectRatio", "ProductionYear", "PremiereDate",
+    "DateCreated", "DateLastContentAdded", "CommunityRating",
+    "CriticRating", "OfficialRating", "RunTimeTicks", "ImageTags",
+    "BackdropImageTags", "ParentId", "UserData", "ChildCount",
+    "RecursiveItemCount", "IndexNumber", "ParentIndexNumber",
+    "SeriesName", "SeriesId", "SeasonId", "SeasonName",
+    "SeriesPrimaryImageTag", "SortName", "Width", "Height",
+    "Size", "Bitrate", "Container", "Path", "Role",
+}
+_FIELDS_OPTIONAL = {
+    "Overview", "Taglines", "Genres", "GenreItems", "Studios",
+    "People", "ProviderIds", "MediaSources", "Chapters", "Tags",
+    "ProductionLocations", "AirDays", "AirTime", "Status",
+    "EndDate", "ParentBackdropItemId", "ParentBackdropImageTags",
+    "ParentThumbItemId", "ParentThumbImageTag", "ParentLogoItemId",
+    "ParentLogoImageTag",
+}
+
+
+def _apply_fields(items, fields: str):
+    """Fields 裁剪（v3.5.26）：此前参数被忽略，List50 约
+    180KB 全字段下发。带 Fields 时只留核心字段 + 点名字段
+    （MediaStreams 视为点名 MediaSources）；不带 Fields
+    保持全字段兼容旧播放器。"""
+    if not str(fields or "").strip():
+        return items
+    want = {x.strip().lower() for x in str(fields).split(",") if x.strip()}
+    keep = set(_FIELDS_CORE)
+    for k in _FIELDS_OPTIONAL:
+        if k.lower() in want:
+            keep.add(k)
+    if "mediastreams" in want:
+        keep.add("MediaSources")
+    if "primaryimageaspectratio" in want:
+        keep.add("PrimaryImageAspectRatio")
+    out = []
+    for it in items or []:
+        if isinstance(it, dict):
+            out.append({k: v for k, v in it.items() if k in keep})
+        else:
+            out.append(it)
+    return out
 
 
 def _best_ms_dims(media_sources: Any):
@@ -1674,8 +3033,123 @@ def _best_ms_dims(media_sources: Any):
     return bw, bh, bsz, bbr
 
 
+def _still_image_tag(ep: Episode) -> str:
+    em = ep.meta_json if isinstance(getattr(ep, "meta_json", None), dict) else {}
+    return hashlib.md5(str(em.get("still_path") or "").encode()).hexdigest()[:12]
+
+
+def _episode_still_bytes(ep: Episode) -> Optional[bytes]:
+    """集剧照取图（v3.5.25）：TMDB still_path 拉 w780 落盘缓存，
+    无剧照/拉取失败返回 None 由调用方回退剧海报。"""
+    em = ep.meta_json if isinstance(getattr(ep, "meta_json", None), dict) else {}
+    still = str(em.get("still_path") or "").strip()
+    if not still:
+        return None
+    try:
+        sdir = config.POSTER_DIR / "stills"
+        sdir.mkdir(parents=True, exist_ok=True)
+        fp = sdir / f"{ep.episode_id.hex}.jpg"
+        if fp.is_file() and fp.stat().st_size > 1000:
+            return fp.read_bytes()
+        url = still if still.startswith("http") else \
+            f"https://image.tmdb.org/t/p/w780{still}"
+        with httpx.Client(timeout=6.0, trust_env=False,
+                          follow_redirects=True) as cli:
+            r = cli.get(url)
+        if r.status_code == 200 and len(r.content) > 1000:
+            fp.write_bytes(r.content)
+            return r.content
+    except Exception:
+        pass
+    return None
+
+
+_SEASON_META_LOCK = threading.Lock()
+
+
+def _season_meta(work: Work, season_num: int, fetch: bool = True) -> Dict[str, Any]:
+    """季元数据（v3.5.25）：TMDB /tv/{id}/season/{n} 的季 id 与
+    季海报，磁盘缓存（json+jpg）。此前季 ProviderIds 恒空、
+    各季同图（全是剧海报）。无 TMDB/无季海报如实返回空，
+    调用方回退剧海报；负缓存 7 天不反复打 TMDB。"""
+    out: Dict[str, Any] = {"provider_ids": {}, "poster_file": None}
+    tmdb_id = str(getattr(work, "tmdb_id", "") or "").strip()
+    if not tmdb_id or season_num < 0:
+        return out
+    try:
+        sdir = config.POSTER_DIR / "seasons"
+        sdir.mkdir(parents=True, exist_ok=True)
+        stem = f"{work.work_id.hex}_{season_num}"
+        jfp, ifp = sdir / f"{stem}.json", sdir / f"{stem}.jpg"
+        meta: Dict[str, Any] = {}
+        if jfp.is_file():
+            try:
+                import json as _json
+                meta = _json.loads(jfp.read_text(encoding="utf-8")) or {}
+            except Exception:
+                meta = {}
+        fresh = bool(meta) and (
+            time.time() - float(meta.get("at") or 0)
+            < (7 * 86400 if meta.get("miss") else 30 * 86400))
+        if not fresh and fetch:
+            with _SEASON_META_LOCK:
+                # 锁内复查，防并发重复拉同一季
+                if jfp.is_file():
+                    try:
+                        import json as _json
+                        meta = _json.loads(jfp.read_text(encoding="utf-8")) or meta
+                    except Exception:
+                        pass
+                fresh = bool(meta) and (
+                    time.time() - float(meta.get("at") or 0)
+                    < (7 * 86400 if meta.get("miss") else 30 * 86400))
+                if not fresh:
+                    meta = {"at": time.time(), "miss": True}
+                    try:
+                        from ..services.tmdb_enricher import get_tmdb_api_key
+                        with Session() as _s:
+                            api_key = get_tmdb_api_key(_s)
+                        if api_key:
+                            with httpx.Client(timeout=6.0, trust_env=False) as cli:
+                                r = cli.get(
+                                    f"https://api.themoviedb.org/3/tv/{tmdb_id}/season/{season_num}",
+                                    params={"api_key": api_key, "language": "zh-CN"})
+                            if r.status_code == 200:
+                                d = r.json() or {}
+                                meta = {"at": time.time(),
+                                        "tmdb_season_id": str(d.get("id") or ""),
+                                        "poster_path": str(d.get("poster_path") or "")}
+                                if meta["poster_path"] and not (
+                                        ifp.is_file() and ifp.stat().st_size > 1000):
+                                    with httpx.Client(timeout=6.0, trust_env=False,
+                                                      follow_redirects=True) as cli:
+                                        ir = cli.get(
+                                            f"https://image.tmdb.org/t/p/w500{meta['poster_path']}")
+                                    if ir.status_code == 200 and len(ir.content) > 1000:
+                                        ifp.write_bytes(ir.content)
+                    except Exception:
+                        pass
+                    try:
+                        import json as _json
+                        jfp.write_text(_json.dumps(meta), encoding="utf-8")
+                    except Exception:
+                        pass
+        if meta.get("tmdb_season_id"):
+            out["provider_ids"] = {"Tmdb": str(meta["tmdb_season_id"])}
+        if ifp.is_file() and ifp.stat().st_size > 1000:
+            out["poster_file"] = ifp
+            st = ifp.stat()
+            out["image_tag"] = hashlib.md5(
+                f"season:{stem}:{st.st_size}:{st.st_mtime_ns}".encode()
+            ).hexdigest()[:12]
+    except Exception:
+        pass
+    return out
+
+
 def _season_dto(work: Work, season_num: int, ep_count: int, unplayed: int, server_id: str,
-                premiere_date: Any = None, date_created: Any = None) -> Dict[str, Any]:
+                premiere_date: Any = None, date_created: Any = None,
+                season_meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     sid = f"{SEASON_PREFIX}{work.work_id.hex}_{season_num}"
     prem = _norm_premiere(premiere_date)
     dto = {
@@ -1692,14 +3166,23 @@ def _season_dto(work: Work, season_num: int, ep_count: int, unplayed: int, serve
         "SeriesName": work.canonical_title,
         "SeriesId": work.work_id.hex,
         "SeriesPrimaryImageTag": _primary_image_tag(work),
+        "People": _people_dto(work),
+        "Genres": list(work.genres or []),
+        "GenreItems": _genre_items(list(work.genres or [])),
+        "Overview": work.overview or "",
         "ParentId": work.work_id.hex,
         "ChildCount": ep_count,
-        "ImageTags": {"Primary": _primary_image_tag(work)},
-        "ProviderIds": {},
+        # v3.5.25 各季图：有 TMDB 季海报用季图指纹 tag，无则季别
+        # 区分 tag（不再各季同 tag 同图缓存）；ProviderIds 带季 id
+        "ImageTags": {"Primary": (season_meta or {}).get("image_tag")
+                      or hashlib.md5(f"season:{work.work_id.hex}:{season_num}:{_primary_image_tag(work)}".encode()).hexdigest()[:12],
+                      "Thumb": _thumb_image_tag(work)},
+        "BackdropImageTags": [_backdrop_image_tag(work)],
+        "ProviderIds": dict((season_meta or {}).get("provider_ids") or {}),
         "UserData": {
             "PlaybackPositionTicks": 0,
             "PlayCount": 1 if (ep_count > 0 and unplayed == 0) else 0,
-            "IsFavorite": False,
+            "IsFavorite": bool(getattr(work, "is_favorite", False)),
             "Played": ep_count > 0 and unplayed == 0,
             "UnplayedItemCount": unplayed,
             "Key": sid,
@@ -1709,17 +3192,20 @@ def _season_dto(work: Work, season_num: int, ep_count: int, unplayed: int, serve
 
 
 def _episode_dto(work: Work, ep: Episode, server_id: str, include_virtual_ms: bool = True,
-                 media_sources: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+                 media_sources: Optional[List[Dict[str, Any]]] = None,
+                 session=None) -> Dict[str, Any]:
     eid = f"{EP_PREFIX}{ep.episode_id.hex}"
     sid = f"{SEASON_PREFIX}{work.work_id.hex}_{ep.season_number}"
     em = ep.meta_json if isinstance(ep.meta_json, dict) else {}
     rt = int(em.get("runtime_ticks") or 0)
     pos = int(ep.playback_position_ticks or 0)
-    pct = round(min(99.0, pos * 100.0 / rt), 1) if (rt > 0 and pos > 0 and not ep.is_played) else (100.0 if ep.is_played else 0.0)
+    pct = round(min(99.0, pos * 100.0 / rt), 1) if (rt > 0 and pos > 0) else (100.0 if ep.is_played else 0.0)  # v3.5.28 已看+断点按断点
     ud: Dict[str, Any] = {
         "PlaybackPositionTicks": pos,
         "PlayCount": 1 if ep.is_played else 0,
-        "IsFavorite": False,
+        # v3.5.26 单集红心跟随整剧收藏（此前恒 False，收藏剧
+        # 集列表红心不亮；work 须已 personalize 才不串超管）
+        "IsFavorite": bool(getattr(work, "is_favorite", False)),
         "Played": bool(ep.is_played),
         "PlayedPercentage": pct,
         "Key": eid,
@@ -1727,7 +3213,7 @@ def _episode_dto(work: Work, ep: Episode, server_id: str, include_virtual_ms: bo
     if ep.last_played_at:
         ud["LastPlayedDate"] = _fmt_emby_dt(ep.last_played_at)
     dto: Dict[str, Any] = {
-        "Name": ep.title or f"第 {ep.episode_number} 集",
+        "Name": _clean_episode_title(ep.title, ep.episode_number, work.canonical_title),
         "ServerId": server_id,
         "Id": eid,
         "Type": "Episode",
@@ -1735,7 +3221,8 @@ def _episode_dto(work: Work, ep: Episode, server_id: str, include_virtual_ms: bo
         "MediaType": "Video",
         "IsFolder": False,
         "CanDownload": False,
-        "Chapters": [],
+        "Chapters": _chapters_of(em),
+        "PrimaryImageAspectRatio": 1.7777778 if str(em.get("still_path") or "").strip() else 0.6666667,
         "IndexNumber": ep.episode_number,
         "ParentIndexNumber": ep.season_number,
         "SeriesName": work.canonical_title,
@@ -1743,6 +3230,9 @@ def _episode_dto(work: Work, ep: Episode, server_id: str, include_virtual_ms: bo
         "SeasonId": sid,
         "SeasonName": f"第 {ep.season_number} 季" if ep.season_number > 0 else "特别篇",
         "SeriesPrimaryImageTag": _primary_image_tag(work),
+        "People": _people_dto(work),
+        "Genres": list(work.genres or []),
+        "GenreItems": _genre_items(list(work.genres or [])),
         "Overview": ep.overview or str(em.get("overview") or ""),
         "PremiereDate": _norm_premiere(em.get("premiere_date")),
         "CommunityRating": em.get("community_rating"),
@@ -1753,20 +3243,33 @@ def _episode_dto(work: Work, ep: Episode, server_id: str, include_virtual_ms: bo
                            if str(em.get("premiere_date") or "")[:4].isdigit() else work.year),
         # 入库时间用资源真实入库时间（同步存的 date_created），不是虚拟服首见时间
         "DateCreated": _norm_premiere(em.get("date_created")) or _fmt_emby_dt(ep.first_seen_at),
-        "ImageTags": {"Primary": _primary_image_tag(work)},
+        # v3.5.25 集剧照：still_path 覆盖 11428/22441 此前从未引用，
+        # 集图全是剧海报。Primary/Thumb 用剧照指纹 tag，取图端点
+        # 按 still_path 拉 TMDB 剧照落盘；无剧照回退剧海报。
+        "ImageTags": ({"Primary": _still_image_tag(ep), "Thumb": _still_image_tag(ep)}
+                      if str(em.get("still_path") or "").strip()
+                      else {"Primary": _primary_image_tag(work), "Thumb": _thumb_image_tag(work)}),
         "BackdropImageTags": [_backdrop_image_tag(work)],
         "ParentBackdropItemId": work.work_id.hex,
         "ParentBackdropImageTags": [_backdrop_image_tag(work)],
         "ParentThumbItemId": work.work_id.hex,
-        "ParentThumbImageTag": _primary_image_tag(work),
-        "ParentLogoItemId": work.work_id.hex,
-        "ParentLogoImageTag": _primary_image_tag(work),
-        "ProviderIds": ({"Tmdb": str(em["tmdb_id"])} if em.get("tmdb_id") else {}),
+        "ParentThumbImageTag": _thumb_image_tag(work),
+        "ParentLogoItemId": work.work_id.hex if _extra_image_tag(work, "Logo") else None,
+        "ParentLogoImageTag": _extra_image_tag(work, "Logo") or None,
+        "ProviderIds": ({"Tmdb": str(em["tmdb_id"])}
+                        if em.get("tmdb_id") and not is_av_visible(work)
+                        and getattr(work, "review_status", "") != "pending"
+                        else {}),
         "SortName": f"S{ep.season_number:02d}E{ep.episode_number:02d}",
         "ParentId": sid,
         "UserData": ud,
     }
-    cached_ms = _cached_recommended_sources(eid, work, ep) if (include_virtual_ms and not media_sources) else None
+    cached_ms = _cached_recommended_sources(eid, work, ep, session=session) if (include_virtual_ms and not media_sources) else None
+    if not cached_ms and not media_sources and session is not None and include_virtual_ms:
+        try:
+            cached_ms = _local_media_sources(session, work, ep, runtime_ticks=rt) or None
+        except Exception:
+            cached_ms = None
     has_res = bool(media_sources) or bool(cached_ms)
     status = _air_status(ep, has_res)
     if status == "unaired":
@@ -1782,12 +3285,12 @@ def _episode_dto(work: Work, ep: Episode, server_id: str, include_virtual_ms: bo
         elif cached_ms:
             dto["MediaSources"] = cached_ms
         else:
-            label = "未播" if status == "unaired" else ("已播缺集·暂无资源" if status == "aired" else "暂无资源")
-            prem = str(em.get("premiere_date") or "")[:10]
-            disp = f"[{label}] {work.canonical_title} S{ep.season_number:02d}E{ep.episode_number:02d}" + (f" · {prem} 首播" if prem else "")
-            dto["MediaSources"] = _virtual_media_sources(eid, dto["Name"], ep.best_quality or work.best_quality or "", rt, display=disp, playable=(status != "unaired"))
-        dto["Path"] = dto["MediaSources"][0]["Path"]
-        dto["Container"] = dto["MediaSources"][0].get("Container") or "mkv"
+            # v3.5.26 无真实线路宁缺勿造：空 MediaSources，
+            # LocationType=Virtual + Tags 已标缺集/未播状态
+            dto["MediaSources"] = []
+        if dto["MediaSources"]:
+            dto["Path"] = dto["MediaSources"][0]["Path"]
+            dto["Container"] = dto["MediaSources"][0].get("Container") or "mkv"
         _bw, _bh, _bsz, _bbr = _best_ms_dims(dto["MediaSources"])
         if _bw and status != "unaired":
             dto["Width"], dto["Height"] = _bw, _bh
@@ -2093,13 +3596,15 @@ def _av_views_response(session, sid: str) -> Dict[str, Any]:
     items = []
     for idx, (gname, kids) in enumerate(AV_CATEGORY_TREE):
         cnt = len([1 for w, _m in query_av_by_category(session, gname)
-                   if w.work_id not in _dead_av])
+                   if w.work_id not in _dead_av
+                   and getattr(w, "review_status", "") != "pending"])
         if cnt <= 0 or gname in hidden or f"{AV_GRP_PREFIX}{idx:02d}" in hidden:
             continue
         dm = dmodes.get(gname, "boxsets")
         dto = _view_dto(_mdn(vcfg, gname, gname), cnt, sid,
                         custom_id=f"{AV_GRP_PREFIX}{idx:02d}",
-                        ctype="boxsets" if dm == "boxsets" else "movies")
+                        ctype="boxsets" if dm == "boxsets" else "movies",
+                        level="primary")
         dto["_rank"] = order.get(gname, 20 + idx)
         items.append(dto)
     for pid in vcfg.get("promoted_boxsets") or []:
@@ -2108,14 +3613,27 @@ def _av_views_response(session, sid: str) -> Dict[str, Any]:
             continue
         cidx = AV_VIRTUAL_LIBRARIES.index(cname)
         cnt = len([1 for w, _m in query_av_by_category(session, cname)
-                   if w.work_id not in _dead_av])
+                   if w.work_id not in _dead_av
+                   and getattr(w, "review_status", "") != "pending"])
         if cnt <= 0:
             continue
         dto = _view_dto(_mdn(vcfg, f"av_cat_{cidx:02d}", cname), cnt, sid,
-                        custom_id=f"av_cat_{cidx:02d}", ctype="movies")
+                        custom_id=f"av_cat_{cidx:02d}", ctype="movies",
+                        level="primary")
         parent = next((g for g, kids in AV_CATEGORY_TREE if cname in kids), "")
         dto["_rank"] = order.get(f"av_cat_{cidx:02d}", order.get(parent, 20) + 0.5)
         items.append(dto)
+    # v3.5.42 AV 待审核入口：成员此前只能被 Vidora 跨服聚合
+    # 摸到、点开详情/播放全 404；与午夜同口径主映射露入口，
+    # 计数=成员（排墓碑），0 隐藏，可被映射设置隐藏/排序
+    if "待审核" not in hidden and PENDING_ID not in hidden:
+        _pend_cnt = len(_parent_work_ids(session, _dead_av, PENDING_ID) or [])
+        if _pend_cnt > 0:
+            dto = _view_dto(_mdn(vcfg, PENDING_ID, "待审核"), _pend_cnt, sid,
+                            custom_id=PENDING_ID, ctype="mixed",
+                            level="primary")
+            dto["_rank"] = order.get(PENDING_ID, order.get("待审核", 90))
+            items.append(dto)
     items.sort(key=lambda x: x.pop("_rank"))
     return {"Items": items, "TotalRecordCount": len(items)}
 
@@ -2137,7 +3655,8 @@ def _av_group_boxsets(session, sid: str, grp_id: str):
     for kname in grp[1]:
         # v3.5.9：计数排除墓碑，文件夹计数与实际成员一致、全墓碑二级隐藏
         cnt = len([1 for w, _m in query_av_by_category(session, kname)
-                   if w.work_id not in _dead_av])
+                   if w.work_id not in _dead_av
+                   and getattr(w, "review_status", "") != "pending"])
         cid = f"av_cat_{AV_VIRTUAL_LIBRARIES.index(kname):02d}"
         if cnt <= 0 or cid in hset or cid in promoted:
             continue
@@ -2152,6 +3671,17 @@ def _av_group_boxsets(session, sid: str, grp_id: str):
 @router.get("/Users/{user_id}/Views", dependencies=[Depends(require_emby_auth)])
 @router.get("/emby/Users/{user_id}/Views", dependencies=[Depends(require_emby_auth)])
 def user_views(user_id: str):
+    # v3.5.26 Views 响应缓存：30s TTL + SWR 单飞（此前每请求
+    # 现算 0.45-1.43s）；结构性写经 invalidate_response_cache
+    # 全清，轻操作 30s 内计数至多滞后一档。键含空间覆盖与
+    # 用户（get_cached_response 自动加用户前缀），不串空间/用户。
+    import copy as _copy
+    _key = f"emby-views:{get_emby_mode_override() or 'stored'}:{user_id}"
+    return _copy.deepcopy(get_cached_response(
+        _key, lambda: _user_views_uncached(user_id), ttl=30.0))
+
+
+def _user_views_uncached(user_id: str):
     if get_emby_mode_override() == "av_only":
         with Session() as s:
             return _av_views_response(s, get_server_id(s))
@@ -2167,6 +3697,10 @@ def user_views(user_id: str):
         counts: Dict[str, int] = {}
         fine_counts: Dict[str, int] = {}
         for w in alive_all:
+            # v3.5.23 计数成员同口径：此前全库计数，常规大类 ChildCount
+            # 含午夜/AV/待审核虚高，与点进去成员数对不上
+            if not _mode_allows_work(w, s):
+                continue
             cname = str(w.primary_category or "其他剧集")
             counts[cname] = counts.get(cname, 0) + 1
             fname = work_fine_view_name(w)
@@ -2269,8 +3803,19 @@ def user_views(user_id: str):
         default_items.append(_it)
 
     # v2.5.83 待审核主映射平铺：pending>0 才出现，0 隐藏；客厅模式不露
-    _pending_cnt = sum(1 for w in alive_all
-                       if getattr(w, "review_status", "") == "pending")
+    # v3.5.23 待审核按空间：午夜只数午夜待审核、全库数非 AV 待审核，
+    # 常规/AV 不露（AV 待审核不进常规/午夜入口）
+    if mm == "midnight_only":
+        _pending_cnt = sum(1 for w in alive_all
+                           if getattr(w, "review_status", "") == "pending"
+                           and is_midnight_visible(w))
+    elif mm == "normal":
+        from ..services.classifier import is_av_visible as _is_av_p
+        _pending_cnt = sum(1 for w in alive_all
+                           if getattr(w, "review_status", "") == "pending"
+                           and not _is_av_p(w))
+    else:
+        _pending_cnt = 0
     if _pending_cnt > 0 and mm != "living_room":
         default_items.append(_view_dto(
             "待审核", int(_pending_cnt), sid, custom_id=PENDING_ID,
@@ -2324,7 +3869,7 @@ def _smart_boxsets(session, server_id: str, dead: set) -> List[Dict[str, Any]]:
     )
     if dead:
         stmt = stmt.where(Work.work_id.not_in(dead))
-    rw_works = list(session.scalars(stmt).all())
+    rw_works = _users.personalize_works(session, list(session.scalars(stmt).all()))
     if not rw_works:
         return []
     # 动态汇总预设 + 用户自定义场景标签，保持顺序且不遗漏
@@ -2380,7 +3925,12 @@ def _calendar_data() -> Dict[str, Any]:
 
 
 def _filter_sub_ids_by_mode(session, ids, adult_mode: Optional[str] = None):
-    """订阅类 ID 按来源标记分档过滤（v2.5.9），无订阅记录按大类回退。"""
+    """订阅类 ID 按来源标记分档过滤（v2.5.9），无订阅记录按大类回退。
+
+    v3.5.23：AV 空间订阅/日历恒空；AV 作品永不进常规/午夜订阅与
+    播出日历（此前 FC2 等 AV 大类被 subscription_scope 判 regular
+    泄漏进常规日历）；作品不存在/已合并的 ID 一并剔除，计数与成员同口径。
+    """
     _mode = _rewatch_adult_mode(session, adult_mode)
     parsed = []
     seen = set()
@@ -2389,18 +3939,30 @@ def _filter_sub_ids_by_mode(session, ids, adult_mode: Optional[str] = None):
         if wid and wid not in seen:
             seen.add(wid)
             parsed.append(wid)
-    if _mode == "all" or not parsed or session is None:
-        return parsed
+    if not parsed or session is None:
+        return parsed if _mode != "av" else []
+    if _mode == "av":
+        return []
     from ..models.schema import SubscriptionIntent
+    from ..services.classifier import is_av_visible as _is_av_sub
     _intents = {wid: detail for wid, detail in session.execute(
         select(SubscriptionIntent.work_id, SubscriptionIntent.detail)
         .where(SubscriptionIntent.work_id.in_(parsed),
                SubscriptionIntent.status != "ended")).all()}
-    _cats = dict(session.execute(
-        select(Work.work_id, Work.primary_category).where(Work.work_id.in_(parsed))).all())
-    return [wid for wid in parsed
-            if (subscription_scope(_intents.get(wid) or {}, _cats.get(wid) or "") == "midnight")
-            == (_mode == "only")]
+    _works = {w.work_id: w for w in session.scalars(
+        select(Work).where(Work.work_id.in_(parsed),
+                           Work.merged_into_work_id.is_(None))).all()}
+    out = []
+    for wid in parsed:
+        w = _works.get(wid)
+        if w is None or _is_av_sub(w):
+            continue
+        if _mode == "all":
+            out.append(wid)
+        elif (subscription_scope(_intents.get(wid) or {},
+                                 w.primary_category or "") == "midnight") == (_mode == "only"):
+            out.append(wid)
+    return out
 
 
 def _calendar_work_ids(parent_id: str, session=None) -> List[uuid.UUID]:
@@ -2520,36 +4082,17 @@ def _dyn_works(session, dead: set, key: str,
     与 Web 计数全对齐（含未入库 intent，老板 2026-12-14 定 B 方案）；
     v2.3.75 未入库全部显示，智能场景仅「可播高分」「最近入库」按定义排除未入库。"""
     alive = _alive_works(session, dead)
+    # v3.5.23 成员统一过空间判定：常规不含 AV/午夜/待审核，AV 只含 AV，
+    # 午夜只含午夜（此前只二分午夜/非午夜，AV 串进常规、常规+午夜串进 AV）
+    _allow = _dyn_member_filter(session, adult_mode)
     if key == "rewatch":
-        mode = _rewatch_adult_mode(session, adult_mode)
-        if mode == "all":
-            works = alive
-        elif mode == "only":
-            works = [w for w in alive if w.primary_category == "午夜剧场"]
-        else:
-            works = [w for w in alive if w.primary_category != "午夜剧场"]
+        works = [w for w in alive if _allow(w)]
         matched = [w for w in works if w.rewatch_worthy or int(w.personal_rating or 0) >= 9]
         matched.sort(key=lambda w: (-(w.personal_rating or 0), -(w.rewatch_count or 0),
                                     -(w.rating or 0)))
         return matched
-    if key.startswith("person_"):
-        _pmm = _effective_midnight_mode(session)
-        if _pmm == "midnight_only":
-            works = [w for w in alive if w.primary_category == "午夜剧场"]
-        elif _pmm == "living_room":
-            works = [w for w in alive if w.primary_category != "午夜剧场"]
-        else:
-            works = alive
-    elif key == "favorites":
-        _fmode = _rewatch_adult_mode(session, adult_mode)
-        if _fmode == "all":
-            works = alive
-        elif _fmode == "only":
-            works = [w for w in alive if w.primary_category == "午夜剧场"]
-        else:
-            works = [w for w in alive if w.primary_category != "午夜剧场"]
-    else:
-        works = [w for w in alive if w.primary_category != "午夜剧场"]
+    # 人物作品/收藏/智能场景一律按生效空间过滤（v3.5.12 + v3.5.23）
+    works = [w for w in alive if _allow(w)]
     if key == "favorites":
         # 影视收藏：真收藏（want 只进待观看，v2.5.23），与 Web 同口径
         from ..services.watch_queue import is_loved_favorite as _is_loved
@@ -2566,12 +4109,10 @@ def _dyn_works(session, dead: set, key: str,
                 break
         if not name:
             return []
-        matched = []
-        for w in works:
-            people = (w.meta_json or {}).get("people") or []
-            # 人物收藏只按演职员名单精确姓名匹配，与 Web 人物页同口径（v2.3.7）
-            if any(isinstance(p, dict) and name.lower() == str(p.get("Name") or "").strip().lower() for p in people):
-                matched.append(w)
+        _amap = _av_meta_map(session, works)
+        matched = [w for w in works
+                   if name.lower() in {n.lower() for n in
+                                       _person_names_of_work(w, _amap.get(w.work_id))}]
         matched.sort(key=lambda w: (-(w.rating or 0), -(w.year or 0)))
         return matched
     if key in ("playable_high", "recent"):
@@ -2721,7 +4262,8 @@ def _dyn_boxset(session, server_id: str, dead: set, item_id: str) -> Optional[Di
     key = item_id[len(DYN_PREFIX):]
     if key == "rewatch":
         _rw_mode = _rewatch_adult_mode(session)
-        _rw_scope = {"all": "含午夜剧场", "only": "午夜子集"}.get(_rw_mode, "自动隔离午夜")
+        _rw_scope = {"all": "含午夜剧场", "only": "午夜子集",
+                     "av": "AV 子集"}.get(_rw_mode, "自动隔离午夜")
         label, overview = "百看不厌", f"9 分及以上佳作或标重刷（{_rw_scope}）"
     elif key == "favorites":
         label, overview = "影视收藏", "已收藏作品（跟随常规/全库/午夜三档）"
@@ -2754,12 +4296,10 @@ def _favorite_boxsets(session, server_id: str, dead: set) -> List[Dict[str, Any]
 
 
 def _rated_work_ids(session, dead: set, adult_mode: Optional[str] = None) -> List[uuid.UUID]:
-    """评分中心成员：有个人评分的作品按评分倒序，三档与 Web 同口径（v2.5.9）。"""
-    _mode = _rewatch_adult_mode(session, adult_mode)
+    """评分中心成员：有个人评分的作品按评分倒序，三空间严格隔离（v3.5.23）。"""
+    _allow = _dyn_member_filter(session, adult_mode)
     rows = [w for w in _alive_works(session, dead)
-            if int(w.personal_rating or 0) > 0
-            and (_mode == "all"
-                 or (w.primary_category == "午夜剧场") == (_mode == "only"))]
+            if int(w.personal_rating or 0) > 0 and _allow(w)]
     rows.sort(key=lambda w: (-(w.personal_rating or 0), -(w.rewatch_count or 0),
                              -(w.rating or 0), w.canonical_title or ""))
     return [w.work_id for w in rows]
@@ -2812,10 +4352,8 @@ def _history_work_ids(session, dead: set, adult_mode: Optional[str] = None) -> L
     证据融合与 Web 观看历史同源：WatchEvent（Trakt/本地已看事件）+
     作品 last_played_at/is_played + 单集已看 last_played_at；同部只出现一次。
     """
-    _hmode = _rewatch_adult_mode(session, adult_mode)
-    works = {w.work_id: w for w in _alive_works(session, dead)
-             if _hmode == "all"
-             or (w.primary_category == "午夜剧场") == (_hmode == "only")}
+    _allow = _dyn_member_filter(session, adult_mode)
+    works = {w.work_id: w for w in _alive_works(session, dead) if _allow(w)}
     latest: Dict[uuid.UUID, float] = {}
 
     def _mark(wid, dt) -> None:
@@ -2867,6 +4405,9 @@ def _sub_groups(session=None, adult_mode: Optional[str] = None) -> Dict[str, Lis
     午夜/全库），不再按作品大类误伤；缓存按档分桶。
     """
     _mode = _rewatch_adult_mode(session, adult_mode)
+    if _mode == "av":
+        # v3.5.23：AV 空间无订阅中心，分组恒空（此前落 all 返回全量）
+        return {k: [] for k, _ in SUB_GROUP_DEFS}
     # v2.5.23 缓存跨用户：无权限用户不得命中管理员缓存的订阅分组
     if not _users.is_privileged():
         return {k: [] for k, _ in SUB_GROUP_DEFS}
@@ -2886,6 +4427,13 @@ def _sub_groups(session=None, adult_mode: Optional[str] = None) -> Dict[str, Lis
                       == (_mode == "only"))]
     except Exception:
         items = []
+    if items and session is not None:
+        # v3.5.23 计数成员同口径：按作品实际空间复核，AV/不存在/已合并
+        # 订阅不进任何分组（计数不再虚高、常规日历不含 FC2 类 AV）
+        _allowed_hex = {wid.hex for wid in _filter_sub_ids_by_mode(
+            session, [i.get("work_id") for i in items], adult_mode=_mode)}
+        items = [i for i in items
+                 if str(i.get("work_id") or "").replace("-", "") in _allowed_hex]
     for b in items:
         wid = str(b["work_id"]).replace("-", "")
         is_movie = b.get("media_type") == "movie"
@@ -2974,7 +4522,8 @@ def _tv_ent_categories(session, dead: set) -> List[str]:
 
 
 def _category_works(session, dead: set, cat: str) -> List[Work]:
-    rows = [w for w in _alive_works(session, dead) if w.primary_category == cat]
+    rows = [w for w in _alive_works(session, dead)
+            if w.primary_category == cat and _mode_allows_work(w, session)]
     rows.sort(key=lambda w: w.last_seen_at or utcnow(), reverse=True)
     return rows
 
@@ -2997,7 +4546,7 @@ def _midnight_region_works(session, dead: set, region: str) -> List[Work]:
     # v2.3.75：与 Web 同口径，午夜待观看/未入库全部显示
     rows = []
     for w in _alive_works(session, dead):
-        if w.primary_category != "午夜剧场":
+        if w.primary_category != "午夜剧场" or not _mode_allows_work(w, session):
             continue
         if midnight_subcategory(w.origin_country or [], w.original_title or "",
                                 str((w.meta_json or {}).get("official_rating") or ""), work=w) == region:
@@ -3019,7 +4568,7 @@ def _midnight_tier_works(session, dead: set, tier: str) -> List[Work]:
     curated = _curated_erotic_wids(session)
     rows = [
         w for w in _alive_works(session, dead)
-        if w.primary_category == "午夜剧场"
+        if w.primary_category == "午夜剧场" and _mode_allows_work(w, session)
         and midnight_quality_tier(w, curated) == tier
     ]
     rows.sort(key=lambda w: (0 if w.is_pinned else 1, -(w.personal_rating or 0), -(w.rewatch_count or 0), -(w.rating or 0)))
@@ -3030,7 +4579,8 @@ def _midnight_recent_works(session, dead: set) -> List[Work]:
     """午夜「最近添加」：全部午夜作品按入库时间倒序（v2.4.42，哥哥定）。
     片单合集模式下没有「全部」入口，新补录的片埋在地区/质感子片单后面找不到，
     此子片单置于午夜合集最前，新片直接在里面挑。"""
-    rows = [w for w in _alive_works(session, dead) if w.primary_category == "午夜剧场"]
+    rows = [w for w in _alive_works(session, dead)
+            if w.primary_category == "午夜剧场" and _mode_allows_work(w, session)]
     rows.sort(key=lambda w: (w.created_at is not None, w.created_at), reverse=True)
     return rows
 
@@ -3071,20 +4621,21 @@ def _midnight_boxsets(session, server_id: str, dead: set) -> List[Dict[str, Any]
     _erotic_assign = get_collection_assignments(session).get(
         f"{COL_PREFIX}{col.collection_id.hex}", "") if col else ""
     if col and _erotic_assign in ("", "midnight"):
-        cnt = session.scalar(
-            select(func.count(CollectionItem.id))
-            .where(CollectionItem.collection_id == col.collection_id)
-        ) or 0
-        sample_wids = session.scalars(
+        # v3.5.23 计数成员同口径：按生效空间过滤（此前写死全量，
+        # 常规/AV 直达计数虚高、成员为 0）
+        _erotic_ids = [wid for wid in session.scalars(
             select(CollectionItem.work_id)
             .where(CollectionItem.collection_id == col.collection_id)
             .order_by(asc(CollectionItem.sort_order), asc(CollectionItem.created_at))
-            .limit(4)
-        ).all()
-        ctag = cover_signature(col.name, int(cnt), [wid.hex[:8] for wid in sample_wids],
-                               smart_key=f"{COL_PREFIX}{col.collection_id.hex}", level="secondary")
-        out.append(_boxset_dto(col, int(cnt), server_id, cover_tag=ctag,
-                               parent_id=_cat_id("午夜剧场")))
+        ).all() if wid not in dead]
+        _erotic_ids = _filter_ids_by_mode(session, _erotic_ids)
+        cnt = len(_erotic_ids)
+        sample_wids = _erotic_ids[:4]
+        if cnt > 0:
+            ctag = cover_signature(col.name, int(cnt), [wid.hex[:8] for wid in sample_wids],
+                                   smart_key=f"{COL_PREFIX}{col.collection_id.hex}", level="secondary")
+            out.append(_boxset_dto(col, int(cnt), server_id, cover_tag=ctag,
+                                   parent_id=_cat_id("午夜剧场")))
     return out
 
 
@@ -3182,7 +4733,7 @@ def _is_legacy_midnight_default_order(order: List[str], items: List[Dict[str, An
 def _chinese_movie_sub_works(session, dead: set, sub_key: str) -> List[Work]:
     rows = [
         w for w in _alive_works(session, dead)
-        if work_fine_view_name(w) == "华语电影"
+        if work_fine_view_name(w) == "华语电影" and _mode_allows_work(w, session)
     ]
     if sub_key == "cn":
         rows = [w for w in rows if work_region_code(w) == "cn"]
@@ -3216,7 +4767,7 @@ def _chinese_movie_boxsets(session, server_id: str, dead: set) -> List[Dict[str,
 def _foreign_movie_sub_works(session, dead: set, sub_key: str) -> List[Work]:
     rows = [
         w for w in _alive_works(session, dead)
-        if work_fine_view_name(w) == "外语电影"
+        if work_fine_view_name(w) == "外语电影" and _mode_allows_work(w, session)
     ]
     if sub_key == "west":
         rows = [w for w in rows if w.primary_category == "欧美电影"]
@@ -3354,6 +4905,18 @@ def _compute_root_boxsets_all(
     parent_id: str,
 ) -> Optional[List[Dict[str, Any]]]:
     """全量（含隐藏项）子片单 canonical 计算；可见版由 _derive_visible 派生。"""
+    # v3.5.23 ParentId 空间白名单：跨空间直达根合集恒空，不返回计数/成员
+    _mm_root = _effective_midnight_mode(session)
+    if parent_id == _cat_id("午夜剧场") and _mm_root in ("living_room", "av_only"):
+        return []
+    if _mm_root == "av_only" and parent_id in (SUB_ROOT_ID, CAL_ROOT_ID, TV_ENT_ROOT_ID):
+        return []
+    if _mm_root in ("midnight_only", "av_only") and (
+            parent_id in (TV_ENT_ROOT_ID, _fine_view_id("华语电影"),
+                          _fine_view_id("外语电影"))
+            or (_top_group_from_id(parent_id)
+                and _top_group_from_id(parent_id) != "午夜剧场")):
+        return []
     if parent_id == COL_ROOT_ID:
         return _my_boxsets(session, server_id, dead, include_hidden=True)
     if parent_id == TRACK_ROOT_ID:
@@ -3623,9 +5186,17 @@ def _parent_work_ids(session, dead: set, parent_id: str) -> Optional[List[uuid.U
         return bucket_ids(_watch_queue(session),
                           "queued" if parent_id == WATCHLIST_ID else "watching")
     if parent_id == PENDING_ID:
-        # 待审核平铺：低置信 pending 全部平铺，不分子片单
+        # 待审核平铺按空间（v3.5.23）：常规恒空，午夜只见午夜待审核，
+        # AV 只见 AV 待审核，全库见非 AV 待审核
+        _mm_p = _effective_midnight_mode(session)
+        if _mm_p == "living_room":
+            return []
+        from ..services.classifier import is_av_visible as _is_av_pend
         return [w.work_id for w in _alive_works(session, dead)
-                if getattr(w, "review_status", "") == "pending"]
+                if getattr(w, "review_status", "") == "pending"
+                and ((_mm_p == "midnight_only" and is_midnight_visible(w))
+                     or (_mm_p == "av_only" and _is_av_pend(w))
+                     or (_mm_p == "normal" and not _is_av_pend(w)))]
     if parent_id == REWATCH_ID:
         return [w.work_id for w in _dyn_works(session, dead, "rewatch")]
     if parent_id == RATING_ID:
@@ -3672,20 +5243,16 @@ def _parent_work_ids(session, dead: set, parent_id: str) -> Optional[List[uuid.U
                     out.append(wid)
         return out
     if parent_id == SUB_ROOT_ID:
-        # 订阅中心切为「平铺大类」模式时直接返回全部订阅作品
-        out = []
-        for hex_id in _sub_groups(session).get("all") or []:
-            wid = _parse_uuid_hex(hex_id)
-            if wid:
-                out.append(wid)
-        return out
+        # 订阅中心切为「平铺大类」模式时直接返回全部订阅作品（空间复核）
+        return _filter_sub_ids_by_mode(
+            session, _sub_groups(session).get("all") or [])
     if parent_id.startswith(FINE_VIEW_PREFIX):
         fname = _fine_view_from_id(parent_id)
         if not fname:
             return []
         return [
             w.work_id for w in _alive_works(session, dead)
-            if work_fine_view_name(w) == fname
+            if work_fine_view_name(w) == fname and _mode_allows_work(w, session)
         ]
     _tr = _parse_top_region_id(parent_id)
     if _tr:
@@ -3730,12 +5297,8 @@ def _parent_work_ids(session, dead: set, parent_id: str) -> Optional[List[uuid.U
         return [w.work_id for w in _dyn_works(session, dead, parent_id[len(DYN_PREFIX):])]
     if parent_id.startswith(SUB_GROUP_PREFIX):
         key = parent_id[len(SUB_GROUP_PREFIX):]
-        out = []
-        for hex_id in _sub_groups(session).get(key) or []:
-            wid = _parse_uuid_hex(hex_id)
-            if wid:
-                out.append(wid)
-        return out
+        return _filter_sub_ids_by_mode(
+            session, _sub_groups(session).get(key) or [])
     if parent_id.startswith(MID_REGION_PREFIX):
         key = parent_id[len(MID_REGION_PREFIX):]
         region = {v: k for k, v in _MID_REGION_SLUGS.items()}.get(key)
@@ -3754,13 +5317,18 @@ def _parent_work_ids(session, dead: set, parent_id: str) -> Optional[List[uuid.U
             return []
         return [w.work_id for w in _category_works(session, dead, cat)]
     if _av_grp(parent_id) or _av_cat_name(parent_id):
+        # v3.5.23 空间白名单：常规/午夜/全库直达 av_grp/av_cat 恒空，
+        # 不返回 AV 成员与计数（详情端 v3.5.9 已拦，成员端补齐）
+        if _effective_midnight_mode(session) != "av_only":
+            return []
         # v3.5.9 修复：AV 一级/二级文件夹成员此前无分支返回 None，
         # Vidora 进一级主映射后二级文件夹全空。成员与计数同口径
         # query_av_by_category，墓碑排除。
         from ..infra.av_store import query_av_by_category
         _name = _av_grp(parent_id)[0] if _av_grp(parent_id) else _av_cat_name(parent_id)
         return [w.work_id for w, _m in query_av_by_category(session, _name)
-                if w.work_id not in dead]
+                if w.work_id not in dead
+                and getattr(w, "review_status", "") != "pending"]
     return None
 
 
@@ -3802,35 +5370,31 @@ def items_counts():
         # 各扫一遍子查询）；BoxSet 数走 _root_boxsets 60s SWR 缓存，
         # 不再每次现算 _my_boxsets（智能片单评估占 Counts 大头）。
         # 过滤口径不变：merged_into 为空 + 生效模式 + 墓碑排除。
-        work_conds = [Work.merged_into_work_id.is_(None)]
-        mm = _effective_midnight_mode(s)
-        if mm == "living_room":
-            work_conds += [Work.primary_category != "午夜剧场",
-                           Work.classification_state != "midnight",
-                           Work.review_status != "pending"]
-        elif mm == "midnight_only":
-            from sqlalchemy import or_ as _or
-            work_conds.append(_or(Work.classification_state == "midnight",
-                                  Work.primary_category == "午夜剧场"))
-        if dead:
-            work_conds.append(Work.work_id.not_in(dead))
-        ep_count = (
+        # v3.5.13 统计空间隔离：统一套 _mode_filter_stmt（与 /Genres、/Years 同口径）。
+        # 旧手写条件漏 av_only 分支（AV 显示全库总和）、living_room 未排除 AV
+        # （常规混入 AV）；normal 亦不混 AV。两条语句分别构造、各自套过滤。
+        def _counts_stmt(stmt):
+            stmt = _mode_filter_stmt(
+                stmt.where(Work.merged_into_work_id.is_(None)), s)
+            if dead:
+                stmt = stmt.where(Work.work_id.not_in(dead))
+            return stmt
+        ep_count = _counts_stmt(
             select(func.count(Episode.episode_id))
             .join(Work, Work.work_id == Episode.work_id)
-            .where(*work_conds)
-            .scalar_subquery()
-        )
-        movies, series, episodes = s.execute(
+            .where(~_av_work_cond())  # AV 按电影计，集数不计 AV（v3.5.21）
+        ).scalar_subquery()
+        movies, series, episodes = s.execute(_counts_stmt(
             select(
-                func.coalesce(func.sum(case((Work.media_type == "movie", 1), else_=0)), 0),
-                func.coalesce(func.sum(case((Work.media_type == "tv", 1), else_=0)), 0),
+                func.coalesce(func.sum(case((_player_movie_cond(), 1), else_=0)), 0),
+                func.coalesce(func.sum(case((_player_series_cond(), 1), else_=0)), 0),
                 ep_count,
-            ).where(*work_conds)
-        ).one()
-        boxsets = (len(_root_boxsets(s, get_server_id(s), dead, COL_ROOT_ID,
-                                      include_hidden=True) or [])
-                   if _strict_mode() else
-                   s.scalar(select(func.count(Collection.collection_id))) or 0)
+            )
+        )).one()
+        # v3.5.26 BoxSetCount 与库数一致：= 当前空间 Views
+        # 媒体库数（此前严格模式数自定义片单、旧地址数全库
+        # Collection，三空间 1/0/0 与首页库数对不上）
+        boxsets = len(user_views(EMBY_USER_ID).get("Items") or [])
     return {
         "MovieCount": int(movies),
         "SeriesCount": int(series),
@@ -3851,28 +5415,47 @@ def items_counts():
 
 # ---------------- 3. 筛选元数据（体裁 / 年份 / 演员） ----------------
 
+def _scoped_works_for_parent(session, parent_id: str) -> List[Work]:
+    """C21：为 /Genres /Years /Studios /Tags /Items/Filters 提供全容器类型 ParentId 过滤
+    （覆盖 fine_* / top_* / top_reg_* / av_grp_* / av_cat_* / col_* / smart_* / mid_* / cat_* / tv_ent_*）。"""
+    pid = str(parent_id or "").strip()
+    if not pid:
+        return []
+    rows, _tot = _query_works(session, parent_id=pid, start_index=0, limit=1000)
+    return list(rows)
+
+
 @router.get("/Genres", dependencies=[Depends(require_emby_auth)])
 @router.get("/emby/Genres", dependencies=[Depends(require_emby_auth)])
 def list_genres(ParentId: str = Query(default="")):
     with Session() as s:
         sid = get_server_id(s)
-        stmt = _mode_filter_stmt(select(Work.genres).where(Work.merged_into_work_id.is_(None)), s)
-        cat = _cat_from_id(ParentId)
-        if not cat and ParentId.startswith(TV_ENT_PREFIX):
-            try:
-                cat = STANDARD_CATEGORIES[int(ParentId[len(TV_ENT_PREFIX):])]
-            except (ValueError, IndexError):
-                cat = None
-        if cat:
-            stmt = stmt.where(Work.primary_category == cat)
+        pid = (ParentId or "").strip()
+        if pid:
+            _works = _scoped_works_for_parent(s, pid)
+        else:
+            stmt = _mode_filter_stmt(
+                select(Work.work_id, Work.genres, Work.classification_state,
+                       Work.primary_category)
+                .where(Work.merged_into_work_id.is_(None)), s)
+            _dead_g = _active_tombstone_work_ids(s)
+            if _dead_g:
+                stmt = stmt.where(Work.work_id.not_in(_dead_g))
+            from types import SimpleNamespace as _NS
+            _works = [_NS(work_id=r[0], genres=r[1], classification_state=r[2],
+                          primary_category=r[3]) for r in s.execute(stmt).all()]
+        _amap = _av_meta_map(s, _works)
         g_counts: Dict[str, int] = {}
-        for g_list in s.scalars(stmt).all():
-            for g in g_list or []:
-                gs = str(g).strip()
-                if gs:
-                    g_counts[gs] = g_counts.get(gs, 0) + 1
+        for _w in _works:
+            for gs in _genre_names_of_work(_w, _amap.get(_w.work_id)):
+                g_counts[gs] = g_counts.get(gs, 0) + 1
+    # v3.5.25：/Genres 带图（ImageTags，取图端点按成员样本渲染
+    # 封面）、计数不含墓碑、与成员查询同口径
     items = [
-        {"Name": g, "ServerId": sid, "Id": _det_id("genre", g), "Type": "Genre", "ChildCount": cnt}
+        {"Name": g, "ServerId": sid, "Id": _det_id("genre", g), "Type": "Genre",
+         "ChildCount": cnt, "RecursiveItemCount": cnt,
+         "ImageTags": {"Primary": _det_id("genre", g)[:12]},
+         "PrimaryImageAspectRatio": 0.6666667}
         for g, cnt in sorted(g_counts.items(), key=lambda x: (-x[1], x[0]))
     ]
     return {"Items": items, "TotalRecordCount": len(items)}
@@ -3883,20 +5466,25 @@ def list_genres(ParentId: str = Query(default="")):
 def list_years(ParentId: str = Query(default="")):
     with Session() as s:
         sid = get_server_id(s)
-        stmt = _mode_filter_stmt(select(Work.year, func.count(Work.work_id)).where(
-            Work.merged_into_work_id.is_(None), Work.year.is_not(None)
-        ), s)
-        cat = _cat_from_id(ParentId)
-        if not cat and ParentId.startswith(TV_ENT_PREFIX):
-            try:
-                cat = STANDARD_CATEGORIES[int(ParentId[len(TV_ENT_PREFIX):])]
-            except (ValueError, IndexError):
-                cat = None
-        if cat:
-            stmt = stmt.where(Work.primary_category == cat)
-        rows = s.execute(stmt.group_by(Work.year).order_by(desc(Work.year))).all()
+        pid = (ParentId or "").strip()
+        if pid:
+            y_counts: Dict[int, int] = {}
+            for _w in _scoped_works_for_parent(s, pid):
+                if _w.year is not None:
+                    y_counts[int(_w.year)] = y_counts.get(int(_w.year), 0) + 1
+            rows = sorted(y_counts.items(), key=lambda x: -x[0])
+        else:
+            stmt = _mode_filter_stmt(select(Work.year, func.count(Work.work_id)).where(
+                Work.merged_into_work_id.is_(None), Work.year.is_not(None)
+            ), s)
+            _dead_y = _active_tombstone_work_ids(s)
+            if _dead_y:
+                stmt = stmt.where(Work.work_id.not_in(_dead_y))
+            rows = s.execute(stmt.group_by(Work.year).order_by(desc(Work.year))).all()
     items = [
-        {"Name": str(y), "ServerId": sid, "Id": _det_id("year", str(y)), "Type": "Year", "ChildCount": int(cnt)}
+        {"Name": str(y), "ServerId": sid, "Id": _det_id("year", str(y)), "Type": "Year",
+         "ChildCount": int(cnt), "RecursiveItemCount": int(cnt),
+         "ImageTags": {"Primary": _det_id("year", str(y))[:12]}}
         for y, cnt in rows
     ]
     return {"Items": items, "TotalRecordCount": len(items)}
@@ -3908,34 +5496,79 @@ def list_persons(
     SearchTerm: str = Query(default=""),
     IsFavorite: Optional[bool] = Query(default=None),
     Filters: str = Query(default=""),
+    PersonTypes: str = Query(default=""),
+    StartIndex: int = Query(default=0),
+    Limit: int = Query(default=0),
 ):
-    """返回已收藏演职员（同时兼容 Vidora 收藏页与按人物筛选作品）。"""
+    """人物全量分页（v3.5.25）：此前只回收藏人物（常规 3 vs 实际
+    约 3 万）。现按当前空间返回全部演职员（成员计数同口径、
+    不含墓碑），IsFavorite/Filters=IsFavorite 才只回收藏；
+    Limit=0 返回全部（上限 5000），TotalRecordCount 为全量。"""
     with Session() as s:
         sid = get_server_id(s)
         favs = _fav_persons(s)
-    q = SearchTerm.strip().lower()
-    items = []
-    for p in favs:
-        name = str(p.get("name") or "").strip()
-        if not name:
-            continue
-        if q and q not in name.lower():
-            continue
-        pid = str(p.get("person_id") or _det_id("person", name))
-        items.append(
-            {
-                "Name": name,
-                "ServerId": sid,
-                "Id": pid,
-                "Type": "Person",
-                "Role": str(p.get("role") or "演员"),
-                "Overview": str(p.get("note") or ""),
-                "PrimaryImageAspectRatio": 0.6666667,
-                "ImageTags": {"Primary": pid[:12]},
-                "UserData": {"IsFavorite": True, "PlaybackPositionTicks": 0, "PlayCount": 0, "Played": False, "Key": pid},
-            }
-        )
-    return {"Items": items, "TotalRecordCount": len(items), "StartIndex": 0}
+        fav_ids = {str(p.get("person_id") or _det_id("person", str(p.get("name") or ""))).lower()
+                   for p in favs if str(p.get("name") or "").strip()}
+        want_fav = IsFavorite is True or "isfavorite" in {
+            f.strip().lower() for f in (Filters or "").split(",") if f.strip()}
+        index = _person_index(s)
+        # 空间分类轻查询：人物在本空间的作品数（墓碑排除）
+        dead = _active_tombstone_work_ids(s)
+        mm = _effective_midnight_mode(s)
+        bucket_of: Dict[Any, List[str]] = {}
+        for wid, state, cat, review in s.execute(select(
+                Work.work_id, Work.classification_state,
+                Work.primary_category, Work.review_status).where(
+                Work.merged_into_work_id.is_(None))).all():
+            if wid not in dead:
+                bucket_of[wid] = _space_buckets(state, cat, review)
+        q = SearchTerm.strip().lower()
+        types = {t.strip().lower() for t in (PersonTypes or "").split(",") if t.strip()}
+        rows = []
+        for pid, ent in index.items():
+            cnt = sum(1 for wid in (ent.get("work_ids") or set())
+                      if mm in bucket_of.get(wid, ()))
+            is_fav = pid.lower() in fav_ids
+            if cnt <= 0 and not is_fav:
+                continue
+            if want_fav and not is_fav:
+                continue
+            if IsFavorite is False and is_fav:
+                continue
+            name = str(ent.get("name") or "").strip()
+            if not name or (q and q not in name.lower()):
+                continue
+            if types and str(ent.get("type") or "Actor").lower() not in types:
+                continue
+            rows.append((pid, ent, cnt, is_fav))
+        # 收藏人物不在索引时补入（与详情兜底同口径）
+        if want_fav:
+            have = {r[0].lower() for r in rows}
+            for p_ in favs:
+                name = str(p_.get("name") or "").strip()
+                pid = str(p_.get("person_id") or _det_id("person", name))
+                if name and pid.lower() not in have and (not q or q in name.lower()):
+                    rows.append((pid, {"name": name, "role": str(p_.get("role") or "演员"),
+                                       "type": "Actor"}, 0, True))
+        rows.sort(key=lambda r: (-r[2], str(r[1].get("name") or "")))
+        total = len(rows)
+        start = max(0, int(StartIndex or 0))
+        lim = int(Limit or 0)
+        page = rows[start:start + lim] if lim > 0 else rows[start:start + 5000]
+        items = [{
+            "Name": str(ent.get("name") or ""),
+            "ServerId": sid,
+            "Id": pid,
+            "Type": "Person",
+            "Role": str(ent.get("role") or "演员"),
+            "ChildCount": cnt,
+            "RecursiveItemCount": cnt,
+            "PrimaryImageAspectRatio": 0.6666667,
+            "ImageTags": {"Primary": _person_image_tag(pid)},
+            "UserData": {"IsFavorite": is_fav, "PlaybackPositionTicks": 0,
+                         "PlayCount": 0, "Played": False, "Key": pid},
+        } for pid, ent, cnt, is_fav in page]
+    return {"Items": items, "TotalRecordCount": total, "StartIndex": start}
 
 
 @router.get("/Persons/{person_name}", dependencies=[Depends(require_emby_auth)])
@@ -3949,6 +5582,75 @@ def get_person_by_name(person_name: str):
     raise HTTPException(status_code=404, detail="person not found")
 
 
+def _named_list(session, sid: str, typ: str, search_term: str = "",
+                start_index: int = 0, limit: int = 0, parent_id: str = ""):
+    """Studios/Tags 列表统一出口（v3.5.25 / C21）：计数按空间、不含墓碑、带图，
+    传 ParentId 时严格限定于该容器内作品（兼容 fine_*/top_*/av_grp_*/av_cat_*/col_*）。"""
+    q = (search_term or "").strip().lower()
+    pid = (parent_id or "").strip()
+    rows = []
+    if pid:
+        _works = _scoped_works_for_parent(session, pid)
+        _amap = _av_meta_map(session, _works)
+        counts: Dict[str, int] = {}
+        for _w in _works:
+            names = (
+                _studio_names_of_work(_w, _amap.get(_w.work_id))
+                if typ == "Studio"
+                else _tag_names_of_work(_w, _amap.get(_w.work_id))
+            )
+            for nm in names:
+                if q and q not in nm.lower():
+                    continue
+                counts[nm] = counts.get(nm, 0) + 1
+        prefix = "studio" if typ == "Studio" else "tag"
+        for nm, cnt in counts.items():
+            eid = _det_id(prefix, nm)
+            rows.append((eid, {"Name": nm, "Type": typ}, cnt))
+    else:
+        for eid, ent in _named_entity_map(session).items():
+            if ent.get("Type") != typ:
+                continue
+            cnt = _named_count(session, ent)
+            if cnt <= 0 or (q and q not in str(ent["Name"]).lower()):
+                continue
+            rows.append((eid, ent, cnt))
+    rows.sort(key=lambda r: (-r[2], str(r[1]["Name"])))
+    total = len(rows)
+    start = max(0, int(start_index or 0))
+    page = rows[start:start + limit] if limit and limit > 0 else rows[start:]
+    items = [{
+        "Name": ent["Name"], "ServerId": sid, "Id": eid, "Type": typ,
+        "ChildCount": cnt, "RecursiveItemCount": cnt,
+        "ImageTags": {"Primary": eid[:12]},
+        "PrimaryImageAspectRatio": 0.6666667,
+        "UserData": {"IsFavorite": False, "Played": False, "Key": eid},
+    } for eid, ent, cnt in page]
+    return {"Items": items, "TotalRecordCount": total, "StartIndex": start}
+
+
+@router.get("/Studios", dependencies=[Depends(require_emby_auth)])
+@router.get("/emby/Studios", dependencies=[Depends(require_emby_auth)])
+def list_studios(ParentId: str = Query(default=""),
+                 SearchTerm: str = Query(default=""),
+                 StartIndex: int = Query(default=0),
+                 Limit: int = Query(default=0)):
+    with Session() as s:
+        return _named_list(s, get_server_id(s), "Studio",
+                           SearchTerm, StartIndex, Limit, parent_id=ParentId)
+
+
+@router.get("/Tags", dependencies=[Depends(require_emby_auth)])
+@router.get("/emby/Tags", dependencies=[Depends(require_emby_auth)])
+def list_tags(ParentId: str = Query(default=""),
+              SearchTerm: str = Query(default=""),
+              StartIndex: int = Query(default=0),
+              Limit: int = Query(default=0)):
+    with Session() as s:
+        return _named_list(s, get_server_id(s), "Tag",
+                           SearchTerm, StartIndex, Limit, parent_id=ParentId)
+
+
 @router.get("/Items/Filters", dependencies=[Depends(require_emby_auth)])
 @router.get("/emby/Items/Filters", dependencies=[Depends(require_emby_auth)])
 @router.get("/Items/Filters2", dependencies=[Depends(require_emby_auth)])
@@ -3956,7 +5658,29 @@ def get_person_by_name(person_name: str):
 def items_filters(ParentId: str = Query(default="")):
     gs = [x["Name"] for x in list_genres(ParentId=ParentId)["Items"]]
     ys = [int(x["Name"]) for x in list_years(ParentId=ParentId)["Items"] if x["Name"].isdigit()]
-    return {"Genres": gs, "Tags": [], "OfficialRatings": [], "Years": ys}
+    # v3.5.25 / C21：Tags/OfficialRatings 遵循 ParentId 与空间+墓碑
+    with Session() as s:
+        pid = (ParentId or "").strip()
+        tags = [x["Name"] for x in _named_list(s, get_server_id(s), "Tag", parent_id=pid)["Items"]]
+        from collections import Counter as _Counter
+        if pid:
+            _works = _scoped_works_for_parent(s, pid)
+            ratings = [name for name, _c in _Counter(
+                str((w.meta_json or {}).get("official_rating") or "").strip()
+                for w in _works
+                if isinstance(w.meta_json, dict) and str(w.meta_json.get("official_rating") or "").strip()
+            ).most_common()]
+        else:
+            dead = _active_tombstone_work_ids(s)
+            stmt = _mode_filter_stmt(select(
+                Work.meta_json["official_rating"]).where(
+                Work.merged_into_work_id.is_(None)), s)
+            if dead:
+                stmt = stmt.where(Work.work_id.not_in(dead))
+            ratings = [name for name, _c in _Counter(
+                str(r[0]).strip() for r in s.execute(stmt).all()
+                if r[0] and str(r[0]).strip()).most_common()]
+    return {"Genres": gs, "Tags": tags, "OfficialRatings": ratings, "Years": ys}
 
 
 # ---------------- 4. 海报墙 / 分页列表 / 片单合集 / 筛选 ----------------
@@ -3970,8 +5694,13 @@ def _query_works(
     is_played: Optional[bool] = None,
     has_tmdb: Optional[bool] = None,
     genres_filter: str = "",
+    genre_ids: str = "",
+    studios_filter: str = "",
+    studio_ids: str = "",
     years_filter: str = "",
     person_ids: str = "",
+    tags_filter: str = "",
+    no_pin: bool = False,
     any_provider_id_equals: str = "",
     sort_by: str = "DateCreated",
     sort_order: str = "Descending",
@@ -3979,14 +5708,54 @@ def _query_works(
     limit: int = 50,
 ):
     dead = _active_tombstone_work_ids(session)
+    # v3.5.23 ParentId 白名单：未知非 UUID 父级恒空，不再返回全库
+    if parent_id and not _parse_uuid_hex(parent_id) and parent_id not in (
+            SUB_ROOT_ID, SUB_TODAY_ID, CAL_ROOT_ID, HISTORY_ID, FAV_ROOT_ID,
+            TRACK_ROOT_ID, MINE_ROOT_ID, RATING_ID, REWATCH_ID, PENDING_ID,
+            WATCHLIST_ID, WATCHING_ID, COL_ROOT_ID, TV_ENT_ROOT_ID) \
+            and not parent_id.startswith((
+                DYN_PREFIX, SUB_GROUP_PREFIX, CAL_DAY_PREFIX, MID_REGION_PREFIX,
+                MID_TIER_PREFIX, USER_SMART_PREFIX, TV_ENT_PREFIX,
+                FINE_VIEW_PREFIX, CN_MOVIE_SUB_PREFIX, FOR_MOVIE_SUB_PREFIX,
+                TOP_GROUP_PREFIX, TOP_REGION_PREFIX, AV_GRP_PREFIX,
+                AV_CAT_PREFIX, COL_PREFIX, SMART_COL_PREFIX, CAT_PREFIX)) \
+            and not _top_group_from_id(parent_id):
+        return [], 0
     # v2.5.9：成员已按来源标记/三档算好的父级不再叠加大类过滤，
     # 否则常规标记的午夜大类订阅、午夜收藏/评分/历史等会被二次误伤。
+    # v3.5.23：仅订阅（来源标记口径）/追看队列（手动加入例外）/待审核
+    # 保留成员自带口径；收藏/历史/评分/百看不厌/我的/动态项成员已按
+    # 生效空间算，查询再叠 _mode_filter_stmt 双保险，防成员源漏过滤串台
+    # v3.5.25 ParentId 语义：人物/Genre/Studio/Year/Tag 的 Id 作
+    # ParentId 可用（此前三空间 404 或返回全库）。det_id 是 32 位
+    # hex 会被当 UUID 解析，先与作品/实体对账再分流。
+    if parent_id and len(parent_id) == 32 and all(
+            c in "0123456789abcdef" for c in parent_id.lower()):
+        _wid_p = _parse_uuid_hex(parent_id)
+        if _wid_p and session.get(Work, _wid_p) is not None:
+            return [], 0  # 作品 ParentId 的季/集由上层端点处理
+        _ent_p = _named_entity_map(session).get(parent_id.lower())
+        if _ent_p:
+            if _named_count(session, _ent_p) <= 0:
+                return [], 0
+            if _ent_p["Type"] == "Genre":
+                genre_ids = (genre_ids + "," + parent_id).strip(",")
+            elif _ent_p["Type"] == "Studio":
+                studio_ids = (studio_ids + "," + parent_id).strip(",")
+            elif _ent_p["Type"] == "Tag":
+                tags_filter = (tags_filter + "," + _ent_p["Name"]).strip(",")
+            elif _ent_p["Type"] == "Year":
+                years_filter = (years_filter + "," + _ent_p["Name"]).strip(",")
+            parent_id = ""
+        elif parent_id.lower() in _person_index(session):
+            person_ids = (person_ids + "," + parent_id).strip(",")
+            parent_id = ""
+        else:
+            return [], 0  # 未知 UUID 父级恒空，不再返回全库
     _scoped_parent = parent_id in (
-        SUB_ROOT_ID, SUB_TODAY_ID, CAL_ROOT_ID, HISTORY_ID, FAV_ROOT_ID,
-        TRACK_ROOT_ID, MINE_ROOT_ID, RATING_ID, REWATCH_ID, PENDING_ID,
-        WATCHLIST_ID, WATCHING_ID,
-    ) or parent_id.startswith((SUB_GROUP_PREFIX, CAL_DAY_PREFIX)) \
-        or parent_id in (f"{DYN_PREFIX}favorites", f"{DYN_PREFIX}rewatch")
+        SUB_ROOT_ID, SUB_TODAY_ID, CAL_ROOT_ID,
+        TRACK_ROOT_ID, PENDING_ID, WATCHLIST_ID, WATCHING_ID,
+    ) or parent_id.startswith((SUB_GROUP_PREFIX, CAL_DAY_PREFIX))
     _base_stmt = select(Work).where(Work.merged_into_work_id.is_(None))
     stmt = _base_stmt if _scoped_parent else _mode_filter_stmt(_base_stmt, session)
     if dead:
@@ -4064,18 +5833,61 @@ def _query_works(
             wanted_mt.add("movie")
         if "series" in types:
             wanted_mt.add("tv")
-        if wanted_mt and len(wanted_mt) < 2:
-            stmt = stmt.where(Work.media_type.in_(wanted_mt))
+        if wanted_mt == {"movie"}:
+            stmt = stmt.where(_player_movie_cond())  # AV 里番算电影
+        elif wanted_mt == {"tv"}:
+            stmt = stmt.where(_player_series_cond())
         elif not wanted_mt and "episode" in types:
             return [], 0
 
-    if search_term:
-        q = f"%{search_term.strip()}%"
-        stmt = stmt.where(or_(Work.canonical_title.ilike(q), Work.original_title.ilike(q), Work.tmdb_id == search_term.strip()))
+    _search_q = search_term.strip()
+    if _search_q:
+        # v3.5.25 搜索扩围：标题/原名/别名(sort_title)/TMDB/IMDb/
+        # 豆瓣 + 演员/类型/片商（JSONB 文本）+ AV 番号/片商/系列/
+        # 女优/标签。通配符转义（%/_ 不再返回全库），精确优先排序
+        # 在下方 order_by。别名无独立数据源，以原名+sort_title 覆盖。
+        from sqlalchemy import String as _Str, cast as _cast
+        _esc = (_search_q.replace("\\", "\\\\")
+                .replace("%", "\\%").replace("_", "\\_"))
+        q = f"%{_esc}%"
+        try:
+            from ..models.schema import AvWorkMeta as _AvM
+            stmt = stmt.outerjoin(_AvM, _AvM.work_id == Work.work_id)
+            _av_conds = [
+                _AvM.canonical_code.ilike(q, escape="\\"),
+                _AvM.studio.ilike(q, escape="\\"),
+                _AvM.series_name.ilike(q, escape="\\"),
+                _cast(_AvM.actresses, _Str).ilike(q, escape="\\"),
+                _cast(_AvM.av_tags, _Str).ilike(q, escape="\\"),
+                _AvM.primary_av_category.ilike(q, escape="\\"),
+            ]
+        except Exception:
+            _av_conds = []
+        stmt = stmt.where(or_(
+            Work.canonical_title.ilike(q, escape="\\"),
+            Work.original_title.ilike(q, escape="\\"),
+            Work.sort_title.ilike(q, escape="\\"),
+            Work.tmdb_id == _search_q,
+            Work.imdb_id == _search_q,
+            Work.douban_id == _search_q,
+            _cast(Work.genres, _Str).ilike(q, escape="\\"),
+            _cast(Work.meta_json["people"], _Str).ilike(q, escape="\\"),
+            _cast(Work.meta_json["av_people"], _Str).ilike(q, escape="\\"),
+            _cast(Work.meta_json["studios"], _Str).ilike(q, escape="\\"),
+            *_av_conds,
+        ))
 
     if _users.is_admin():
         if is_favorite is True:
-            stmt = stmt.where(Work.is_favorite.is_(True))
+            # v3.5.26 收藏口径统一：Filters=IsFavorite 与影视
+            # 收藏库同为真收藏 loved（want 只进待观看，DTO 红心
+            # 仍 want+loved 都亮，点收藏不灭灯）
+            stmt = stmt.where(Work.is_favorite.is_(True), or_(
+                Work.meta_json["favorite_intent"].astext.is_(None),
+                Work.meta_json["favorite_intent"].astext != "want"))
+        elif is_favorite is False:
+            stmt = stmt.where(or_(Work.is_favorite.is_(False),
+                                  Work.meta_json["favorite_intent"].astext == "want"))
         if is_played is True:
             stmt = stmt.where(Work.is_played.is_(True))
         elif is_played is False:
@@ -4086,15 +5898,80 @@ def _query_works(
         _uid = _users.current_user_id()
         if is_favorite is True:
             stmt = stmt.where(Work.work_id.in_(select(UserWorkState.work_id).where(
-                UserWorkState.user_id == _uid, UserWorkState.is_favorite.is_(True))))
+                UserWorkState.user_id == _uid, UserWorkState.is_favorite.is_(True),
+                UserWorkState.favorite_intent != "want")))
+        elif is_favorite is False:
+            stmt = stmt.where(Work.work_id.not_in(select(UserWorkState.work_id).where(
+                UserWorkState.user_id == _uid, UserWorkState.is_favorite.is_(True),
+                UserWorkState.favorite_intent != "want")))
         if is_played is True:
             stmt = stmt.where(Work.work_id.in_(select(UserWorkState.work_id).where(
                 UserWorkState.user_id == _uid, UserWorkState.is_played.is_(True))))
         elif is_played is False:
             stmt = stmt.where(Work.work_id.not_in(select(UserWorkState.work_id).where(
                 UserWorkState.user_id == _uid, UserWorkState.is_played.is_(True))))
-    if has_tmdb is True:
+    # v3.5.44 首页大海报（哥哥定）：HasTmdbId=true 即 Vidora 首页
+    # 推荐候选请求，三空间统一口径——排除待审核（此前午夜
+    # pending 会混进午夜大海报，常规/AV 已排除、午夜漏了），
+    # 排序优先百看不厌、其次最新入库（见下方 order_by 分档）。
+    _hero = has_tmdb is True
+    if _hero:
+        stmt = stmt.where(Work.review_status != "pending")
+    if has_tmdb is True and _effective_midnight_mode(session) != "av_only":
+        # v3.5.27 首页大海报：Vidora 首页推荐带 HasTmdbId=true 拉
+        # Primary/Backdrop/Logo。AV 作品无 TMDB（元数据以番号/
+        # Javdb/Dmm/Fc2 为准），AV 空间若按 TMDB 过滤恒为 0 条、
+        # 大海报整块不显示；AV 空间不套此过滤，常规/午夜保持原口径。
         stmt = stmt.where(Work.tmdb_id != "")
+    elif has_tmdb is True:
+        # v3.5.49 AV 首页大海报严格纯净口径：
+        # 1) 排除 0 字节空壳与误刮 TMDB 的假电影（只认 tmdb_id == "" 且有实体的 AV）；
+        # 2) 仅从真人可播主体分类与有真实番号作品中筛选，排除 2D 里番 / 3D 动漫 / 私拍合集 / 待复核。
+        from ..models.schema import AvWorkMeta as _AvHeroM
+
+        _hero_av_wids = (
+            select(_AvHeroM.work_id)
+            .where(
+                _AvHeroM.is_playable.is_(True),
+                _AvHeroM.canonical_code != "",
+                ~_AvHeroM.canonical_code.like("EPISODIC:%"),
+                ~_AvHeroM.primary_av_category.in_(
+                    ("2D 里番", "3D 动漫", "私拍合集", "AV院线三级", "AV未分类（待复核）")
+                ),
+            )
+        )
+        _real_rv_wids = select(ResourceVersion.work_id).where(
+            ResourceVersion.size_bytes > 0,
+            ResourceVersion.availability == "current",
+        )
+        stmt = stmt.where(
+            Work.tmdb_id == "",
+            Work.rating.is_not(None),
+            Work.overview != "",
+            Work.year.is_not(None),
+            Work.work_id.in_(_hero_av_wids),
+            Work.work_id.in_(_real_rv_wids),
+        )  # 背景图由海报文件生成 BackdropImageTags，不靠 backdrop_path（AV 存量恒空）
+    elif _effective_midnight_mode(session) == "av_only" and no_pin and (not parent_id or bool(_av_grp(parent_id))):
+        # v3.5.49 / C14 AV 首页 Latest（含 av_grp_xxx）纯净门禁：排除待审核、误挂 TMDB 与 0 字节目录空壳
+        from ..models.schema import AvWorkMeta as _AvLatestM
+
+        stmt = stmt.where(
+            Work.review_status != "pending",
+            Work.tmdb_id == "",
+            Work.work_id.in_(select(ResourceVersion.work_id).where(
+                ResourceVersion.size_bytes > 0,
+                ResourceVersion.availability == "current",
+            )),
+            Work.work_id.in_(
+                select(_AvLatestM.work_id).where(
+                    _AvLatestM.is_playable.is_(True),
+                    ~_AvLatestM.primary_av_category.in_(
+                        ("2D 里番", "3D 动漫", "私拍合集", "AV未分类（待复核）")
+                    ),
+                )
+            ),
+        )
     if years_filter:
         ys = [int(y.strip()) for y in years_filter.split(",") if y.strip().isdigit()]
         if ys:
@@ -4115,16 +5992,121 @@ def _query_works(
         else:
             return [], 0
 
+    # v3.5.26 Genre/Studio/Tag/Person 筛选下推 SQL（此前内存
+    # 全表过滤 0.5-2.1s）：PG 用 JSONB contains/正则，人物用
+    # 索引 work_ids；非 PG（sqlite 测试）回退下方内存过滤。
+    _sql_filtered = False
+    _is_pg = False
+    try:
+        _is_pg = session.bind is not None and session.bind.dialect.name == "postgresql"
+    except Exception:
+        _is_pg = False
+    if person_ids.strip():
+        _want_pids = {x.strip().lower() for x in person_ids.split(",") if x.strip()}
+        _pidx = _person_index(session)
+        _pwids = set()
+        for _pid in _want_pids:
+            _pwids |= set((_pidx.get(_pid) or {}).get("work_ids") or set())
+        stmt = stmt.where(Work.work_id.in_(_pwids)) if _pwids else stmt.where(Work.work_id.is_(None))
+        person_ids = ""
+    if _is_pg and (genres_filter.strip() or genre_ids.strip()
+                   or studios_filter.strip() or studio_ids.strip()
+                   or tags_filter.strip()):
+        from sqlalchemy import String as _Str2, cast as _cast3
+        from sqlalchemy.orm import aliased as _aliased
+        from ..models.schema import AvWorkMeta as _AvF
+        _avf = _aliased(_AvF)
+        stmt = stmt.outerjoin(_avf, _avf.work_id == Work.work_id)
+        _named_all = _named_entity_map(session)
+        _canon = {}
+        for _ent in _named_all.values():
+            _canon.setdefault(str(_ent.get("Name") or "").lower(),
+                              str(_ent.get("Name") or ""))
+        def _want_names(raw_filter: str, raw_ids: str, typ: str):
+            names = []
+            for x in raw_filter.replace("|", ",").split(","):
+                x = x.strip()
+                if x:
+                    names.append(_canon.get(x.lower(), x))
+            for i in raw_ids.split(","):
+                ent = _named_all.get(i.strip().lower())
+                if ent and ent.get("Type") == typ:
+                    names.append(str(ent["Name"]))
+            return list(dict.fromkeys(names))
+        if genres_filter.strip() or genre_ids.strip():
+            _conds = []
+            for _nm in _want_names(genres_filter, genre_ids, "Genre"):
+                _conds += [Work.genres.contains([_nm]),
+                           func.lower(_avf.primary_av_category) == _nm.lower(),
+                           _avf.version_categories.contains([_nm]),
+                           _avf.av_tags.contains([_nm])]
+            stmt = stmt.where(or_(*_conds)) if _conds else stmt.where(Work.work_id.is_(None))
+            genres_filter = genre_ids = ""
+        if studios_filter.strip() or studio_ids.strip():
+            _conds = []
+            for _nm in _want_names(studios_filter, studio_ids, "Studio"):
+                _esc_nm = re.escape(_nm)
+                _conds += [
+                    _cast3(Work.meta_json["studios"], _Str2).op("~*")(
+                        r'"Name"\s*:\s*"' + _esc_nm
+                        + r'([,\s]+(Inc|LLC|Ltd|Co)\.?)?"'),
+                    func.lower(_avf.studio) == _nm.lower(),
+                ]
+            stmt = stmt.where(or_(*_conds)) if _conds else stmt.where(Work.work_id.is_(None))
+            studios_filter = studio_ids = ""
+        if tags_filter.strip():
+            _conds = []
+            for _nm in _want_names(tags_filter, "", "Tag"):
+                _conds += [Work.intake_tags.contains([_nm]),
+                           Work.personal_tags.contains([_nm]),
+                           _avf.av_tags.contains([_nm])]
+                if _nm == "中文字幕":
+                    _conds.append(_avf.has_zh_sub.is_(True))
+            stmt = stmt.where(or_(*_conds)) if _conds else stmt.where(Work.work_id.is_(None))
+            tags_filter = ""
+        _sql_filtered = True
+
     first_sort = (sort_by or "DateCreated").split(",")[0].strip().lower()
     is_asc = (sort_order or "").lower().startswith("asc")
     order_fn = asc if is_asc else desc
-    pin_cols = (desc(Work.is_pinned), desc(Work.pinned_at).nullslast()) if parent_id else ()
+    # v3.5.25：Latest(no_pin) 与搜索不套置顶（教父不再劫持最新/
+    # 搜索首位），置顶只在库内浏览生效（哥哥定特殊要求保留）。
+    # v3.5.44 大海报候选不套置顶：百看不厌第一档，置顶只在
+    # 库内浏览生效（av_grp 首页行附电影同走 has_tmdb 口径）。
+    pin_cols = (desc(Work.is_pinned), desc(Work.pinned_at).nullslast()) \
+        if parent_id and not no_pin and not _search_q and not _hero else ()
+    # v3.5.44 大海报分档：0=百看不厌（与百看不厌入口同口径，
+    # 空间已由 _mode_filter_stmt 隔离），1=其余；档内按最新
+    # 入库排。只在首页候选的入库类排序下生效，播放器明确选
+    # 名称/评分等排序时仍严格按所选排（v2.4.42），搜索相关性
+    # 也不被大海报分档劫持。
+    _hero_tier = (case((_rewatch_base_cond(), 0), else_=1),) \
+        if _hero and not _search_q and first_sort in (
+            "datelastcontentadded", "datecreated", "default", "") else ()
     # v2.4.42 哥哥定：除置顶等特殊要求外，严格按播放器所选筛选排序。
     # 旧版午夜「创建时间」被劫持成评分/频次序、新补录的片埋后面，已去掉；
     # 评分中心/百看不厌殿堂榜只在没明确选排序（空/default）时作默认序。
-    if parent_id == RATING_ID and first_sort in ("", "default"):
+    if _search_q:
+        # 精确优先：完全匹配标题/原名/TMDB > 标题前缀 > 标题包含 >
+        # 演员/类型/片商/番号等其他字段命中；同档评分/最近入库
+        _ql = _search_q.lower()
+        _esc2 = (_ql.replace("\\", "\\\\")
+                 .replace("%", "\\%").replace("_", "\\_"))
+        _relevance = case(
+            (or_(func.lower(Work.canonical_title) == _ql,
+                 func.lower(Work.original_title) == _ql,
+                 Work.tmdb_id == _search_q), 0),
+            (func.lower(Work.canonical_title).like(
+                f"{_esc2}%", escape="\\"), 1),
+            (func.lower(Work.canonical_title).like(
+                f"%{_esc2}%", escape="\\"), 2),
+            else_=3)
+        stmt = stmt.order_by(_relevance, desc(Work.rating).nullslast(),
+                             desc(Work.last_seen_at).nullslast(), asc(Work.work_id))
+    elif parent_id == RATING_ID and first_sort in ("", "default"):
         stmt = stmt.order_by(*pin_cols, desc(Work.personal_rating).nullslast(),
-                             desc(Work.rewatch_count), desc(Work.rating).nullslast())
+                             desc(Work.rewatch_count), desc(Work.rating).nullslast(),
+                             asc(Work.work_id))
     elif (parent_id == REWATCH_ID or parent_id.startswith(SMART_COL_PREFIX)) and first_sort in ("", "default"):
         # 百看不厌默认按置顶 -> 殿堂榜排序（我的评分 -> 观看频次 -> TMDB 评分）
         stmt = stmt.order_by(
@@ -4132,22 +6114,71 @@ def _query_works(
             desc(Work.personal_rating).nullslast(),
             desc(Work.rewatch_count),
             desc(Work.rating).nullslast(),
-            desc(Work.last_seen_at),
+            desc(Work.last_seen_at).nullslast(),
+            asc(Work.work_id),
         )
     elif first_sort in ("sortname", "name"):
-        stmt = stmt.order_by(*pin_cols, order_fn(Work.sort_title), order_fn(Work.canonical_title))
+        stmt = stmt.order_by(*pin_cols, order_fn(Work.sort_title).nullslast(),
+                             order_fn(Work.canonical_title).nullslast(), asc(Work.work_id))
     elif first_sort in ("productionyear", "premieredate"):
-        stmt = stmt.order_by(*pin_cols, order_fn(Work.year), desc(Work.last_seen_at))
+        # v3.5.26 null 年份/评分不排最前（降序 PG 默认 NULLS
+        # FIRST，此前无年份片霸占年份降序首页）；work_id 做
+        # 分页 tiebreaker 防跨页重复/漏项
+        stmt = stmt.order_by(*pin_cols, order_fn(Work.year).nullslast(),
+                             desc(Work.last_seen_at).nullslast(), asc(Work.work_id))
     elif first_sort in ("communityrating", "criticrating"):
-        stmt = stmt.order_by(*pin_cols, order_fn(Work.rating), desc(Work.last_seen_at))
+        stmt = stmt.order_by(*pin_cols, order_fn(Work.rating).nullslast(),
+                             desc(Work.last_seen_at).nullslast(), asc(Work.work_id))
     elif first_sort == "playcount":
-        stmt = stmt.order_by(*pin_cols, order_fn(Work.rewatch_count), desc(Work.is_played), desc(Work.last_played_at), desc(Work.last_seen_at))
+        stmt = stmt.order_by(*pin_cols, order_fn(Work.rewatch_count), desc(Work.is_played),
+                             desc(Work.last_played_at).nullslast(),
+                             desc(Work.last_seen_at).nullslast(), asc(Work.work_id))
     elif first_sort == "datelastcontentadded":
-        # 最新一集添加日期：按最近浮顶（last_seen）排，与创建时间分开
-        stmt = stmt.order_by(*pin_cols, order_fn(Work.last_seen_at), order_fn(Work.created_at))
+        # v3.5.25 DateLastContentAdded 真口径：作品入库与最新一集
+        # 入库取大者，新集浮顶（此前按 last_seen 同步扫描时间排，
+        # 剧按建档日、午夜乱序）。meta.date_created 与显示
+        # DateCreated 同源参与取大。
+        _ep_max = (select(Episode.work_id.label("wid"),
+                          func.max(Episode.first_seen_at).label("mx"))
+                   .group_by(Episode.work_id).subquery())
+        stmt = stmt.outerjoin(_ep_max, _ep_max.c.wid == Work.work_id)
+        _content_at = case(
+            (_ep_max.c.mx > Work.first_seen_at, _ep_max.c.mx),
+            else_=Work.first_seen_at)
+        try:
+            if session.bind is not None and \
+                    session.bind.dialect.name == "postgresql":
+                from sqlalchemy import DateTime as _DT, cast as _cast2
+                _meta_dc = case(
+                    (Work.meta_json["date_created"].astext.op("~")(
+                        r"^\d{4}-\d{2}-\d{2}T"),
+                     _cast2(func.substring(
+                         Work.meta_json["date_created"].astext, 1, 19), _DT)),
+                    else_=None)
+                _content_at = func.greatest(
+                    _content_at, func.coalesce(_meta_dc, _content_at))
+        except Exception:
+            pass
+        stmt = stmt.order_by(*pin_cols, *_hero_tier,
+                             order_fn(_content_at).nullslast(),
+                             order_fn(Work.created_at).nullslast(), asc(Work.work_id))
+    elif first_sort == "random" and _is_pg:
+        # v3.5.26 Random 稳定种子：同日同父级同用户种子固定，
+        # 分页不重洗不重复；次日换种子。置顶仍在前。
+        _seed = hashlib.md5(
+            f"{parent_id}|{_users.user_cache_prefix()}|"
+            f"{datetime.now(timezone.utc).strftime('%Y-%m-%d')}".encode()
+        ).hexdigest()
+        from sqlalchemy import String as _Str3, cast as _cast4
+        stmt = stmt.order_by(
+            *pin_cols,
+            func.md5(_cast4(Work.work_id, _Str3) + _seed),
+            asc(Work.work_id))
     else:
         # 创建时间（及未知键）：纯按入库时间排，不再混 last_seen
-        stmt = stmt.order_by(*pin_cols, order_fn(Work.created_at))
+        stmt = stmt.order_by(*pin_cols, *_hero_tier,
+                             order_fn(Work.created_at).nullslast(),
+                             asc(Work.work_id))
 
     # 内存后置过滤（JSONB 中的 Genres / People / SmartScene，或按片单内序排序）
     # 内序只保留结构型特殊序：播出日历（下一集播出日，哥哥定）、自定义片单手动序、
@@ -4162,41 +6193,79 @@ def _query_works(
     ))
     use_col_order = bool(col_rank_map and _structural_col
                          and first_sort in ("datecreated", "datelastcontentadded", "default", ""))
-    need_mem_filter = bool(genres_filter.strip() or person_ids.strip() or first_sort == "random" or smart_scene_tag or use_col_order)
+    need_mem_filter = bool(genres_filter.strip() or genre_ids.strip()
+                           or studios_filter.strip() or studio_ids.strip()
+                           or person_ids.strip() or tags_filter.strip()
+                           or (first_sort == "random" and not _is_pg)
+                           or smart_scene_tag or use_col_order)
     if need_mem_filter:
         all_rows = _users.personalize_works(session, list(session.scalars(stmt).all()))
         if smart_scene_tag:
             all_rows = [w for w in all_rows if smart_scene_tag in (w.personal_tags or [])]
-        if genres_filter.strip():
-            want_g = {g.strip().lower() for g in genres_filter.replace("|", ",").split(",") if g.strip()}
-            all_rows = [w for w in all_rows if want_g & {str(x).lower() for x in (w.genres or [])}]
+        if genres_filter.strip() or genre_ids.strip() or studios_filter.strip() or studio_ids.strip():
+            # 分类/片商成员统一口径（v3.5.18）：此前只查 works.genres，
+            # AV 分类在 av_work_meta，详情点「有码」进去 0 部；
+            # GenreIds/StudioIds 参数此前未接，同类一并补。
+            _amap_g = _av_meta_map(session, all_rows)
+            _named = _named_entity_map(session) if (genre_ids.strip() or studio_ids.strip()) else {}
+            def _resolve(ids: str, typ: str) -> set:
+                names = set()
+                for i in ids.split(","):
+                    ent = _named.get(i.strip().lower())
+                    if ent and ent.get("Type") == typ:
+                        names.add(str(ent["Name"]).lower())
+                return names
+            if genres_filter.strip() or genre_ids.strip():
+                want_g = {g.strip().lower() for g in genres_filter.replace("|", ",").split(",") if g.strip()}
+                want_g |= _resolve(genre_ids, "Genre")
+                all_rows = [w for w in all_rows
+                            if want_g & {x.lower() for x in _genre_names_of_work(w, _amap_g.get(w.work_id))}]
+            if studios_filter.strip() or studio_ids.strip():
+                want_s = {g.strip().lower() for g in studios_filter.replace("|", ",").split(",") if g.strip()}
+                want_s |= _resolve(studio_ids, "Studio")
+                all_rows = [w for w in all_rows
+                            if want_s & {x.lower() for x in _studio_names_of_work(w, _amap_g.get(w.work_id))}]
+        if tags_filter.strip():
+            want_t = {t.strip().lower() for t in
+                      tags_filter.replace("|", ",").split(",") if t.strip()}
+            _amap_t = _av_meta_map(session, all_rows)
+            all_rows = [w for w in all_rows
+                        if want_t & {x.lower() for x in
+                                     _tag_names_of_work(w, _amap_t.get(w.work_id))}]
         if person_ids.strip():
+            # 人物作品统一口径（v3.5.17）：people+av_people+actresses/
+            # creator。此前只查 people，AV 女优 PersonIds 返回 0 部
+            # （实测收藏 7 位应有 11-57 部、people 命中全 0）。
             want_p = {p.strip().lower() for p in person_ids.split(",") if p.strip()}
+            _amap = _av_meta_map(session, all_rows)
             matched = []
             for w in all_rows:
-                ppl = (w.meta_json or {}).get("people") or []
-                pids_set = {_det_id("person", str(p.get("Name"))).lower() for p in ppl if isinstance(p, dict) and p.get("Name")}
+                pids_set = {_det_id("person", nm).lower()
+                            for nm in _person_names_of_work(w, _amap.get(w.work_id))}
                 if want_p & pids_set:
                     matched.append(w)
             all_rows = matched
         if use_col_order:
-            all_rows.sort(key=lambda w: col_rank_map.get(w.work_id, 999999), reverse=not is_asc and first_sort == "datecreated" and False)
+            all_rows.sort(key=lambda w: (col_rank_map.get(w.work_id, 999999), str(w.work_id)))
         if first_sort == "random":
-            # 随机也保留置顶在前（哥哥定：置顶是特殊要求）
+            # sqlite 回退同样稳定种子（同日同父级不重洗）
+            _rng = random.Random(hashlib.md5(
+                f"{parent_id}|{datetime.now(timezone.utc).strftime('%Y-%m-%d')}".encode()
+            ).hexdigest())
             if parent_id:
                 _pinned = [w for w in all_rows if w.is_pinned]
                 _rest = [w for w in all_rows if not w.is_pinned]
-                random.shuffle(_rest)
+                _rng.shuffle(_rest)
                 all_rows = _pinned + _rest
             else:
-                random.shuffle(all_rows)
+                _rng.shuffle(all_rows)
         total = len(all_rows)
-        safe_limit = max(0, min(limit, 200))
+        safe_limit = max(0, min(limit, 1000))  # v3.5.26 不再硬截 200，合理上限 1000
         page = all_rows[max(0, start_index) : max(0, start_index) + safe_limit]
         return _users.personalize_works(session, page), total
 
     total = session.scalar(select(func.count()).select_from(stmt.subquery())) or 0
-    safe_limit = max(0, min(limit, 200))
+    safe_limit = max(0, min(limit, 1000))  # v3.5.26 不再硬截 200，合理上限 1000
     rows = session.scalars(stmt.offset(max(0, start_index)).limit(safe_limit)).all() if safe_limit > 0 else []
     return _users.personalize_works(session, list(rows)), int(total)
 
@@ -4214,8 +6283,13 @@ def list_items(
     SearchTerm: str = Query(default=""),
     Filters: str = Query(default=""),
     Genres: str = Query(default=""),
+    GenreIds: str = Query(default=""),
+    Studios: str = Query(default=""),
+    StudioIds: str = Query(default=""),
     Years: str = Query(default=""),
     PersonIds: str = Query(default=""),
+    ArtistIds: str = Query(default=""),
+    Person: str = Query(default=""),
     IsFavorite: Optional[bool] = Query(default=None),
     IsPlayed: Optional[bool] = Query(default=None),
     HasTmdbId: Optional[bool] = Query(default=None),
@@ -4223,6 +6297,8 @@ def list_items(
     SortOrder: str = Query(default="Descending"),
     StartIndex: int = Query(default=0),
     Limit: int = Query(default=50),
+    Fields: str = Query(default=""),
+    Tags: str = Query(default=""),
 ):
     # 0. 精确按 Ids 批量查询（Vidora 详情页/点收藏已看后立即拉取最新 UserData & MediaSources）
     if Ids.strip():
@@ -4249,22 +6325,30 @@ def list_items(
                                 except Exception:
                                     ms = None
                                 ms = ms or _local_media_sources(s, w, ep)
-                            out_items.append(_episode_dto(w, ep, sid, include_virtual_ms=vms, media_sources=ms))
+                            _pw = _users.personalize_works(s, [w])[0]
+                            _pep = _users.personalize_episodes(s, [ep])[0]
+                            out_items.append(_episode_dto(_pw, _pep, sid, include_virtual_ms=vms, media_sources=ms, session=s))
                 else:
                     wid = _parse_uuid_hex(raw_id)
                     w = s.get(Work, wid) if wid else None
+                    if not w:
+                        _od = _outside_detail_dto(s, raw_id, sid)
+                        if _od:
+                            out_items.append(_od)
                     if w and _mode_allows_work(w, s):
-                        unp = _unplayed_counts_map(s, [w.work_id]).get(w.work_id) if w.media_type == "tv" else None
+                        unp = _unplayed_counts_map(s, [w.work_id]).get(w.work_id) if _player_is_series(w) else None
                         ms = None
-                        if resolve_ids and w.media_type == "movie":
+                        if resolve_ids and _player_is_movie(w):
                             try:
                                 resolved = resolve_streams_for_work(s, w, episode=None, on_demand=True).get("streams") or []
-                                ms = build_emby_media_sources(raw_id, resolved, limit=5) if resolved else None
+                                _lim_ms = 8 if is_av_visible(w) else 5
+                                ms = build_emby_media_sources(raw_id, resolved, limit=_lim_ms) if resolved else None
                             except Exception:
                                 ms = None
                             ms = ms or _local_media_sources(s, w)
-                        out_items.append(_work_dto(w, sid, include_virtual_ms=vms, unplayed_count=unp, media_sources=ms))
-        return {"Items": out_items, "TotalRecordCount": len(out_items), "StartIndex": 0}
+                        _pw = _users.personalize_works(s, [w])[0]
+                        out_items.append(_enrich_detail_dto(s, _pw, _work_dto(_pw, sid, include_virtual_ms=vms, unplayed_count=unp, media_sources=ms, session=s)))
+        return {"Items": _apply_fields(out_items, Fields), "TotalRecordCount": len(out_items), "StartIndex": 0}
 
     # 0.5 合集库子片单：播出日历 / 我的片单 / 电视剧与娱乐 固定合集；
     # 午夜剧场 / 订阅中心 / 外语电影 / 华语电影 按用户 display_modes 动态决定「片单合集」或「平铺大类」
@@ -4303,10 +6387,46 @@ def list_items(
     if _root_id and _strict_mode() == "living_room" and _root_id == _cat_id("午夜剧场"):
         return {"Items": [], "TotalRecordCount": 0, "StartIndex": 0}
     if _av_grp(ParentId):
+        # v3.5.23：常规/午夜直达 av_grp 不返回 AV 子片单计数
+        with Session() as _s_av_gate:
+            if _effective_midnight_mode(_s_av_gate) != "av_only":
+                return {"Items": [], "TotalRecordCount": 0, "StartIndex": 0}
         with Session() as s:
             _dm_av = (get_emby_views_settings(s, mode="av_only").get("display_modes") or {})
             if _dm_av.get(_av_grp(ParentId)[0], "boxsets") == "boxsets":
                 items = _av_group_boxsets(s, get_server_id(s), ParentId)
+                # v3.5.40 首页行大海报兜底：Vidora 首页行请求
+                # （Limit<=20 + IncludeItemTypes 含 BoxSet/Movie +
+                # SortBy=DateLastContentAdded）此前恒只回分类
+                # BoxSet，行内无电影，HasTmdbId 又回空时大海报
+                # 候选池为空（实体 AV 服媒体库行直接回电影）。
+                # 首页行在分类卡后附本组最新字段齐全电影，
+                # 分类卡顺序/钻取不变；进库浏览（Limit>20 或
+                # 不含 BoxSet）仍只回分类，不污染定稿结构。
+                _inc_set = {x.strip().lower() for x in IncludeItemTypes.split(",") if x.strip()}
+                if (Limit <= 20 and "boxset" in _inc_set and "movie" in _inc_set
+                        and "datelastcontentadded" in (SortBy or "").lower()):
+                    _room = max(0, Limit - len(items))
+                    if _room > 0:
+                        # has_tmdb=True 在 AV 空间即首页候选口径
+                        # （字段齐全真 AV，见 _query_works），
+                        # 过滤下推 SQL，不必拉 200 部内存筛。
+                        _rows, _total = _query_works(
+                            s, parent_id=ParentId,
+                            include_types="Movie,Series",
+                            has_tmdb=True,
+                            sort_by="DateLastContentAdded",
+                            sort_order="Descending",
+                            start_index=0, limit=_room)
+                        _pick = _rows
+                        if _pick:
+                            _sid = get_server_id(s)
+                            _vms = get_virtual_media_source_enabled(s)
+                            _dtos = _enrich_works_dtos(
+                                s, _pick,
+                                [_work_dto(w, _sid, include_virtual_ms=_vms)
+                                 for w in _pick])
+                            items = items + _apply_fields(_dtos, Fields)
                 return {"Items": items, "TotalRecordCount": len(items), "StartIndex": 0}
     if _root_id:
         with Session() as s:
@@ -4338,6 +6458,80 @@ def list_items(
         )) and _parse_uuid_hex(ParentId):
             return show_seasons(ParentId)
 
+    # v3.5.26 IncludeItemTypes=Episode 有结果（此前恒 0）：
+    # 纯 Episode 请求走单集查询（空间/墓碑/搜索/已看过滤、
+    # 分页 Total 真实）；与 Movie/Series 混合时仍以作品为主
+    # （播放器混合请求极少，单集可经 ParentId 季集端点取）。
+    _inc_types = {x.strip().lower() for x in IncludeItemTypes.split(",") if x.strip()}
+    if "episode" in _inc_types and not (_inc_types & {"movie", "series"}):
+        with Session() as s:
+            sid = get_server_id(s)
+            vms = get_virtual_media_source_enabled(s)
+            dead = _active_tombstone_work_ids(s)
+            stmt = (select(Episode, Work)
+                    .join(Work, Work.work_id == Episode.work_id)
+                    .where(Work.merged_into_work_id.is_(None),
+                           ~_av_work_cond()))
+            stmt = _mode_filter_stmt(stmt, s)
+            if dead:
+                stmt = stmt.where(Work.work_id.not_in(dead))
+            if ParentId:
+                _pwids = _parent_work_ids(s, dead, ParentId)
+                if _pwids is not None:
+                    if not _pwids:
+                        return {"Items": [], "TotalRecordCount": 0,
+                                "StartIndex": StartIndex}
+                    stmt = stmt.where(Work.work_id.in_(_pwids))
+                elif _parse_uuid_hex(ParentId):
+                    stmt = stmt.where(Work.work_id == _parse_uuid_hex(ParentId))
+            if SearchTerm.strip():
+                _esc_e = (SearchTerm.strip().replace("\\", "\\\\")
+                          .replace("%", "\\%").replace("_", "\\_"))
+                stmt = stmt.where(or_(
+                    Episode.title.ilike(f"%{_esc_e}%", escape="\\"),
+                    Work.canonical_title.ilike(f"%{_esc_e}%", escape="\\")))
+            _flt_e = {f.strip().lower() for f in (Filters or "").split(",") if f.strip()}
+            _played_e = True if "isplayed" in _flt_e else (
+                False if "isunplayed" in _flt_e else IsPlayed)
+            if _users.is_admin():
+                if _played_e is True:
+                    stmt = stmt.where(Episode.is_played.is_(True))
+                elif _played_e is False:
+                    stmt = stmt.where(Episode.is_played.is_(False))
+            _sort_e = (SortBy or "").split(",")[0].strip().lower()
+            _asc_e = (SortOrder or "").lower().startswith("asc")
+            _ofn = asc if _asc_e else desc
+            if _sort_e in ("sortname", "name"):
+                stmt = stmt.order_by(_ofn(Work.canonical_title),
+                                     asc(Episode.season_number),
+                                     asc(Episode.episode_number),
+                                     asc(Episode.episode_id))
+            elif _sort_e in ("productionyear", "premieredate"):
+                stmt = stmt.order_by(_ofn(Work.year).nullslast(),
+                                     asc(Episode.season_number),
+                                     asc(Episode.episode_number),
+                                     asc(Episode.episode_id))
+            else:
+                stmt = stmt.order_by(_ofn(Episode.first_seen_at).nullslast(),
+                                     asc(Episode.episode_id))
+            total_e = s.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+            _lim_e = max(0, min(Limit, 1000))
+            rows_e = s.execute(stmt.offset(max(0, StartIndex)).limit(_lim_e)).all() if _lim_e else []
+            _works_e = _users.personalize_works(s, [w for _e, w in rows_e])
+            _eps_e = _users.personalize_episodes(s, [e for e, _w in rows_e])
+            if not _users.is_admin() and _played_e is not None:
+                _pairs = [(w, e) for w, e in zip(_works_e, _eps_e)
+                          if bool(e.is_played) == bool(_played_e)]
+                _works_e = [w for w, _e in _pairs]
+                _eps_e = [e for _w, e in _pairs]
+            _res_map_e = {}
+            items_e = []
+            for w, e in zip(_works_e, _eps_e):
+                items_e.append(_episode_dto(w, e, sid, include_virtual_ms=vms, session=s))
+            return {"Items": _apply_fields(items_e, Fields),
+                    "TotalRecordCount": int(total_e),
+                    "StartIndex": StartIndex}
+
     flt = {f.strip().lower() for f in (Filters or "").split(",") if f.strip()}
     eff_fav = True if "isfavorite" in flt else IsFavorite
     eff_played = True if "isplayed" in flt else (False if "isunplayed" in flt else IsPlayed)
@@ -4345,6 +6539,29 @@ def list_items(
     with Session() as s:
         sid = get_server_id(s)
         vms = get_virtual_media_source_enabled(s)
+        # C20：兼容 ArtistIds 与按姓名传 Person，统一归一化进 eff_person_ids
+        _pids_merged = [x.strip() for x in (PersonIds or "").split(",") if x.strip()]
+        for _aid in [x.strip() for x in (ArtistIds or "").split(",") if x.strip()]:
+            if _aid not in _pids_merged:
+                _pids_merged.append(_aid)
+        if Person.strip():
+            _p_low = Person.strip().lower()
+            for _pk, _pent in _person_index(s).items():
+                if str(_pent.get("name") or "").strip().lower() == _p_low:
+                    if _pk not in _pids_merged:
+                        _pids_merged.append(_pk)
+                    break
+        eff_person_ids = ",".join(_pids_merged)
+        # v3.5.31 / C20 人物全集：PersonIds/ArtistIds/Person 查询合并库外合成条目；
+        # 允许无 ParentId 或顶层大类/AV 组 ParentId（不阻断客户端带库 ID 查演员）
+        _pid_allows_outside = (
+            not ParentId.strip()
+            or bool(_av_grp(ParentId))
+            or bool(_top_group_from_id(ParentId))
+            or ParentId in (_cat_id("电影"), _cat_id("电视剧"), _cat_id("午夜剧场"), _fine_view_id("华语电影"), _fine_view_id("外语电影"))
+        )
+        _person_full = bool(eff_person_ids) and _pid_allows_outside \
+            and not SearchTerm.strip() and eff_fav is None and eff_played is None
         rows, total = _query_works(
             s,
             parent_id=ParentId,
@@ -4354,32 +6571,86 @@ def list_items(
             is_played=eff_played,
             has_tmdb=HasTmdbId,
             genres_filter=Genres,
+            genre_ids=GenreIds,
+            studios_filter=Studios,
+            studio_ids=StudioIds,
             years_filter=Years,
-            person_ids=PersonIds,
+            person_ids=eff_person_ids,
+            tags_filter=Tags,
             any_provider_id_equals=AnyProviderIdEquals,
             sort_by=SortBy,
             sort_order=SortOrder,
-            start_index=StartIndex,
-            limit=Limit,
+            start_index=0 if _person_full else StartIndex,
+            limit=1000 if _person_full else Limit,
         )
-        tv_ids = [w.work_id for w in rows if w.media_type == "tv"]
+        tv_ids = [w.work_id for w in rows if _player_is_series(w)]
         unp_map = _unplayed_counts_map(s, tv_ids)
         _wq = _watch_queue(s, [w.work_id for w in rows]) if rows else {}
-        items = [_work_dto(w, sid, include_virtual_ms=vms, unplayed_count=unp_map.get(w.work_id), watch_bucket=(_wq.get(w.work_id) or {}).get("bucket")) for w in rows]
-    return {"Items": items, "TotalRecordCount": total, "StartIndex": StartIndex}
+        items = _enrich_works_dtos(s, rows, [_work_dto(w, sid, include_virtual_ms=vms, unplayed_count=unp_map.get(w.work_id), watch_bucket=(_wq.get(w.work_id) or {}).get("bucket")) for w in rows])
+        if _person_full:
+            _inc_types_pf = {x.strip().lower() for x in (IncludeItemTypes or "").split(",") if x.strip()}
+            _outside_items: List[Dict[str, Any]] = []
+            _seen_out: set = set()
+            for _pid in _pids_merged:
+                for _oit in _outside_person_items(s, _pid):
+                    if _oit["_outside_id"] in _seen_out:
+                        continue
+                    _odto = _outside_dto(_oit, sid)
+                    # C20：库外条目严格按 IncludeItemTypes 分栏（电影归电影、剧集归剧集不串行）
+                    if _inc_types_pf and str(_odto.get("Type") or "").lower() not in _inc_types_pf:
+                        continue
+                    _seen_out.add(_oit["_outside_id"])
+                    _outside_items.append(_odto)
+            if _outside_items:
+                _all_items = items + _outside_items
+                _sb = (SortBy or "").split(",")[0].strip().lower()
+                _asc = (SortOrder or "").lower().startswith("asc")
+                if _sb in ("sortname", "name"):
+                    _all_items.sort(key=lambda d: str(d.get("Name") or ""),
+                                    reverse=not _asc)
+                elif _sb == "communityrating":
+                    if _asc:
+                        _all_items.sort(key=lambda d: (
+                            d.get("CommunityRating") is None,
+                            float(d.get("CommunityRating") or 0)))
+                    else:
+                        _all_items.sort(key=lambda d: (
+                            d.get("CommunityRating") is not None,
+                            float(d.get("CommunityRating") or 0)), reverse=True)
+                else:  # 年份/首映/默认：升序时无年份置尾，倒序时新片在前
+                    if _asc:
+                        _all_items.sort(key=lambda d: (
+                            d.get("ProductionYear") is None,
+                            int(d.get("ProductionYear") or 9999),
+                            -float(d.get("CommunityRating") or 0)))
+                    else:
+                        _all_items.sort(key=lambda d: (
+                            d.get("ProductionYear") is not None,
+                            int(d.get("ProductionYear") or 0),
+                            float(d.get("CommunityRating") or 0)), reverse=True)
+                total = len(_all_items)
+                _lim_pf = max(0, min(Limit, 1000))
+                items = _all_items[max(0, StartIndex):
+                                   max(0, StartIndex) + _lim_pf]
+            else:
+                total = len(items)
+                _lim_pf = max(0, min(Limit, 1000))
+                items = items[max(0, StartIndex):
+                              max(0, StartIndex) + _lim_pf]
+    return {"Items": _apply_fields(items, Fields), "TotalRecordCount": total, "StartIndex": StartIndex}
 
 
 @router.get("/Playlists/{playlist_id}/Items", dependencies=[Depends(require_emby_auth)])
 @router.get("/emby/Playlists/{playlist_id}/Items", dependencies=[Depends(require_emby_auth)])
-def playlist_items(playlist_id: str, StartIndex: int = Query(default=0), Limit: int = Query(default=100)):
+def playlist_items(playlist_id: str, StartIndex: int = Query(default=0), Limit: int = Query(default=100), Fields: str = Query(default="")):
     """兼容 Emby 原生播放列表（Playlist）协议，直接复用 BoxSet / 智能场景合集查询。"""
     with Session() as s:
         sid = get_server_id(s)
         vms = get_virtual_media_source_enabled(s)
         rows, total = _query_works(s, parent_id=playlist_id, start_index=StartIndex, limit=Limit)
-        unp_map = _unplayed_counts_map(s, [w.work_id for w in rows if w.media_type == "tv"])
-        items = [_work_dto(w, sid, include_virtual_ms=vms, unplayed_count=unp_map.get(w.work_id)) for w in rows]
-    return {"Items": items, "TotalRecordCount": total, "StartIndex": StartIndex}
+        unp_map = _unplayed_counts_map(s, [w.work_id for w in rows if _player_is_series(w)])
+        items = _enrich_works_dtos(s, rows, [_work_dto(w, sid, include_virtual_ms=vms, unplayed_count=unp_map.get(w.work_id)) for w in rows])
+    return {"Items": _apply_fields(items, Fields), "TotalRecordCount": total, "StartIndex": StartIndex}
 
 
 @router.get("/Users/{user_id}/Items/Latest", dependencies=[Depends(require_emby_auth)])
@@ -4389,32 +6660,55 @@ def latest_items(
     ParentId: str = Query(default=""),
     IncludeItemTypes: str = Query(default=""),
     Limit: int = Query(default=20),
+    Fields: str = Query(default=""),
 ):
     with Session() as s:
+        if _effective_midnight_mode(s) == "av_only" and ParentId == PENDING_ID:
+            return []
         sid = get_server_id(s)
         vms = get_virtual_media_source_enabled(s)
+        # v3.5.25 Latest：不套置顶、按 DateLastContentAdded
+        # （作品/最新集入库取大，新集浮顶），显示与排序同源
         rows, _ = _query_works(
             s,
             parent_id=ParentId,
             include_types=IncludeItemTypes,
-            sort_by="DateCreated",
+            sort_by="DateLastContentAdded",
             sort_order="Descending",
             start_index=0,
-            limit=min(Limit, 60),
+            limit=max(1, min(Limit, 1000)),
+            no_pin=True,
         )
-        tv_ids = [w.work_id for w in rows if w.media_type == "tv"]
+        tv_ids = [w.work_id for w in rows if _player_is_series(w)]
         unp_map = _unplayed_counts_map(s, tv_ids)
-        return [_work_dto(w, sid, include_virtual_ms=vms, unplayed_count=unp_map.get(w.work_id)) for w in rows]
+        items = _enrich_works_dtos(s, rows, [
+            _work_dto(w, sid, include_virtual_ms=vms,
+                      unplayed_count=unp_map.get(w.work_id)) for w in rows])
+        if tv_ids:
+            ep_max = dict(s.execute(
+                select(Episode.work_id, func.max(Episode.first_seen_at))
+                .where(Episode.work_id.in_(tv_ids))
+                .group_by(Episode.work_id)).all())
+            for w, dto in zip(rows, items):
+                mx = ep_max.get(w.work_id)
+                if mx:
+                    cand = _fmt_emby_dt(mx)
+                    if cand and cand > str(dto.get("DateLastContentAdded") or ""):
+                        dto["DateLastContentAdded"] = cand
+        return _apply_fields(items, Fields)
 
 
 @router.get("/Users/{user_id}/Items/Resume", dependencies=[Depends(require_emby_auth)])
 @router.get("/emby/Users/{user_id}/Items/Resume", dependencies=[Depends(require_emby_auth)])
-def resume_items(user_id: str, Limit: int = Query(default=20)):
-    """继续观看：返回有播放断点且未看完的电影与单集。"""
-    lim = max(1, min(Limit, 50))
-    # v2.6.7 候选池放大再合并排序：旧实现电影/单集各截 lim 后合并，
-    # 存量补时间电影占满池子，真最近看的剧集在合并前就被截掉。
-    pool = max(lim * 4, 200)
+def resume_items(user_id: str, Limit: int = Query(default=20),
+                 StartIndex: int = Query(default=0),
+                 Fields: str = Query(default="")):
+    """继续观看：有断点未看完的电影与单集（一剧一条）。
+    v3.5.26 TotalRecordCount 为聚合后真实总数（此前=len(本页)），
+    支持 StartIndex 分页，Limit 上限 1000。"""
+    lim = max(1, min(Limit, 1000))
+    start = max(0, StartIndex)
+    pool = 5000  # 候选安全上限，存量远低于此（电影215/集14）
     with Session() as s:
         sid = get_server_id(s)
         vms = get_virtual_media_source_enabled(s)
@@ -4422,13 +6716,13 @@ def resume_items(user_id: str, Limit: int = Query(default=20)):
         if _users.is_admin():
             movies = s.scalars(
                 select(Work)
-                .where(Work.media_type == "movie", Work.is_played.is_(False),
+                .where(_player_movie_cond(),
                        Work.playback_position_ticks > 0,
                        Work.merged_into_work_id.is_(None))
                 .order_by(desc(Work.last_played_at)).limit(pool)).all()
             eps = s.scalars(
                 select(Episode)
-                .where(Episode.is_played.is_(False), Episode.playback_position_ticks > 0)
+                .where(Episode.playback_position_ticks > 0)
                 .order_by(desc(Episode.last_played_at)).limit(pool)).all()
         else:
             from ..models.schema import UserEpisodeState, UserWorkState
@@ -4436,18 +6730,16 @@ def resume_items(user_id: str, Limit: int = Query(default=20)):
             _uid = _users.current_user_id()
             movies = _users.personalize_works(s, s.scalars(
                 select(Work).join(UserWorkState, UserWorkState.work_id == Work.work_id)
-                .where(Work.media_type == "movie", UserWorkState.user_id == _uid,
-                       UserWorkState.is_played.is_(False),
+                .where(_player_movie_cond(), UserWorkState.user_id == _uid,
                        UserWorkState.playback_position_ticks > 0,
                        Work.merged_into_work_id.is_(None))
-                .order_by(desc(UserWorkState.last_played_at)).limit(lim)).all())
+                .order_by(desc(UserWorkState.last_played_at)).limit(pool)).all())
             eps = _users.personalize_episodes(s, s.scalars(
                 select(Episode).join(
                     UserEpisodeState, UserEpisodeState.episode_id == Episode.episode_id)
                 .where(UserEpisodeState.user_id == _uid,
-                       UserEpisodeState.is_played.is_(False),
                        UserEpisodeState.playback_position_ticks > 0)
-                .order_by(desc(UserEpisodeState.last_played_at)).limit(lim)).all())
+                .order_by(desc(UserEpisodeState.last_played_at)).limit(pool)).all())
         # v2.5.47 性能：单集所属作品批量查（旧实现逐集 s.get + 逐部
         # personalize + 逐部查模式设置，Resume 一次十余次往返）。
         _mm = _effective_midnight_mode(s)
@@ -4469,6 +6761,13 @@ def resume_items(user_id: str, Limit: int = Query(default=20)):
         def _resume_sort_time(o):
             # M2 诚实排序时间：仅认真实进度观测时间或非 sync/migration 的真实观看时间；
             # 无真实时间的存量项返回 None（严格 NULLS LAST 沉底，绝不冒充最近观看）。
+            # v3.5.28 真实最近观看优先；progress_observed_at 只是 VL
+            # 同步观测时刻，批量同步会把存量旧进度刷到前排挤掉真最近
+            # （《周杰伦：超时代》12-24 真观看被挤到第 46 位），仅作
+            # 无真实时间时的兜底。
+            src = str(getattr(o, "last_played_source", "") or "").strip().lower()
+            if src not in ("sync", "migration") and getattr(o, "last_played_at", None):
+                return _aware_dt(o.last_played_at)
             meta = o.meta_json if isinstance(getattr(o, "meta_json", None), dict) else {}
             raw = meta.get("progress_observed_at")
             if raw:
@@ -4476,15 +6775,13 @@ def resume_items(user_id: str, Limit: int = Query(default=20)):
                     return _aware_dt(datetime.fromisoformat(str(raw).replace("Z", "+00:00")))
                 except Exception:
                     pass
-            src = str(getattr(o, "last_played_source", "") or "").strip().lower()
-            if src in ("sync", "migration") or not getattr(o, "last_played_at", None):
-                return None
-            return _aware_dt(o.last_played_at)
+            return None
 
         combined = []
-        for m in movies:
-            if m.work_id not in dead and _mode_allows_work(m, s):
-                combined.append((_resume_sort_time(m), _work_dto(m, sid, include_virtual_ms=vms)))
+        _resume_movies = [m for m in movies
+                          if m.work_id not in dead and _mode_allows_work(m, s)]
+        for m in _resume_movies:
+            combined.append((_resume_sort_time(m), "movie", m, None))
 
         # M2 一剧一条硬聚合：同一部剧（如《雪中悍刀行》E01/E02/E04）仅选 1 个代表集进入 Resume
         best_ep_by_work: Dict[Any, Any] = {}
@@ -4492,7 +6789,7 @@ def resume_items(user_id: str, Limit: int = Query(default=20)):
             if ep.work_id in dead:
                 continue
             w = _ep_works.get(ep.work_id)
-            if not w or w.is_played or not _mode_allows_work(w, s):
+            if not w or not _mode_allows_work(w, s):  # v3.5.28 父剧已看不挡在看单集
                 continue
             st = _resume_sort_time(ep)
             rank = (st is not None, st or _MIN_RESUME_DT, int(ep.season_number or 0), int(ep.episode_number or 0))
@@ -4500,12 +6797,28 @@ def resume_items(user_id: str, Limit: int = Query(default=20)):
             if prev is None or rank > prev[0]:
                 best_ep_by_work[ep.work_id] = (rank, st, w, ep)
         for _rank, st, w, ep in best_ep_by_work.values():
-            combined.append((st, _episode_dto(w, ep, sid, include_virtual_ms=vms)))
+            combined.append((st, "episode", w, ep))
 
-        # 严格 NULLS LAST 降序，彻底废弃 x[0] or utcnow()
-        combined.sort(key=lambda x: (x[0] is not None, x[0] or _MIN_RESUME_DT), reverse=True)
-        items = [x[1] for x in combined[:lim]]
-    return {"Items": items, "TotalRecordCount": len(items)}
+        # 严格 NULLS LAST 降序 + id tiebreaker 分页稳定
+        combined.sort(key=lambda x: (x[0] is not None, x[0] or _MIN_RESUME_DT),
+                      reverse=True)
+        total_resume = len(combined)
+        page = combined[start:start + lim]
+        _page_movies = [w for _st, kind, w, _ep in page if kind == "movie"]
+        _movie_dtos = {}
+        if _page_movies:
+            for w, d in zip(_page_movies, _enrich_works_dtos(s, _page_movies, [
+                    _work_dto(w, sid, include_virtual_ms=vms, session=s)
+                    for w in _page_movies])):
+                _movie_dtos[w.work_id] = d
+        items = []
+        for _st, kind, w, ep in page:
+            if kind == "movie":
+                items.append(_movie_dtos[w.work_id])
+            else:
+                items.append(_episode_dto(w, ep, sid, include_virtual_ms=vms, session=s))
+    return {"Items": _apply_fields(items, Fields),
+            "TotalRecordCount": total_resume, "StartIndex": start}
 
 
 @router.get("/Shows/NextUp", dependencies=[Depends(require_emby_auth)])
@@ -4517,21 +6830,45 @@ def shows_next_up(Limit: int = Query(default=20)):
         sid = get_server_id(s)
         vms = get_virtual_media_source_enabled(s)
         dead = _active_tombstone_work_ids(s)
+        # v3.5.23 NextUp 修复：空间过滤下推 SQL + NULLS LAST + 先过滤
+        # 后截断。此前 desc(lp) 在 PG 为 NULLS FIRST，无观看时间的存量
+        # 已看剧占满 lim*2 候选池，常规 Limit<=40 返回 0；且只按大类
+        # 二分，AV 地址泄漏常规剧。候选池放大，逐部验下一集再截 lim。
+        _pool = max(lim * 4, 200)
         if _users.is_admin():
-            played_eps = s.execute(
-                select(Episode.work_id, func.max(Episode.last_played_at).label("lp"))
-                .where(Episode.is_played.is_(True)).group_by(Episode.work_id)
-                .order_by(desc("lp")).limit(lim * 2)).all()
+            _cand_stmt = (
+                select(Episode.work_id,
+                       func.max(Episode.last_played_at).label("lp"))
+                .join(Work, Work.work_id == Episode.work_id)
+                .where(Episode.is_played.is_(True),
+                       Work.merged_into_work_id.is_(None),
+                       _player_series_cond())
+                .group_by(Episode.work_id)
+                .order_by(desc("lp").nullslast()))
+            _cand_stmt = _mode_filter_stmt(_cand_stmt, s)
+            if dead:
+                _cand_stmt = _cand_stmt.where(Episode.work_id.not_in(dead))
+            played_eps = s.execute(_cand_stmt.limit(_pool)).all()
             _played_ep_ids = None
         else:
             from ..models.schema import UserEpisodeState
 
-            played_eps = s.execute(
-                select(Episode.work_id, func.max(UserEpisodeState.last_played_at).label("lp"))
-                .join(UserEpisodeState, UserEpisodeState.episode_id == Episode.episode_id)
+            _cand_stmt = (
+                select(Episode.work_id,
+                       func.max(UserEpisodeState.last_played_at).label("lp"))
+                .join(UserEpisodeState,
+                      UserEpisodeState.episode_id == Episode.episode_id)
+                .join(Work, Work.work_id == Episode.work_id)
                 .where(UserEpisodeState.user_id == _users.current_user_id(),
-                       UserEpisodeState.is_played.is_(True))
-                .group_by(Episode.work_id).order_by(desc("lp")).limit(lim * 2)).all()
+                       UserEpisodeState.is_played.is_(True),
+                       Work.merged_into_work_id.is_(None),
+                       _player_series_cond())
+                .group_by(Episode.work_id)
+                .order_by(desc("lp").nullslast()))
+            _cand_stmt = _mode_filter_stmt(_cand_stmt, s)
+            if dead:
+                _cand_stmt = _cand_stmt.where(Episode.work_id.not_in(dead))
+            played_eps = s.execute(_cand_stmt.limit(_pool)).all()
             _played_ep_ids = set(s.scalars(select(UserEpisodeState.episode_id).where(
                 UserEpisodeState.user_id == _users.current_user_id(),
                 UserEpisodeState.is_played.is_(True))).all())
@@ -4550,7 +6887,9 @@ def shows_next_up(Limit: int = Query(default=20)):
             if wid in dead:
                 continue
             w = _cand_works.get(wid)
-            if not w or w.is_played or not _category_allowed(_mm, w.primary_category):
+            # v3.5.23：空间统一过 _mode_allows_work；整剧 is_played 不再
+            # 硬排除（有新未看集仍进 NextUp，下一集存在与否决定）
+            if not w or not _mode_allows_work(w, s):
                 continue
             if _played_ep_ids is None:
                 next_ep = s.scalar(
@@ -4573,22 +6912,73 @@ def shows_next_up(Limit: int = Query(default=20)):
 
 @router.get("/Search/Hints", dependencies=[Depends(require_emby_auth)])
 @router.get("/emby/Search/Hints", dependencies=[Depends(require_emby_auth)])
-def search_hints(SearchTerm: str = Query(default=""), Limit: int = Query(default=25)):
+def search_hints(SearchTerm: str = Query(default=""), Limit: int = Query(default=25),
+                 ParentId: str = Query(default="")):
+    """搜索提示（v3.5.25）：认 ParentId、空词不返全库、精确优先
+    （_query_works 搜索口径），并入人物/类型/片商提示。"""
+    q = SearchTerm.strip()
+    if not q:
+        return {"SearchHints": [], "TotalRecordCount": 0}
+    lim = max(1, min(int(Limit or 25), 50))
     with Session() as s:
-        rows, total = _query_works(s, search_term=SearchTerm, limit=min(Limit, 50))
-    hints = [
-        {
-            "ItemId": w.work_id.hex,
-            "Id": w.work_id.hex,
-            "Name": w.canonical_title,
-            "ProductionYear": w.year or (int(str((w.meta_json or {}).get("premiere_date"))[:4]) if str((w.meta_json or {}).get("premiere_date") or "")[:4].isdigit() else None),
-            "PrimaryImageTag": w.work_id.hex[:12],
-            "Type": "Movie" if w.media_type == "movie" else "Series",
-            "MediaType": "Video" if w.media_type == "movie" else None,
-        }
-        for w in rows
-    ]
-    return {"SearchHints": hints, "TotalRecordCount": total}
+        rows, total = _query_works(s, parent_id=ParentId, search_term=q,
+                                   limit=lim)
+        hints = [
+            {
+                "ItemId": w.work_id.hex,
+                "Id": w.work_id.hex,
+                "Name": w.canonical_title,
+                "ProductionYear": w.year or (int(str((w.meta_json or {}).get("premiere_date"))[:4]) if str((w.meta_json or {}).get("premiere_date") or "")[:4].isdigit() else None),
+                "PrimaryImageTag": _primary_image_tag(w),
+                "Type": _player_type(w),
+                "MediaType": "Video" if _player_is_movie(w) else None,
+            }
+            for w in rows
+        ]
+        if not ParentId:
+            ql = q.lower()
+            # 人物提示（本空间有作品才下发）
+            try:
+                mm = _effective_midnight_mode(s)
+                dead = _active_tombstone_work_ids(s)
+                bucket_of = {}
+                for wid, state, cat, review in s.execute(select(
+                        Work.work_id, Work.classification_state,
+                        Work.primary_category, Work.review_status).where(
+                        Work.merged_into_work_id.is_(None))).all():
+                    if wid not in dead:
+                        bucket_of[wid] = _space_buckets(state, cat, review)
+                person_hits = []
+                for pid, ent in _person_index(s).items():
+                    name = str(ent.get("name") or "")
+                    if ql not in name.lower():
+                        continue
+                    cnt = sum(1 for wid in (ent.get("work_ids") or set())
+                              if mm in bucket_of.get(wid, ()))
+                    if cnt > 0:
+                        person_hits.append((name.lower() != ql, -cnt, name, pid))
+                for _exact, _neg, name, pid in sorted(person_hits)[:5]:
+                    hints.append({"ItemId": pid, "Id": pid, "Name": name,
+                                  "Type": "Person",
+                                  "PrimaryImageTag": _person_image_tag(pid)})
+            except Exception:
+                pass
+            # 类型/片商提示
+            try:
+                for typ in ("Genre", "Studio"):
+                    hits = [(str(ent["Name"]).lower() != ql,
+                             -_named_count(s, ent), ent["Name"], eid)
+                            for eid, ent in _named_entity_map(s).items()
+                            if ent.get("Type") == typ
+                            and ql in str(ent["Name"]).lower()
+                            and _named_count(s, ent) > 0]
+                    for _exact, _neg, name, eid in sorted(hits)[:3]:
+                        hints.append({"ItemId": eid, "Id": eid, "Name": name,
+                                      "Type": typ,
+                                      "PrimaryImageTag": eid[:12]})
+            except Exception:
+                pass
+    return {"SearchHints": hints[:lim + 11], "TotalRecordCount": total}
 
 
 # ---------------- 5. 作品详情 / 季 / 集 ----------------
@@ -4629,15 +7019,18 @@ def get_item_detail(item_id: str, user_id: str = EMBY_USER_ID):
             from ..infra.av_store import query_av_by_category as _qav
             _av_name = _av_grp(item_id)[0] if _av_grp(item_id) else _av_cat_name(item_id)
             _dead_d = _active_tombstone_work_ids(s)
-            _av_cnt = len([1 for w, _m in _qav(s, _av_name) if w.work_id not in _dead_d])
+            _av_cnt = len([1 for w, _m in _qav(s, _av_name)
+                           if w.work_id not in _dead_d
+                           and getattr(w, "review_status", "") != "pending"])
             if _av_grp(item_id):
                 from ..db.session import get_emby_views_settings as _gevs_d
                 _dm_d = (_gevs_d(s, mode="av_only").get("display_modes") or {})
                 _ctype = "boxsets" if _dm_d.get(_av_name, "boxsets") == "boxsets" else "movies"
                 _child = len(_av_group_boxsets(s, sid, item_id)) if _ctype == "boxsets" else _av_cnt
-                return _view_dto(_av_name, _child, sid, custom_id=item_id, ctype=_ctype)
+                return _view_dto(_av_name, _child, sid, custom_id=item_id, ctype=_ctype,
+                                 level="primary")
             return _view_dto(_av_name, _av_cnt, sid, custom_id=item_id, ctype="movies",
-                             level="secondary")
+                             level="primary" if item_id in _promoted_set else "secondary")
         if _sm != "normal" and item_id.startswith((COL_PREFIX, USER_SMART_PREFIX)):
             _allowed_bs = {it["Id"] for it in _my_boxsets(
                 s, sid, _active_tombstone_work_ids(s), include_hidden=True)}
@@ -4654,6 +7047,10 @@ def get_item_detail(item_id: str, user_id: str = EMBY_USER_ID):
                         _col_ok = _collection_mode_allows(_is_mid_col, s)
                 if not _col_ok:
                     raise HTTPException(status_code=404, detail="item not found")
+        if _sm == "av_only" and (item_id in (SUB_TODAY_ID, CAL_ROOT_ID, SUB_ROOT_ID)
+                                 or item_id.startswith((CAL_DAY_PREFIX, SUB_GROUP_PREFIX))):
+            # v3.5.23：AV 空间无订阅中心/播出日历，直达详情 404
+            raise HTTPException(status_code=404, detail="item not found")
         if item_id == SUB_TODAY_ID:
             return _view_dto("今日更新", len(_calendar_work_ids(SUB_TODAY_ID, s)), sid, custom_id=SUB_TODAY_ID, ctype="mixed", level=_lvl(SUB_TODAY_ID))
         if item_id == CAL_ROOT_ID:
@@ -4670,6 +7067,10 @@ def get_item_detail(item_id: str, user_id: str = EMBY_USER_ID):
         if item_id == MINE_ROOT_ID:
             return _rn(_view_dto("我的", len(_root_boxsets(s, sid, _active_tombstone_work_ids(s), MINE_ROOT_ID) or []),
                              sid, custom_id=MINE_ROOT_ID, ctype="boxsets"), "我的")
+        if item_id == PENDING_ID:
+            return _view_dto("待审核", len(_parent_work_ids(
+                s, _active_tombstone_work_ids(s), PENDING_ID) or []),
+                sid, custom_id=PENDING_ID, ctype="mixed", level="primary")
         if item_id == RATING_ID:
             return _view_dto("评分中心", len(_rated_work_ids(s, _active_tombstone_work_ids(s))),
                              sid, custom_id=RATING_ID, ctype="mixed", level=_lvl(RATING_ID))
@@ -4751,25 +7152,41 @@ def get_item_detail(item_id: str, user_id: str = EMBY_USER_ID):
             if not wid:
                 raise HTTPException(status_code=404, detail="season not found")
             w = s.get(Work, wid)
-            if not w or not _mode_allows_work(w, s):
+            if not w or not _mode_allows_work(w, s, allow_pending=True):
                 raise HTTPException(status_code=404, detail="work not found")
             snum = int(parts[1])
             cnt = s.scalar(select(func.count()).where(Episode.work_id == wid, Episode.season_number == snum)) or 0
-            unp = s.scalar(
-                select(func.count()).where(Episode.work_id == wid, Episode.season_number == snum, Episode.is_played.is_(False))
-            ) or 0
-            return _season_dto(w, snum, int(cnt), int(unp), sid)
+            if _users.is_admin():
+                unp = s.scalar(
+                    select(func.count()).where(Episode.work_id == wid, Episode.season_number == snum, Episode.is_played.is_(False))
+                ) or 0
+            else:
+                from ..models.schema import UserEpisodeState
+                _played_s = s.scalar(
+                    select(func.count()).join(
+                        UserEpisodeState,
+                        UserEpisodeState.episode_id == Episode.episode_id)
+                    .where(Episode.work_id == wid,
+                           Episode.season_number == snum,
+                           UserEpisodeState.user_id == _users.current_user_id(),
+                           UserEpisodeState.is_played.is_(True))) or 0
+                unp = max(0, int(cnt) - int(_played_s))
+            # v3.5.26 详情 personalize：普通用户不看超管收藏/已看/评分
+            _pw = _users.personalize_works(s, [w])[0]
+            return _season_dto(_pw, snum, int(cnt), int(unp), sid,
+                               season_meta=_season_meta(w, snum))
         if item_id.startswith(EP_PREFIX):
             eid = _parse_uuid_hex(item_id[len(EP_PREFIX) :])
             ep = s.get(Episode, eid) if eid else None
             if not ep and eid:
                 w_synth, ep_synth = _synthetic_episode(s, eid)
                 if ep_synth is not None:
-                    return _episode_dto(w_synth, ep_synth, sid, include_virtual_ms=False)
+                    return _episode_dto(_users.personalize_works(s, [w_synth])[0],
+                                        ep_synth, sid, include_virtual_ms=False)
             if not ep:
                 raise HTTPException(status_code=404, detail="episode not found")
             w = s.get(Work, ep.work_id)
-            if not w or not _mode_allows_work(w, s):
+            if not w or not _mode_allows_work(w, s, allow_pending=True):
                 raise HTTPException(status_code=404, detail="work not found")
             ms = None
             if vms:
@@ -4781,12 +7198,17 @@ def get_item_detail(item_id: str, user_id: str = EMBY_USER_ID):
                 ms = ms or _local_media_sources(s, w, ep)
             if _users.is_admin():  # v2.5.31 详情触发拉该作品进度（异步节流不阻塞）
                 trigger_progress_pull_async(w.work_id)
-            return _episode_dto(w, ep, sid, include_virtual_ms=vms, media_sources=ms)
+            _pw = _users.personalize_works(s, [w])[0]
+            _pep = _users.personalize_episodes(s, [ep])[0]
+            return _enrich_detail_dto(s, _pw, _episode_dto(_pw, _pep, sid, include_virtual_ms=vms, media_sources=ms, session=s))
         wid = _parse_uuid_hex(item_id)
         w = s.get(Work, wid) if wid else None
-        if w and not _mode_allows_work(w, s):
+        if w and not _mode_allows_work(w, s, allow_pending=True):
             raise HTTPException(status_code=404, detail="item not found")
         if not w:
+            _od = _outside_detail_dto(s, item_id, sid)
+            if _od:
+                return _od
             # 演职员 / 类型 / 出品方点进来：返回对应 DTO，不再 404 弹响应错误
             person_dto = _person_dto(s, item_id, sid)
             if person_dto:
@@ -4795,18 +7217,20 @@ def get_item_detail(item_id: str, user_id: str = EMBY_USER_ID):
             if named_dto:
                 return named_dto
             raise HTTPException(status_code=404, detail="item not found")
-        unp = _unplayed_counts_map(s, [w.work_id]).get(w.work_id) if w.media_type == "tv" else None
+        unp = _unplayed_counts_map(s, [w.work_id]).get(w.work_id) if _player_is_series(w) else None
         ms = None
-        if vms and w.media_type == "movie":
+        if vms and _player_is_movie(w):
             try:
                 resolved = resolve_streams_for_work(s, w, episode=None, on_demand=True).get("streams") or []
-                ms = build_emby_media_sources(w.work_id.hex, resolved, limit=5) if resolved else None
+                _lim_ms = 8 if is_av_visible(w) else 5
+                ms = build_emby_media_sources(w.work_id.hex, resolved, limit=_lim_ms) if resolved else None
             except Exception:
                 ms = None
             ms = ms or _local_media_sources(s, w)
         if _users.is_admin():  # v2.5.31 详情触发拉该作品进度（异步节流不阻塞）
             trigger_progress_pull_async(w.work_id)
-        return _work_dto(w, sid, include_virtual_ms=vms, unplayed_count=unp, media_sources=ms or None, watch_bucket=(_watch_queue(s, [w.work_id]).get(w.work_id) or {}).get('bucket'))
+        _pw = _users.personalize_works(s, [w])[0]
+        return _enrich_detail_dto(s, _pw, _work_dto(_pw, sid, include_virtual_ms=vms, unplayed_count=unp, media_sources=ms or None, session=s, watch_bucket=(_watch_queue(s, [w.work_id]).get(w.work_id) or {}).get('bucket')))
 
 
 @router.get("/Shows/{series_id}/Seasons", dependencies=[Depends(require_emby_auth)])
@@ -4818,7 +7242,7 @@ def show_seasons(series_id: str):
     with Session() as s:
         sid = get_server_id(s)
         w = s.get(Work, wid)
-        if not w or not _mode_allows_work(w, s):
+        if not w or not _mode_allows_work(w, s, allow_pending=True):
             raise HTTPException(status_code=404, detail="series not found")
         rows = s.execute(
             select(Episode.season_number, func.count(Episode.episode_id))
@@ -4858,9 +7282,21 @@ def show_seasons(series_id: str):
             if created and (e.season_number not in season_created or created < season_created[e.season_number]):
                 season_created[e.season_number] = created
         season_nums = sorted(set([int(r[0]) for r in rows]) | set(comp_cnt.keys()))
-        items = [_season_dto(w, snum, comp_cnt.get(snum, 0), unp_map.get(snum, 0), sid,
+        # v3.5.25 季 ProviderIds/各季图：TMDB 季元数据并行拉取落盘
+        _smeta: Dict[int, Dict[str, Any]] = {}
+        if season_nums and str(w.tmdb_id or "").strip():
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as _ex:
+                _futs = {_ex.submit(_season_meta, w, sn): sn for sn in season_nums}
+                for _fut in concurrent.futures.as_completed(_futs):
+                    try:
+                        _smeta[_futs[_fut]] = _fut.result() or {}
+                    except Exception:
+                        _smeta[_futs[_fut]] = {}
+        _pw_seasons = _users.personalize_works(s, [w])[0]
+        items = [_season_dto(_pw_seasons, snum, comp_cnt.get(snum, 0), unp_map.get(snum, 0), sid,
                              premiere_date=season_prem.get(snum),
-                             date_created=season_created.get(snum)) for snum in season_nums]
+                             date_created=season_created.get(snum),
+                             season_meta=_smeta.get(snum)) for snum in season_nums]
     return {"Items": items, "TotalRecordCount": len(items)}
 
 
@@ -4879,7 +7315,7 @@ def show_episodes(series_id: str, SeasonId: str = Query(default=""), Season: Opt
         sid = get_server_id(s)
         vms = get_virtual_media_source_enabled(s)
         w = s.get(Work, wid)
-        if not w or not _mode_allows_work(w, s):
+        if not w or not _mode_allows_work(w, s, allow_pending=True):
             raise HTTPException(status_code=404, detail="series not found")
         stmt = select(Episode).where(Episode.work_id == wid)
         if target_season is not None:
@@ -4892,29 +7328,222 @@ def show_episodes(series_id: str, SeasonId: str = Query(default=""), Season: Opt
             complete = [e for e in complete if e.season_number == target_season]
         # 全部本地资源按集分组（整部剧所有资源都显示，不只一条占位）
         res_map = _local_media_sources_map(s, w, list(eps)) if vms else {}
-        items = [_episode_dto(w, ep, sid, include_virtual_ms=vms, media_sources=res_map.get(ep.episode_id)) for ep in complete]
+        items = [_episode_dto(w, ep, sid, include_virtual_ms=vms, media_sources=res_map.get(ep.episode_id), session=s) for ep in complete]
     return {"Items": items, "TotalRecordCount": len(items)}
+
+
+# ---------------- 详情页底部推荐（Similar）相关性 ----------------
+# 旧实现只按 primary_category 过滤 + last_seen_at 倒序取前 N：同大类
+# 每部片的推荐都是同一批「最近入库」，与当前片无关（哥哥 2026-12-26
+# 反馈每部详情推荐都一样）。改为按当前片打分：同演职员（人物索引
+# 反查）> 同类型/AV 分类标签 > 同片商 > 同大类/地区/年代/评分，
+# 候选池 = 同大类 + 同演职员（可跨大类）+ 同类型（PG），三空间仍
+# 严格隔离（_mode_filter_stmt），墓碑/已合并排除。
+
+def _similar_title_prefix(a: str, b: str) -> int:
+    """标题共同前缀长度（续集/同系列番号加分用），忽略空白标点。"""
+    na = re.sub(r"[\s\-_·:：/]+", "", str(a or ""))
+    nb = re.sub(r"[\s\-_·:：/]+", "", str(b or ""))
+    n = 0
+    for ca, cb in zip(na, nb):
+        if ca != cb:
+            break
+        n += 1
+    return n
+
+
+def _similar_score(src, cand, cand_genres, cand_studios,
+                   shared_people: int, src_genres, src_studios) -> float:
+    score = 0.0
+    if getattr(cand, "media_type", "") == getattr(src, "media_type", ""):
+        score += 30.0
+    else:
+        score -= 20.0
+    if getattr(cand, "primary_category", "") == getattr(src, "primary_category", ""):
+        score += 15.0
+    sub = str(getattr(src, "sub_category", "") or "").strip()
+    if sub and str(getattr(cand, "sub_category", "") or "").strip() == sub:
+        score += 10.0
+    # 同演职员是最强相关信号（同演员/导演/女优）
+    score += min(int(shared_people or 0), 3) * 25.0
+    shared_g = set(src_genres or []) & set(cand_genres or [])
+    if shared_g:
+        union = set(src_genres or []) | set(cand_genres or [])
+        score += min(len(shared_g), 4) * 10.0
+        score += 20.0 * len(shared_g) / max(1, len(union))
+    shared_st = set(src_studios or []) & set(cand_studios or [])
+    score += min(len(shared_st), 2) * 12.0
+    src_country = {str(c or "").strip() for c in (getattr(src, "origin_country", None) or [])}
+    cand_country = {str(c or "").strip() for c in (getattr(cand, "origin_country", None) or [])}
+    if src_country & cand_country:
+        score += 6.0
+    sy, cy = getattr(src, "year", None), getattr(cand, "year", None)
+    if sy and cy:
+        score += max(0.0, 10.0 - abs(int(sy) - int(cy)) / 2.0)
+    prefix = _similar_title_prefix(getattr(src, "canonical_title", ""),
+                                   getattr(cand, "canonical_title", ""))
+    if prefix >= 2:
+        score += min(prefix, 6) * 4.0
+    # 评分只作质量微调，不让高分片霸占所有推荐
+    try:
+        score += float(getattr(cand, "rating", None) or 0) * 0.8
+    except Exception:
+        pass
+    return score
+
+
+def _similar_works(session, w, limit: int):
+    """按当前片相关性返回推荐作品（已排序、截断）。"""
+    dead = _active_tombstone_work_ids(session)
+    src_av = _av_meta_map(session, [w]).get(w.work_id)
+    src_genres = _genre_names_of_work(w, src_av)
+    src_studios = _studio_names_of_work(w, src_av)
+
+    # 同演职员计数：人物索引（SWR 缓存）反查，不逐名扫库
+    shared_people: Dict[Any, int] = {}
+    try:
+        index = _person_index(session)
+    except Exception:
+        index = {}
+    for name in _person_names_of_work(w, src_av):
+        ent = index.get(_det_id("person", name)) or {}
+        for wid in (ent.get("work_ids") or set()):
+            if wid != w.work_id:
+                shared_people[wid] = shared_people.get(wid, 0) + 1
+
+    cols = (Work.work_id, Work.media_type, Work.primary_category,
+            Work.sub_category, Work.genres, Work.origin_country, Work.year,
+            Work.rating, Work.last_seen_at, Work.canonical_title,
+            Work.is_played,
+            Work.meta_json["studios"].label("studios"))
+    base = select(*cols).where(Work.merged_into_work_id.is_(None),
+                               Work.work_id != w.work_id)
+    base = _mode_filter_stmt(base, session)  # 三空间严格隔离
+    if dead:
+        base = base.where(Work.work_id.not_in(dead))
+
+    cand: Dict[Any, Any] = {}
+    for row in session.execute(
+            base.where(Work.primary_category == w.primary_category)).all():
+        cand[row.work_id] = row
+    extra_ids = [wid for wid in shared_people if wid not in cand]
+    if extra_ids:
+        for row in session.execute(base.where(Work.work_id.in_(extra_ids))).all():
+            cand[row.work_id] = row
+    # 跨大类同类型候选（仅 PG 的 JSONB ?|；sqlite 测试靠同大类池）
+    try:
+        dialect = session.bind.dialect.name if session.bind is not None else ""
+    except Exception:
+        dialect = ""
+    if dialect == "postgresql" and (w.genres or []):
+        try:
+            from sqlalchemy import String as _String, cast as _cast
+            from sqlalchemy.dialects.postgresql import ARRAY as _ARRAY
+            stmt = (base.where(Work.genres.op("?|")(
+                        _cast(list(w.genres), _ARRAY(_String))))
+                    .order_by(desc(Work.rating)).limit(300))
+            for row in session.execute(stmt).all():
+                cand.setdefault(row.work_id, row)
+        except Exception:
+            pass
+    if not cand:
+        return []
+
+    # AV 候选的类型/片商在 av_work_meta，轻查询补齐
+    av_meta: Dict[Any, Any] = {}
+    av_ids = [wid for wid, row in cand.items()
+              if row.primary_category == "AV" or getattr(row, "classification_state", "") == "av"]
+    if av_ids:
+        try:
+            from ..models.schema import AvWorkMeta
+            av_meta = {r.work_id: r for r in session.scalars(
+                select(AvWorkMeta).where(
+                    AvWorkMeta.work_id.in_(av_ids))).all()}
+        except Exception:
+            av_meta = {}
+
+    # v3.5.26 Similar 排除已看（当前用户口径：超管 works、
+    # 普通用户 overlay；续集同系列已看也不推）
+    if _users.is_admin():
+        _played_ids = {wid for wid, row in cand.items() if row.is_played}
+    else:
+        from ..models.schema import UserWorkState
+        _played_ids = set(session.scalars(
+            select(UserWorkState.work_id).where(
+                UserWorkState.user_id == _users.current_user_id(),
+                UserWorkState.is_played.is_(True),
+                UserWorkState.work_id.in_(list(cand)))).all())
+    scored = []
+    for wid, row in cand.items():
+        if wid in _played_ids:
+            continue
+        meta = av_meta.get(wid)
+        cand_genres = _genre_names_of_work(row, meta)
+        cand_studios = []
+        for st in (getattr(row, "studios", None) or []):
+            nm = _normalize_studio_name(
+                st.get("Name") if isinstance(st, dict) else st)
+            if nm and nm not in cand_studios:
+                cand_studios.append(nm)
+        if meta is not None:
+            nm = _normalize_studio_name(getattr(meta, "studio", ""))
+            if nm and nm not in cand_studios:
+                cand_studios.append(nm)
+        score = _similar_score(w, row, cand_genres, cand_studios,
+                               shared_people.get(wid, 0),
+                               src_genres, src_studios)
+        seen = row.last_seen_at.timestamp() if row.last_seen_at else 0.0
+        # v3.5.26 打散：确定性小抖动（同源同候选同日稳定、
+        # 不同源顺序不同）+ 下方贪心多样性惩罚，避免同片商/
+        # 同类型整排霸榜、每部详情推荐雷同
+        _jitter = (int(hashlib.md5(
+            f"{w.work_id.hex}:{wid.hex}:"
+            f"{datetime.now(timezone.utc).strftime('%Y-%m-%d')}".encode()
+        ).hexdigest()[:6], 16) % 1000) / 1000.0 * 6.0
+        scored.append((-(score + _jitter), -(row.rating or 0), -seen,
+                       str(row.canonical_title or ""), str(wid), wid,
+                       set(cand_studios), set(cand_genres)))
+    scored.sort(key=lambda x: x[:6])
+    # 贪心 MMR：已选同片商/同类型越多惩罚越大（每部 +8/+3）
+    _picked, _pool = [], list(scored[:max(limit * 6, limit)])
+    _picked_studios: Dict[str, int] = {}
+    _picked_genres: Dict[str, int] = {}
+    while _pool and len(_picked) < limit:
+        def _adj(entry):
+            pen = sum(_picked_studios.get(s, 0) for s in entry[6]) * 8.0
+            pen += sum(_picked_genres.get(g, 0) for g in entry[7]) * 3.0
+            return entry[0] + pen
+        _best = min(_pool, key=lambda e: (_adj(e), e[1], e[4]))
+        _pool.remove(_best)
+        _picked.append(_best)
+        for sname in _best[6]:
+            _picked_studios[sname] = _picked_studios.get(sname, 0) + 1
+        for gname in _best[7]:
+            _picked_genres[gname] = _picked_genres.get(gname, 0) + 1
+    top_ids = [entry[5] for entry in _picked]
+    by_id = {x.work_id: x for x in session.scalars(
+        select(Work).where(Work.work_id.in_(top_ids))).all()}
+    return [by_id[wid] for wid in top_ids if wid in by_id]
 
 
 @router.get("/Items/{item_id}/Similar", dependencies=[Depends(require_emby_auth)])
 @router.get("/emby/Items/{item_id}/Similar", dependencies=[Depends(require_emby_auth)])
-def similar_items(item_id: str, Limit: int = Query(default=12)):
+def similar_items(item_id: str, Limit: int = Query(default=12),
+                  Fields: str = Query(default="")):
     wid = _parse_uuid_hex(item_id)
     if not wid:
         return {"Items": [], "TotalRecordCount": 0}
+    limit = max(1, min(int(Limit or 12), 100))
     with Session() as s:
         sid = get_server_id(s)
         w = s.get(Work, wid)
-        if not w or not _mode_allows_work(w, s):
+        if not w or not _mode_allows_work(w, s, allow_pending=True):
             return {"Items": [], "TotalRecordCount": 0}
-        rows = s.scalars(
-            select(Work)
-            .where(Work.primary_category == w.primary_category, Work.work_id != wid, Work.merged_into_work_id.is_(None))
-            .order_by(desc(Work.last_seen_at))
-            .limit(min(Limit, 20))
-        ).all()
-        items = [_work_dto(x, sid, include_virtual_ms=False) for x in _users.personalize_works(s, list(rows))]
-    return {"Items": items, "TotalRecordCount": len(items)}
+        rows = _users.personalize_works(s, list(_similar_works(s, w, limit)))
+        items = _enrich_works_dtos(s, rows, [
+            _work_dto(x, sid, include_virtual_ms=False) for x in rows])
+    return {"Items": _apply_fields(items, Fields),
+            "TotalRecordCount": len(items)}
 
 
 # ---------------- 6. 海报与背景图（本地磁盘持久化缓存，支持片单封面） ----------------
@@ -4928,10 +7557,36 @@ def list_item_images(item_id: str, level: str = Query(default="")):
     """
     with Session() as _s:
         lv = _position_level(_s, item_id, level=level)
+        # v3.5.24 剧照多图：作品图片清单带全部 Backdrop 索引
+        _wid_im = _parse_uuid_hex(item_id)
+        _w_im = _s.get(Work, _wid_im) if _wid_im else None
+        if _w_im is not None and _mode_allows_work(_w_im, _s, allow_pending=True):
+            from ..services.backdrop_gallery import backdrop_tags
+            _tags = backdrop_tags(_s, _w_im, _backdrop_image_tag(_w_im))
+            _out_im = (
+                [{"ImageType": "Primary", "ImageIndex": 0,
+                  "ImageTag": _primary_image_tag(_w_im)}]
+                + [{"ImageType": "Backdrop", "ImageIndex": i, "ImageTag": tg}
+                   for i, tg in enumerate(_tags)]
+                + [{"ImageType": "Thumb", "ImageIndex": 0,
+                    "ImageTag": _thumb_image_tag(_w_im)}]
+            )
+            # Logo/Banner 有源才进清单，无源不编
+            for _kind in ("Logo", "Banner"):
+                _etag_im = _extra_image_tag(_w_im, _kind)
+                if _etag_im:
+                    _out_im.append({"ImageType": _kind, "ImageIndex": 0,
+                                    "ImageTag": _etag_im})
+            return _out_im
     tag = _cover_tag(item_id, item_id[:12], level=lv)
+    # v3.5.26 图片清单 tag 按图种区分（此前三图同 tag，
+    # 播放器缓存串图）
     return [
         {"ImageType": "Primary", "ImageIndex": 0, "ImageTag": tag},
-        {"ImageType": "Backdrop", "ImageIndex": 0, "ImageTag": tag},
+        {"ImageType": "Backdrop", "ImageIndex": 0,
+         "ImageTag": hashlib.md5(f"backdrop:{tag}".encode()).hexdigest()[:12]},
+        {"ImageType": "Thumb", "ImageIndex": 0,
+         "ImageTag": hashlib.md5(f"thumb:{tag}".encode()).hexdigest()[:12]},
     ]
 
 
@@ -4964,6 +7619,18 @@ _cover_resp_lock = threading.Lock()
 
 def _thumb_width(w: int) -> int:
     return w if w in _THUMB_WIDTHS else 0
+
+
+def _max_width_bucket(max_width: int) -> int:
+    """MaxWidth 缩放档（v3.5.26）：播放器标准参数此前被忽略，
+    海报墙全量重下原图。向下取最近缩略档，>=720 出原图。"""
+    mw = int(max_width or 0)
+    if mw <= 0 or mw >= 720:
+        return 0
+    for cand in _THUMB_WIDTHS:
+        if mw <= cand:
+            return cand
+    return 0
 
 
 def _resize_image_bytes(data: bytes, width: int) -> bytes:
@@ -5024,14 +7691,10 @@ def _cover_store(cache_key: str, content: bytes, content_type: str, width: int):
     return Response(content=content, media_type=content_type, headers=_image_cache_headers())
 
 
-@router.get("/Items/{item_id}/Images/{image_type}")
-@router.get("/emby/Items/{item_id}/Images/{image_type}")
-@router.get("/Items/{item_id}/Images/{image_type}/{index}")
-@router.get("/emby/Items/{item_id}/Images/{image_type}/{index}")
-def get_item_image(request: Request, item_id: str, image_type: str, index: int = 0, raw: int = Query(default=0),
-                   level: str = Query(default=""), tag: str = Query(default=""),
-                   w: int = Query(default=0)):
-    _tw = _thumb_width(w)
+def _get_item_image_impl(request: Request, item_id: str, image_type: str,
+                         index: int = 0, raw: int = 0, level: str = "",
+                         tag: str = "", w: int = 0, max_width: int = 0):
+    _tw = _thumb_width(w) or _max_width_bucket(max_width)
     # M1 强校验：若带 V3 凭据（单 scope 会话 / ApiToken / AdminToken），强制先过 authorize()
     if request.scope.get("vl_resolved_cred") is not None:
         from ..core.security import _enforce_v3_emby_authorize
@@ -5057,15 +7720,133 @@ def get_item_image(request: Request, item_id: str, image_type: str, index: int =
     if _strict_mode() or not _authed:
         with Session() as _s_img:
             _assert_mode_allows_item(_s_img, item_id, force=not _authed)
+            # v3.5.23 合集封面空间白名单：样本海报不跨空间（AV 文件夹
+            # 封面只进 AV，午夜子片单封面不进常规/AV，订阅封面不进 AV）
+            _mm_img = _effective_midnight_mode(_s_img)
+            if (_av_grp(item_id) or _av_cat_name(item_id)) and _mm_img != "av_only":
+                raise HTTPException(status_code=404, detail="image not found")
+            if _mm_img in ("living_room", "av_only") and (
+                    str(item_id).startswith((MID_REGION_PREFIX, MID_TIER_PREFIX))
+                    or _cat_from_id(str(item_id)) == "午夜剧场"):
+                raise HTTPException(status_code=404, detail="image not found")
+            if _mm_img == "av_only" and (
+                    item_id in (SUB_ROOT_ID, CAL_ROOT_ID, SUB_TODAY_ID, TV_ENT_ROOT_ID)
+                    or str(item_id).startswith((SUB_GROUP_PREFIX, CAL_DAY_PREFIX,
+                                                TV_ENT_PREFIX, FINE_VIEW_PREFIX,
+                                                TOP_GROUP_PREFIX, TOP_REGION_PREFIX,
+                                                CN_MOVIE_SUB_PREFIX, FOR_MOVIE_SUB_PREFIX))):
+                raise HTTPException(status_code=404, detail="image not found")
+            if not _authed:
+                # v3.5.23 未授权只允许常规作品海报：午夜/AV/待审核一律
+                # 404（此前存储模式 normal 时午夜海报未授权可取 200，
+                # AV 已拦同口径补齐午夜）
+                _wid_img = None
+                if str(item_id).startswith(EP_PREFIX):
+                    _eid_img = _parse_uuid_hex(str(item_id)[len(EP_PREFIX):])
+                    _ep_img = _s_img.get(Episode, _eid_img) if _eid_img else None
+                    _wid_img = _ep_img.work_id if _ep_img else None
+                elif str(item_id).startswith(SEASON_PREFIX):
+                    _wid_img = _parse_uuid_hex(
+                        str(item_id)[len(SEASON_PREFIX):].rsplit("_", 1)[0])
+                else:
+                    _wid_img = _parse_uuid_hex(str(item_id))
+                _w_img = _s_img.get(Work, _wid_img) if _wid_img else None
+                if _w_img is not None and not is_regular_visible(_w_img):
+                    raise HTTPException(status_code=404, detail="image not found")
+                if _w_img is None and _wid_img is not None:
+                    # 人物头像：仅在常规作品出现过的人物未授权可取，
+                    # 纯午夜/AV 人物（女优）未授权 404
+                    _ent_img = _person_index(_s_img).get(str(item_id).lower())
+                    if _ent_img is not None:
+                        _pwids = list(_ent_img.get("work_ids") or set())
+                        _prows = _s_img.scalars(
+                            select(Work).where(Work.work_id.in_(_pwids))).all() if _pwids else []
+                        if not any(is_regular_visible(_pw) for _pw in _prows):
+                            raise HTTPException(status_code=404, detail="image not found")
     raw_id = item_id
+    _season_num_img = None
     if raw_id.startswith(SEASON_PREFIX):
-        raw_id = raw_id[len(SEASON_PREFIX) :].rsplit("_", 1)[0]
+        _sp = raw_id[len(SEASON_PREFIX) :].rsplit("_", 1)
+        raw_id = _sp[0]
+        if len(_sp) == 2 and _sp[1].lstrip("-").isdigit():
+            _season_num_img = int(_sp[1])
+    # v3.5.25 季海报：有 TMDB 季图用季图，无则回退剧海报（下方）
+    if _season_num_img is not None and image_type.lower() == "primary" and _authed:
+        _wid_season = _parse_uuid_hex(raw_id)
+        if _wid_season:
+            with Session() as _s_season:
+                _w_season = _s_season.get(Work, _wid_season)
+                if _w_season is not None and _mode_allows_work(_w_season, _s_season, allow_pending=True):
+                    _sm_img = _season_meta(_w_season, _season_num_img)
+                    _pf = _sm_img.get("poster_file")
+                    if _pf is not None:
+                        return _thumb_file_response(_pf, _tw)
+    # v3.5.24 额外剧照（Backdrop index>=1）：空间校验已在上方完成，
+    # 再按作品所属空间复核，跨空间一律 404。
+    if index >= 1 and image_type.lower() == "backdrop":
+        _wid_bd = _parse_uuid_hex(raw_id)
+        if _wid_bd:
+            with Session() as _s_bd:
+                _w_bd = _s_bd.get(Work, _wid_bd)
+                if _w_bd is not None and _mode_allows_work(_w_bd, _s_bd, allow_pending=True):
+                    from ..services.backdrop_gallery import backdrop_extra_bytes
+                    _bd = backdrop_extra_bytes(_s_bd, _w_bd, index)
+                    if _bd:
+                        if _tw:
+                            _bd = _resize_image_bytes(_bd, _tw)
+                        return Response(content=_bd, media_type="image/jpeg",
+                                        headers=_image_cache_headers())
+        raise HTTPException(status_code=404, detail="image not found")
+    # v3.5.26 Logo/Banner：有源（meta.logo_path/banner_path
+    # URL 或 TMDB 路径）拉取落盘缓存，无源 404 不拿海报冒充
+    if image_type.lower() in ("logo", "banner"):
+        _wid_lb = _parse_uuid_hex(raw_id)
+        _kind_lb = image_type.capitalize()
+        with Session() as _s_lb:
+            _w_lb = _s_lb.get(Work, _wid_lb) if _wid_lb else None
+            if _w_lb is None or not _mode_allows_work(_w_lb, _s_lb, allow_pending=True):
+                raise HTTPException(status_code=404, detail="image not found")
+            _src_lb = _extra_image_source(_w_lb, _kind_lb)
+            if not _src_lb:
+                raise HTTPException(status_code=404, detail="image not found")
+            _fp_lb = (config.POSTER_DIR / "extra_images"
+                      / f"{_w_lb.work_id.hex}_{_kind_lb.lower()}_"
+                        f"{hashlib.md5(_src_lb.encode()).hexdigest()[:8]}.jpg")
+            try:
+                if _fp_lb.is_file() and _fp_lb.stat().st_size > 500:
+                    return _thumb_file_response(_fp_lb, _tw)
+                _url_lb = _src_lb if _src_lb.startswith("http") else \
+                    f"https://image.tmdb.org/t/p/original{_src_lb}"
+                with httpx.Client(timeout=8.0, trust_env=False,
+                                  follow_redirects=True) as _cli_lb:
+                    _r_lb = _cli_lb.get(_url_lb)
+                if _r_lb.status_code == 200 and len(_r_lb.content) > 500:
+                    _fp_lb.parent.mkdir(parents=True, exist_ok=True)
+                    _fp_lb.write_bytes(_r_lb.content)
+                    return _thumb_file_response(_fp_lb, _tw)
+            except HTTPException:
+                raise
+            except Exception:
+                pass
+            raise HTTPException(status_code=404, detail="image not found")
     if normalize_cover_level(level) or cover_level_from_tag(tag) \
             or not _is_promotable_cover_id(raw_id):
         _lv = _position_level(None, raw_id, level=level, tag=tag)
     else:
         with Session() as _s_lv:
             _lv = _position_level(_s_lv, raw_id, level=level, tag=tag)
+    if image_type.lower() == "primary" and _outside_lookup(raw_id):
+        with Session() as _s_out:
+            _ob = _outside_poster_bytes(_s_out, raw_id, _authed)
+        if _ob:
+            if _tw:
+                _ob = _resize_image_bytes(_ob, _tw)
+            return Response(content=_ob, media_type="image/jpeg",
+                            headers=_image_cache_headers())
+        _oent = _outside_lookup(raw_id) or {}
+        return Response(
+            content=_monogram_bytes(str(_oent.get("title") or "未入库")),
+            media_type="image/jpeg", headers=_image_cache_headers())
     _custom = load_custom_cover(_cover_mode(), raw_id, image_type, level=_lv) if _authed else None
     if _custom:
         _data, _ctype, _tag = _custom
@@ -5079,7 +7860,7 @@ def get_item_image(request: Request, item_id: str, image_type: str, index: int =
         )
     # v3.5.7 封面缓存命中（鉴权/空间校验已在上方完成，键含空间不串图）
     _cover_key = f"{_req_space}|{raw_id}|{image_type}|{_lv}|{_tw}|{int(_authed)}"
-    _is_cover_id = raw_id in (SUB_ROOT_ID, TV_ENT_ROOT_ID, COL_ROOT_ID, FAV_ROOT_ID, HISTORY_ID, REWATCH_ID, TRACK_ROOT_ID, MINE_ROOT_ID, RATING_ID, SUB_TODAY_ID, CAL_ROOT_ID, WATCHLIST_ID, WATCHING_ID) or raw_id.startswith(
+    _is_cover_id = raw_id in (SUB_ROOT_ID, TV_ENT_ROOT_ID, COL_ROOT_ID, FAV_ROOT_ID, HISTORY_ID, REWATCH_ID, TRACK_ROOT_ID, MINE_ROOT_ID, RATING_ID, PENDING_ID, SUB_TODAY_ID, CAL_ROOT_ID, WATCHLIST_ID, WATCHING_ID) or raw_id.startswith(
         (DYN_PREFIX, SUB_GROUP_PREFIX, MID_REGION_PREFIX, MID_TIER_PREFIX, USER_SMART_PREFIX,
          TV_ENT_PREFIX, FINE_VIEW_PREFIX, CN_MOVIE_SUB_PREFIX, FOR_MOVIE_SUB_PREFIX,
          TOP_GROUP_PREFIX, TOP_REGION_PREFIX, AV_GRP_PREFIX, AV_CAT_PREFIX, COL_PREFIX,
@@ -5121,14 +7902,19 @@ def get_item_image(request: Request, item_id: str, image_type: str, index: int =
                         return _thumb_file_response(fp_old, _tw)
     with Session() as s:
         w = None
-        if raw_id in (SUB_ROOT_ID, TV_ENT_ROOT_ID, COL_ROOT_ID, FAV_ROOT_ID, HISTORY_ID, REWATCH_ID, TRACK_ROOT_ID, MINE_ROOT_ID, RATING_ID) or raw_id.startswith(
+        if raw_id in (SUB_ROOT_ID, TV_ENT_ROOT_ID, COL_ROOT_ID, FAV_ROOT_ID, HISTORY_ID, REWATCH_ID, TRACK_ROOT_ID, MINE_ROOT_ID, RATING_ID, PENDING_ID) or raw_id.startswith(
             (DYN_PREFIX, SUB_GROUP_PREFIX, MID_REGION_PREFIX, MID_TIER_PREFIX, USER_SMART_PREFIX,
              TV_ENT_PREFIX, FINE_VIEW_PREFIX, CN_MOVIE_SUB_PREFIX, FOR_MOVIE_SUB_PREFIX,
              TOP_GROUP_PREFIX, TOP_REGION_PREFIX, AV_GRP_PREFIX, AV_CAT_PREFIX)
         ) or _cat_from_id(raw_id):
             _dead = _active_tombstone_work_ids(s)
             _label, _count, _sample_ids = "片单", 0, []
-            if raw_id in (HISTORY_ID, REWATCH_ID, RATING_ID):
+            if raw_id == PENDING_ID:
+                _label = "待审核"
+                _ids = _parent_work_ids(s, _dead, PENDING_ID) or []
+                _count = len(_ids)
+                _sample_ids = _ids[:8]
+            elif raw_id in (HISTORY_ID, REWATCH_ID, RATING_ID):
                 _label = {"cat_history": "观看历史", "cat_rewatch": "百看不厌", "cat_ratings": "评分中心"}[raw_id]
                 _ids = (_history_work_ids(s, _dead) if raw_id == HISTORY_ID
                         else _rated_work_ids(s, _dead) if raw_id == RATING_ID
@@ -5163,7 +7949,9 @@ def get_item_image(request: Request, item_id: str, image_type: str, index: int =
             elif _av_grp(raw_id) or _av_cat_name(raw_id):
                 from ..infra.av_store import query_av_by_category
                 _label = _av_grp(raw_id)[0] if _av_grp(raw_id) else _av_cat_name(raw_id)
-                _ids = [w.work_id for w, _m in query_av_by_category(s, _label)]
+                _ids = [w.work_id for w, _m in query_av_by_category(s, _label)
+                        if w.work_id not in _dead
+                        and getattr(w, "review_status", "") != "pending"]
                 _count = len(_ids)
                 _sample_ids = _ids[:8]
             elif _cat_from_id(raw_id):
@@ -5276,11 +8064,30 @@ def get_item_image(request: Request, item_id: str, image_type: str, index: int =
             ep = s.get(Episode, eid) if eid else None
             if ep:
                 w = s.get(Work, ep.work_id)
+                # v3.5.25 集剧照：Primary/Thumb 优先 still_path 剧照
+                if w is not None and image_type.lower() in ("primary", "thumb") \
+                        and _mode_allows_work(w, s, allow_pending=True):
+                    _still = _episode_still_bytes(ep)
+                    if _still:
+                        if _tw:
+                            _still = _resize_image_bytes(_still, _tw)
+                        return Response(content=_still, media_type="image/jpeg",
+                                        headers=_image_cache_headers())
             elif eid:
                 w, _ep_synth = _synthetic_episode(s, eid)
         else:
             wid = _parse_uuid_hex(raw_id)
             w = s.get(Work, wid) if wid else None
+        if w is not None:
+            # P0-8 / C1：无论是否走无前缀 /emby/Items/{id}/Images/，必须按当前用户授权与空间前缀复核作品空间
+            from ..core.security import enforce_work_space_access
+            from ..services.classifier import is_av_visible
+            if _req_space == "" and is_av_visible(w):
+                raise HTTPException(status_code=404, detail="image not found")
+            try:
+                enforce_work_space_access(w, session=s, request=request)
+            except HTTPException:
+                raise HTTPException(status_code=404, detail="image not found")
         if not w:
             avatar = _person_avatar_bytes(s, raw_id)
             if avatar:
@@ -5288,6 +8095,27 @@ def get_item_image(request: Request, item_id: str, image_type: str, index: int =
                                 headers=_image_cache_headers())
             named = _named_entity_dto(s, raw_id, get_server_id(s))
             if named:
+                # v3.5.25 Genre/Studio/Tag/Year 有图：成员样本渲染
+                # 封面（计数按空间），无样本回退首字图
+                try:
+                    _rows_n, _tot_n = _query_works(
+                        s, parent_id=raw_id, limit=8,
+                        sort_by="CommunityRating", sort_order="Descending")
+                    if _rows_n:
+                        _content_n, _ctype_n = get_or_render_collection_cover(
+                            s, title=named["Name"],
+                            count=int(named.get("ChildCount") or _tot_n),
+                            sample_works=list(_rows_n),
+                            subtitle="自动整理 · 媒体库映射",
+                            smart_key=raw_id, variant="poster",
+                            level="secondary")
+                        if _tw and _ctype_n.startswith("image/"):
+                            _content_n = _resize_image_bytes(_content_n, _tw)
+                            _ctype_n = "image/jpeg"
+                        return Response(content=_content_n, media_type=_ctype_n,
+                                        headers=_image_cache_headers())
+                except Exception:
+                    pass
                 return Response(content=_monogram_bytes(named["Name"]),
                                 media_type="image/jpeg",
                                 headers=_image_cache_headers())
@@ -5315,6 +8143,49 @@ def get_item_image(request: Request, item_id: str, image_type: str, index: int =
         media_type=content_type,
         headers=_image_cache_headers(),
     )
+
+
+@router.get("/Items/{item_id}/Images/{image_type}")
+@router.get("/emby/Items/{item_id}/Images/{image_type}")
+@router.get("/Items/{item_id}/Images/{image_type}/{index}")
+@router.get("/emby/Items/{item_id}/Images/{image_type}/{index}")
+def get_item_image(request: Request, item_id: str, image_type: str,
+                   index: int = 0, raw: int = Query(default=0),
+                   level: str = Query(default=""), tag: str = Query(default=""),
+                   w: int = Query(default=0),
+                   MaxWidth: int = Query(default=0),
+                   MaxHeight: int = Query(default=0),
+                   Width: int = Query(default=0)):
+    """取图入口（v3.5.26）：MaxWidth/Width 缩放 + ETag/304。
+    此前忽略 MaxWidth 无 ETag，海报墙每次全量重下原图。"""
+    resp = _get_item_image_impl(
+        request, item_id, image_type, index=index, raw=raw, level=level,
+        tag=tag, w=w, max_width=MaxWidth or Width)
+    # ETag：FileResponse 用文件指纹，Response 用内容哈希
+    etag = ""
+    try:
+        _fp = getattr(resp, "path", None)
+        if _fp:
+            import os as _os
+            _st = _os.stat(_fp)
+            etag = hashlib.md5(
+                f"{_fp}:{_st.st_size}:{_st.st_mtime_ns}".encode()
+            ).hexdigest()[:20]
+        elif getattr(resp, "body", None):
+            etag = hashlib.md5(resp.body).hexdigest()[:20]
+    except Exception:
+        etag = ""
+    if etag:
+        quoted = f'"{etag}"'
+        inm = str(request.headers.get("if-none-match") or "")
+        if quoted in inm or etag in inm:
+            return Response(status_code=304, headers={
+                **_image_cache_headers(), "ETag": quoted})
+        try:
+            resp.headers["ETag"] = quoted
+        except Exception:
+            pass
+    return resp
 
 
 def _cover_target_known(session, item_id: str) -> bool:
@@ -5422,7 +8293,7 @@ def _resolve_work_id_from_item(session, item_id: str) -> Optional[uuid.UUID]:
 
 def _sync_series_played_from_episodes(session, work: Work, now) -> None:
     """若剧集所有正片集均已观看，自动将整剧标记为已看（触发从待观看归入对应媒体库）。"""
-    if work.media_type != "tv":
+    if not _player_is_series(work):
         return
     total_eps = session.scalar(
         select(func.count(Episode.episode_id)).where(Episode.work_id == work.work_id, Episode.season_number > 0)
@@ -5445,11 +8316,101 @@ def _set_favorite(item_id: str, fav: bool) -> Dict[str, Any]:
     with Session() as s:
         _assert_mode_allows_item(s, item_id)
         wid = _resolve_work_id_from_item(s, item_id)
+        if not wid and _outside_lookup(item_id):
+            # v3.5.31 合成条目点收藏：登记意向入账（播放器收藏=想看），
+            # 此后走账本正常口径；取消收藏无账本时幂等返回。
+            _oent = _outside_lookup(item_id) or {}
+            _ospace, _oamode = _outside_space(s)
+            if str(_oent.get("_space") or "") != _ospace:
+                raise HTTPException(status_code=404, detail="item not found")
+            if not fav:
+                return {"PlaybackPositionTicks": 0, "PlayCount": 0,
+                        "IsFavorite": False, "Played": False, "Key": item_id}
+            if _ospace == "av":
+                from ..models.schema import AvWorkMeta as _AvMeta
+                _code = str(_oent.get("number") or "").strip().upper()
+                _exist = s.scalars(
+                    select(Work).join(_AvMeta, _AvMeta.work_id == Work.work_id)
+                    .where(_AvMeta.canonical_code == _code,
+                           Work.merged_into_work_id.is_(None))).first()
+                if _exist is not None:
+                    wid = _exist.work_id
+                else:
+                    _nw = Work(
+                        work_id=uuid.uuid4(), media_type="movie",
+                        canonical_title=str(_oent.get("title") or _code),
+                        year=_oent.get("year"), overview=str(_oent.get("overview") or ""),
+                        rating=_oent.get("rating"),
+                        primary_category="AV", classification_state="av",
+                        review_status="confirmed", asset_status="intent",
+                        genres=[], meta_json={"av_people": [{
+                            "name": str(_oent.get("_person_name") or ""),
+                            "role": "女优", "type": "Actor"}]})
+                    s.add(_nw)
+                    s.flush()
+                    s.add(_AvMeta(
+                        work_id=_nw.work_id, canonical_code=_code,
+                        primary_av_category=str(_oent.get("primary_av_category") or "有码"),
+                        studio=str(_oent.get("studio") or ""),
+                        release_date=str(_oent.get("release_date") or ""),
+                        actresses=[str(_oent.get("_person_name") or "")],
+                        has_zh_sub=bool(_oent.get("has_zh_sub"))))
+                    wid = _nw.work_id
+            else:
+                from ..services.sync_engine import _find_or_create_work
+                _dead_o = set(s.scalars(select(Tombstone.work_id).where(
+                    Tombstone.active.is_(True), Tombstone.scope == "work",
+                    Tombstone.work_id.is_not(None))).all())
+                # v3.5.35 午夜空间点收藏归午夜（与 Web 人物想看同口径），
+                # 不靠 TMDB adult 标记，防三级片无信号混进常规收藏。
+                _o_midnight = bool(_oent.get("adult")) or _ospace == "midnight"
+                _nw2, _is_new_o = _find_or_create_work(
+                    s, media_type=("movie" if _oent.get("media_type") == "movie" else "tv"),
+                    title=str(_oent.get("title") or ""), year=_oent.get("year"),
+                    genres=["情色"] if _o_midnight else [],
+                    meta_json={"midnight_intake": True} if _o_midnight else None,
+                    tmdb_id=str(_oent.get("tmdb_id") or ""),
+                    intake_kind="person_want",
+                    intake_label=f"播放器人物全集收藏想看:{_oent.get('_person_name')}",
+                    asset_status="intent", dead_work_ids=_dead_o)
+                if _nw2 is None:
+                    raise HTTPException(status_code=409,
+                                        detail="该作品已手动删除（墓碑），不自动加回")
+                if _oent.get("poster_path") and not _nw2.poster_path:
+                    _nw2.poster_path = (
+                        f"https://image.tmdb.org/t/p/w500{_oent['poster_path']}")
+                _meta_o = dict(_nw2.meta_json or {})
+                _ppl_o = list(_meta_o.get("people") or [])
+                if not any(isinstance(x, dict) and str(
+                        x.get("Name") or "").strip().lower()
+                        == str(_oent.get("_person_name") or "").lower()
+                        for x in _ppl_o):
+                    _ppl_o.append({"Name": str(_oent.get("_person_name") or ""),
+                                   "Role": "演员", "Type": "Actor"})
+                    _meta_o["people"] = _ppl_o
+                    _nw2.meta_json = _meta_o
+                wid = _nw2.work_id
+            _ow = s.get(Work, wid)
+            # C7 契约：VL 映射虚拟服（含库外人物全集）点红心 = 真收藏 loved
+            apply_work_favorite(s, _ow, True, note="VL 虚拟服人物全集收藏",
+                                loved=True)
+            s.commit()
+            if _ospace == "av":
+                try:
+                    from ..services.avdb_sync import (
+                        maybe_auto_subscribe_on_favorite)
+                    maybe_auto_subscribe_on_favorite(s, _ow)
+                except Exception:
+                    pass
+            invalidate_light_caches(wid, {})
+            _OUTSIDE_PERSON_CACHE.clear()
+            return {"PlaybackPositionTicks": 0, "PlayCount": 0,
+                    "IsFavorite": True, "Played": False, "Key": item_id}
         if not wid:
             # 兼容 Vidora 对演职员（Person）点击收藏/取消收藏
             fav_persons = get_favorite_persons(s)
             pid_low = item_id.strip().lower()
-            _scope = "midnight" if _effective_midnight_mode(s) == "midnight_only" else "regular"
+            _scope = _person_fav_scope_for_mode(_effective_midnight_mode(s))
             if not fav:
                 next_p = [p for p in fav_persons if not (
                     str(p.get("person_id") or "").lower() == pid_low
@@ -5462,25 +8423,30 @@ def _set_favorite(item_id: str, fav: bool) -> Dict[str, Any]:
                 if any(str(p.get("person_id") or "").lower() == pid_low
                        and person_fav_scope(p) == _scope for p in fav_persons):
                     return {"PlaybackPositionTicks": 0, "PlayCount": 0, "IsFavorite": True, "Played": False, "Key": item_id}
-                for w_row in s.scalars(select(Work).where(Work.merged_into_work_id.is_(None))).all():
-                    for p in ((w_row.meta_json or {}).get("people") or []):
-                        if isinstance(p, dict) and p.get("Name") and _det_id("person", str(p["Name"])).lower() == pid_low:
-                            fav_persons.insert(0, {
-                                "person_id": _det_id("person", str(p["Name"])),
-                                "name": str(p["Name"]).strip(),
-                                "role": "导演" if p.get("Type") == "Director" else "演员",
-                                "note": "",
-                                "created_at": utcnow().isoformat(),
-                                "scope": _scope,
-                            })
-                            save_favorite_persons(s, fav_persons)
-                            invalidate_light_caches()
-                            return {"PlaybackPositionTicks": 0, "PlayCount": 0, "IsFavorite": True, "Played": False, "Key": item_id}
+                # 人物索引统一口径（v3.5.17，含 av_people/actresses）；
+                # 且须在本空间有作品才写入，防跨空间收藏污染。
+                _ent = _person_index(s).get(pid_low)
+                if _ent and _ent.get("work_ids"):
+                    _rows = s.scalars(select(Work).where(
+                        Work.work_id.in_(list(_ent["work_ids"])))).all()
+                    if any(_mode_allows_work(_w, s) for _w in _rows):
+                        fav_persons.insert(0, {
+                            "person_id": _det_id("person", _ent["name"]),
+                            "name": _ent["name"],
+                            "role": "导演" if _ent.get("type") == "Director" else "演员",
+                            "note": "",
+                            "created_at": utcnow().isoformat(),
+                            "scope": _scope,
+                        })
+                        save_favorite_persons(s, fav_persons)
+                        invalidate_light_caches()
+                        return {"PlaybackPositionTicks": 0, "PlayCount": 0, "IsFavorite": True, "Played": False, "Key": item_id}
             raise HTTPException(status_code=404, detail="item not found")
         w = s.get(Work, wid)
         if not w:
             raise HTTPException(status_code=404, detail="work not found")
-        intent = apply_work_favorite(s, w, fav, note="Vidora/Emby 收藏", loved=False)  # v2.5.90 播放器收藏=want 想看，VL 再点升级真收藏
+        # C7 契约：VL 映射的三个虚拟服主动收藏 = 真收藏 loved（不随看完自动消退）
+        intent = apply_work_favorite(s, w, fav, note="VL 虚拟服收藏", loved=True)
         if not _users.is_admin():
             s.commit()
             _wq_ok = refresh_watch_queue_entry(s, wid)
@@ -5517,7 +8483,7 @@ def _set_favorite(item_id: str, fav: bool) -> Dict[str, Any]:
                 s.delete(f_row)
         s.commit()
         _wq_ok = refresh_watch_queue_entry(s, wid)
-        invalidate_light_caches(wid, {}, watch_queue=not _wq_ok)
+        invalidate_light_caches(wid, {}, watch_queue=not _wq_ok, history=True)
         pos = int(w.playback_position_ticks or 0)
         played = bool(w.is_played)
         lp = _fmt_emby_dt(w.last_played_at) if w.last_played_at else None
@@ -5550,8 +8516,11 @@ def unmark_favorite(user_id: str, item_id: str):
 
 
 def _set_played_overlay(item_id: str, played: bool) -> Dict[str, Any]:
-    """普通用户已看标记走 overlay，绝不写共享 works/episodes。"""
+    """普通用户已看标记走 overlay，绝不写共享 works/episodes。
+    v3.5.26 重复已看/未看幂等：无状态迁移不写 WatchEvent、
+    不重复 rewatch_count+1。"""
     now = utcnow()
+    _changed = False
     with Session() as s:
         _assert_mode_allows_item(s, item_id)
         wid = None
@@ -5571,10 +8540,12 @@ def _set_played_overlay(item_id: str, played: bool) -> Dict[str, Any]:
             for e in s.scalars(select(Episode).where(
                     Episode.work_id == wid, Episode.season_number == int(parts[1]))).all():
                 es = _users.get_episode_state(s, e.episode_id)
-                es.is_played = played
-                if played:
-                    es.playback_position_ticks = 0
-                    es.last_played_at = now
+                if bool(es.is_played) != played:
+                    _changed = True
+                    es.is_played = played
+                    if played:
+                        es.playback_position_ticks = 0
+                        es.last_played_at = now
         else:
             wid = _parse_uuid_hex(item_id)
             w0 = s.get(Work, wid) if wid else None
@@ -5586,29 +8557,36 @@ def _set_played_overlay(item_id: str, played: bool) -> Dict[str, Any]:
                 raise HTTPException(status_code=404, detail="work not found")
             if w0:
                 st = _users.get_work_state(s, wid)
-                st.is_played = played
-                if played:
-                    st.playback_position_ticks = 0
-                    st.last_played_at = now
-                    st.rewatch_count = int(st.rewatch_count or 0) + 1
-                    clear_want_favorite_on_finished(s, w0)
-                if w0.media_type == "tv":
+                if bool(st.is_played) != played:
+                    _changed = True
+                    st.is_played = played
+                    if played:
+                        st.playback_position_ticks = 0
+                        st.last_played_at = now
+                        st.rewatch_count = int(st.rewatch_count or 0) + 1
+                        clear_want_favorite_on_finished(s, w0)
+                if _player_is_series(w0):
                     for e in s.scalars(select(Episode).where(Episode.work_id == wid)).all():
                         es = _users.get_episode_state(s, e.episode_id)
-                        es.is_played = played
-                        if played:
-                            es.playback_position_ticks = 0
-                            es.last_played_at = now
+                        if bool(es.is_played) != played:
+                            _changed = True
+                            es.is_played = played
+                            if played:
+                                es.playback_position_ticks = 0
+                                es.last_played_at = now
         if ep is not None:
             es = _users.get_episode_state(s, ep.episode_id)
-            es.is_played = played
-            if played:
-                es.playback_position_ticks = 0
-                es.last_played_at = now
-            s.add(WatchEvent(work_id=wid, episode_id=ep.episode_id,
-                             kind="played" if played else "unplayed",
-                             user_id=_users.current_user_id()))
-        else:
+            if bool(es.is_played) != played:
+                _changed = True
+                es.is_played = played
+                if played:
+                    es.playback_position_ticks = 0
+                    es.last_played_at = now
+            if _changed:
+                s.add(WatchEvent(work_id=wid, episode_id=ep.episode_id,
+                                 kind="played" if played else "unplayed",
+                                 user_id=_users.current_user_id()))
+        elif _changed:
             s.add(WatchEvent(work_id=wid, kind="played" if played else "unplayed",
                              user_id=_users.current_user_id()))
         st = _users.get_work_state(s, wid)
@@ -5647,12 +8625,14 @@ def _set_played(item_id: str, played: bool) -> Dict[str, Any]:
             ep = s.get(Episode, eid) if eid else None
             if not ep:
                 raise HTTPException(status_code=404, detail="episode not found")
-            _mark_manual_lock(ep, played, now)
-            s.add(WatchEvent(work_id=ep.work_id, episode_id=ep.episode_id, kind="played" if played else "unplayed"))
+            _ep_changed = bool(ep.is_played) != played
+            if _ep_changed:
+                _mark_manual_lock(ep, played, now)
+                s.add(WatchEvent(work_id=ep.work_id, episode_id=ep.episode_id, kind="played" if played else "unplayed"))
             w = s.get(Work, ep.work_id)
-            if w and played:
+            if w and played and _ep_changed:
                 _sync_series_played_from_episodes(s, w, now)
-            elif w and not played:
+            elif w and not played and _ep_changed:
                 w.is_played = False
             s.commit()
             if w:
@@ -5677,13 +8657,17 @@ def _set_played(item_id: str, played: bool) -> Dict[str, Any]:
                 raise HTTPException(status_code=404, detail="season not found")
             snum = int(parts[1])
             eps = s.scalars(select(Episode).where(Episode.work_id == wid, Episode.season_number == snum)).all()
+            _season_changed = False
             for ep in eps:
-                _mark_manual_lock(ep, played, now)
-            if played:
-                _sync_series_played_from_episodes(s, w, now)
-            else:
-                w.is_played = False
-            s.add(WatchEvent(work_id=wid, kind="played" if played else "unplayed"))
+                if bool(ep.is_played) != played:
+                    _season_changed = True
+                    _mark_manual_lock(ep, played, now)
+            if _season_changed:
+                if played:
+                    _sync_series_played_from_episodes(s, w, now)
+                else:
+                    w.is_played = False
+                s.add(WatchEvent(work_id=wid, kind="played" if played else "unplayed"))
             s.commit()
             patch_work_snapshot(wid, {"is_played": bool(w.is_played),
                                       "last_played_at": w.last_played_at})
@@ -5706,15 +8690,21 @@ def _set_played(item_id: str, played: bool) -> Dict[str, Any]:
                 return _set_played(f"{EP_PREFIX}{ep.episode_id.hex}", played)
         if not w:
             raise HTTPException(status_code=404, detail="work not found")
-        _mark_manual_lock(w, played, now)
-        if played:
-            w.rewatch_count = int(w.rewatch_count or 0) + 1
-            clear_want_favorite_on_finished(s, w)
-        if w.media_type == "tv":
+        _work_changed = bool(w.is_played) != played
+        _eps_changed = False
+        if _work_changed:
+            _mark_manual_lock(w, played, now)
+            if played:
+                w.rewatch_count = int(w.rewatch_count or 0) + 1
+                clear_want_favorite_on_finished(s, w)
+        if _player_is_series(w):
             for ep in s.scalars(select(Episode).where(Episode.work_id == wid)).all():
-                _mark_manual_lock(ep, played, now)
-        s.merge(WatchState(work_id=wid, status="watched" if played else "unwatched", progress_seconds=0))
-        s.add(WatchEvent(work_id=wid, kind="played" if played else "unplayed"))
+                if bool(ep.is_played) != played:
+                    _eps_changed = True
+                    _mark_manual_lock(ep, played, now)
+        if _work_changed or _eps_changed:
+            s.merge(WatchState(work_id=wid, status="watched" if played else "unwatched", progress_seconds=0))
+            s.add(WatchEvent(work_id=wid, kind="played" if played else "unplayed"))
         s.commit()
         patch_work_snapshot(wid, {"is_played": bool(w.is_played),
                                   "is_favorite": bool(w.is_favorite),
@@ -5724,7 +8714,7 @@ def _set_played(item_id: str, played: bool) -> Dict[str, Any]:
         _wq_ok = refresh_watch_queue_entry(s, wid)
         invalidate_light_caches(wid, {}, watch_queue=not _wq_ok, history=True)
         from ..services.classifier import is_av_visible
-        if played and not is_av_visible(w):
+        if played and _work_changed and not is_av_visible(w):
             push_trakt_watched_async(wid)
         return {
             "PlaybackPositionTicks": 0,
@@ -5772,19 +8762,34 @@ def _set_rating(item_id: str, rating) -> Dict[str, Any]:
                 fv = float(rating)
             except Exception:
                 raise HTTPException(status_code=400, detail="bad rating")
-            val = None if fv <= 0 else max(1, min(10, int(round(fv))))
+            # v3.5.26 7.5 不进位 8：定稿自动收藏只认原始 >=8。
+            # 超管 Float 存 7.5；普通用户 Integer 截断存 7（半星限制）。
+            if fv <= 0:
+                val = None
+            elif _users.is_admin():
+                val = max(1.0, min(10.0, fv))
+                if float(val).is_integer():
+                    val = int(val)
+            else:
+                val = max(1, min(10, int(fv)))
         t.personal_rating = val
         t.personal_rating_updated_at = utcnow()
-        if val == 10:
+        # C8 契约：评分 ≥ 9 分自动标「值得重刷」进入「百看不厌」
+        if val is not None and float(val) >= 9:
             t.rewatch_worthy = True
         maybe_rating_auto_favorite(s, w)
         s.commit()
         if _users.is_admin():
             if val:
-                push_trakt_rating_async(wid, int(val), rated_at=t.personal_rating_updated_at)
+                push_trakt_rating_async(wid, int(float(val)), rated_at=t.personal_rating_updated_at)
             else:
                 push_trakt_rating_remove_async(wid)
-        _fields = {"personal_rating": val, "is_favorite": bool(t.is_favorite)} if _users.is_admin() else {}
+        _fields = {
+            "personal_rating": val,
+            "rewatch_worthy": bool(t.rewatch_worthy),
+            "is_favorite": bool(t.is_favorite),
+            "meta_json": dict(t.meta_json or {}),
+        } if _users.is_admin() else {}
         _wq_ok = refresh_watch_queue_entry(s, wid)
         invalidate_light_caches(wid, _fields, watch_queue=not _wq_ok)
         out = {"PlaybackPositionTicks": int(getattr(t, "playback_position_ticks", 0) or 0),
@@ -5794,6 +8799,127 @@ def _set_rating(item_id: str, rating) -> Dict[str, Any]:
         if val:
             out["Rating"] = float(val)
         return out
+
+
+def _current_userdata(item_id: str) -> Dict[str, Any]:
+    """v3.5.26 回读真实 UserData（当前用户口径）；不存在 404。
+    此前 UserData POST 无字段回写死假状态、进度字段被忽略。"""
+    with Session() as s:
+        _assert_mode_allows_item(s, item_id)
+        wid = _resolve_work_id_from_item(s, item_id)
+        if not wid:
+            raise HTTPException(status_code=404, detail="item not found")
+        w = s.get(Work, wid)
+        if not w:
+            raise HTTPException(status_code=404, detail="item not found")
+        ep = None
+        if item_id.startswith(EP_PREFIX):
+            eid = _parse_uuid_hex(item_id[len(EP_PREFIX):])
+            ep = s.get(Episode, eid) if eid else None
+        elif not item_id.startswith(SEASON_PREFIX):
+            _raw = _parse_uuid_hex(item_id)
+            if _raw and _raw != wid:
+                ep = s.get(Episode, _raw)
+        if _users.is_admin():
+            src = ep or w
+            pos = int(getattr(src, "playback_position_ticks", 0) or 0)
+            played = bool(getattr(src, "is_played", False))
+            fav = bool(w.is_favorite)
+            rating = getattr(w, "personal_rating", None)
+            last = getattr(src, "last_played_at", None)
+            play_count = int(getattr(w, "rewatch_count", 0) or 0)
+            if item_id.startswith(SEASON_PREFIX):
+                _snum = int(item_id[len(SEASON_PREFIX):].rsplit("_", 1)[1])
+                _eps = s.scalars(select(Episode).where(
+                    Episode.work_id == wid,
+                    Episode.season_number == _snum)).all()
+                played = bool(_eps) and all(e.is_played for e in _eps)
+                pos = 0
+        else:
+            st = _users.get_work_state(s, wid)
+            fav = bool(st.is_favorite)
+            rating = st.personal_rating
+            play_count = int(st.rewatch_count or 0)
+            if ep is not None:
+                es = _users.get_episode_state(s, ep.episode_id)
+                pos = int(es.playback_position_ticks or 0)
+                played = bool(es.is_played)
+                last = es.last_played_at
+            elif item_id.startswith(SEASON_PREFIX):
+                _snum = int(item_id[len(SEASON_PREFIX):].rsplit("_", 1)[1])
+                _eps = s.scalars(select(Episode).where(
+                    Episode.work_id == wid,
+                    Episode.season_number == _snum)).all()
+                _states = [_users.get_episode_state(s, e.episode_id) for e in _eps]
+                played = bool(_states) and all(x.is_played for x in _states)
+                pos = 0
+                last = st.last_played_at
+            else:
+                pos = int(st.playback_position_ticks or 0)
+                played = bool(st.is_played)
+                last = st.last_played_at
+        out: Dict[str, Any] = {
+            "PlaybackPositionTicks": pos,
+            "PlayCount": max(play_count, 1 if played else 0),
+            "IsFavorite": fav, "Played": played,
+            "PlayedPercentage": 100.0 if played else 0.0,
+            "Key": item_id,
+        }
+        if rating:
+            out["Rating"] = float(rating)
+        if last:
+            out["LastPlayedDate"] = _fmt_emby_dt(last)
+        return out
+
+
+def _set_progress(item_id: str, pos: int, play_count=None) -> None:
+    """v3.5.26 UserData/Sessions 进度写入（含 0 清断点）。"""
+    pos = max(0, int(pos or 0))
+    now = utcnow()
+    with Session() as s:
+        _assert_mode_allows_item(s, item_id)
+        wid = _resolve_work_id_from_item(s, item_id)
+        if not wid:
+            raise HTTPException(status_code=404, detail="item not found")
+        w = s.get(Work, wid)
+        if not w:
+            raise HTTPException(status_code=404, detail="item not found")
+        ep = None
+        if item_id.startswith(EP_PREFIX):
+            eid = _parse_uuid_hex(item_id[len(EP_PREFIX):])
+            ep = s.get(Episode, eid) if eid else None
+        elif not item_id.startswith(SEASON_PREFIX):
+            _raw = _parse_uuid_hex(item_id)
+            if _raw and _raw != wid:
+                ep = s.get(Episode, _raw)
+        if _users.is_admin():
+            src = ep or w
+            src.playback_position_ticks = pos
+            if pos > 0:
+                src.last_played_at = now
+            if play_count is not None and ep is None:
+                w.rewatch_count = max(0, int(play_count))
+            if ep is None and _player_is_movie(w):
+                s.merge(WatchState(
+                    work_id=wid,
+                    status="watched" if w.is_played else "watching",
+                    progress_seconds=pos // 10_000_000))
+        else:
+            if ep is not None:
+                es = _users.get_episode_state(s, ep.episode_id)
+                es.playback_position_ticks = pos
+                if pos > 0:
+                    es.last_played_at = now
+            else:
+                st = _users.get_work_state(s, wid)
+                st.playback_position_ticks = pos
+                if pos > 0:
+                    st.last_played_at = now
+                if play_count is not None:
+                    st.rewatch_count = max(0, int(play_count))
+        s.commit()
+        _wq_ok = refresh_watch_queue_entry(s, wid)
+        invalidate_light_caches(wid, {}, watch_queue=not _wq_ok, history=True)
 
 @router.post("/Users/{user_id}/Items/{item_id}/UserData", dependencies=[Depends(require_emby_auth)])
 @router.post("/emby/Users/{user_id}/Items/{item_id}/UserData", dependencies=[Depends(require_emby_auth)])
@@ -5805,18 +8931,109 @@ async def update_item_userdata(user_id: str, item_id: str, request: Request):
     except Exception:
         body = {}
     def _userdata_sync():
-        res: Dict[str, Any] = {}
+        # v3.5.26 不存在 404；进度/PlayCount 生效；回真实状态
+        _current_userdata(item_id)
         if "IsFavorite" in body:
-            res = _set_favorite(item_id, bool(body["IsFavorite"]))
+            _set_favorite(item_id, bool(body["IsFavorite"]))
         if "Played" in body:
-            res = _set_played(item_id, bool(body["Played"]))
+            _set_played(item_id, bool(body["Played"]))
         if "Rating" in body:
-            res = _set_rating(item_id, body.get("Rating"))
-        if not res:
-            res = {"PlaybackPositionTicks": 0, "PlayCount": 0, "IsFavorite": False, "Played": False, "Key": item_id}
-        return res
+            _set_rating(item_id, body.get("Rating"))
+        _pos = body.get("PlaybackPositionTicks", body.get("PositionTicks"))
+        _pc = body.get("PlayCount")
+        if _pos is not None or _pc is not None:
+            try:
+                _pos_i = int(float(_pos)) if _pos is not None else None
+            except Exception:
+                raise HTTPException(status_code=400, detail="bad position")
+            if _pos_i is None:
+                _pos_i = _current_userdata(item_id)["PlaybackPositionTicks"]
+            _set_progress(item_id, _pos_i, play_count=_pc)
+        return _current_userdata(item_id)
     return await run_in_threadpool(_userdata_sync)
 
+
+
+# v3.5.26 Sessions 注册表（进程内）：分事件 start/progress/
+# stopped/ping，GET /Sessions 返回未过期会话。此前四端点共用
+# 不分事件、PositionTicks=0 被丢弃、无 GET /Sessions。
+_session_registry: Dict[str, Dict[str, Any]] = {}
+_session_registry_lock = threading.Lock()
+
+
+def _session_event_from_path(path: str) -> str:
+    pth = str(path or "").rstrip("/").lower()
+    if pth.endswith("/progress"):
+        return "progress"
+    if pth.endswith("/stopped"):
+        return "stopped"
+    if pth.endswith("/ping"):
+        return "ping"
+    return "start"
+
+
+def _touch_session_registry(request, body, event, item_id, pos):
+    now = utcnow()
+    ident = {}
+    try:
+        ident = parse_emby_client_identity(
+            request.headers.get("x-emby-authorization")
+            or request.headers.get("authorization") or "") or {}
+    except Exception:
+        ident = {}
+    device_id = str(body.get("DeviceId") or ident.get("deviceid")
+                    or request.headers.get("x-emby-device-id") or "")
+    client = str(body.get("Client") or ident.get("client")
+                 or request.headers.get("x-emby-client") or "")
+    device_name = str(body.get("DeviceName") or ident.get("device")
+                      or request.headers.get("x-emby-device-name") or "")
+    uid = str(_users.current_user_id() or EMBY_USER_ID)
+    sid = str(body.get("PlaySessionId") or body.get("SessionId") or "")
+    if not sid:
+        sid = hashlib.md5(f"{uid}|{device_id}|{client}".encode()).hexdigest()
+    is_paused = body.get("IsPaused")
+    if isinstance(is_paused, str):
+        is_paused = is_paused.lower() in ("true", "1", "yes")
+    with _session_registry_lock:
+        # 清理 30 分钟未活动
+        for k in [k for k, v in _session_registry.items()
+                  if (now - v["_seen"]).total_seconds() > 1800]:
+            _session_registry.pop(k, None)
+        if event == "stopped":
+            _session_registry.pop(sid, None)
+            return sid
+        entry = _session_registry.get(sid) or {
+            "Id": sid, "UserId": uid, "UserName": "",
+            "Client": client, "DeviceName": device_name,
+            "DeviceId": device_id,
+            "PlayState": {"PositionTicks": 0, "IsPaused": False,
+                          "IsMuted": False, "RepeatMode": "RepeatNone"},
+            "NowPlayingItem": None,
+        }
+        entry["LastActivityDate"] = _fmt_emby_dt(now)
+        entry["_seen"] = now
+        if item_id:
+            entry["NowPlayingItem"] = {"Id": item_id}
+        entry["PlayState"]["PositionTicks"] = int(pos or 0)
+        if is_paused is not None:
+            entry["PlayState"]["IsPaused"] = bool(is_paused)
+        _session_registry[sid] = entry
+    return sid
+
+
+@router.get("/Sessions", dependencies=[Depends(require_emby_auth)])
+@router.get("/emby/Sessions", dependencies=[Depends(require_emby_auth)])
+def list_sessions():
+    now = utcnow()
+    with _session_registry_lock:
+        for k in [k for k, v in _session_registry.items()
+                  if (now - v["_seen"]).total_seconds() > 1800]:
+            _session_registry.pop(k, None)
+        out = []
+        for v in _session_registry.values():
+            d = {k: val for k, val in v.items() if not k.startswith("_")}
+            out.append(d)
+    return out
 
 @router.post("/Sessions/Playing", dependencies=[Depends(require_emby_auth)])
 @router.post("/emby/Sessions/Playing", dependencies=[Depends(require_emby_auth)])
@@ -5838,13 +9055,32 @@ async def session_playing(request: Request):
         body = {}
     if not body:
         body = dict(request.query_params)
+    _event = _session_event_from_path(request.url.path)
     def _playing_sync():
         item_id = str(body.get("ItemId") or body.get("itemId") or "").strip()
         try:
             pos = int(float(body.get("PositionTicks") or 0))
         except Exception:
             pos = 0
-        if not item_id or pos <= 0:
+        pos = max(0, pos)
+        _touch_session_registry(request, body, _event, item_id, pos)
+        if not item_id or _event == "ping":
+            return Response(status_code=204)
+        if _event == "start":
+            # start 只登记会话；pos>0 记录断点但不触发 >=90% 已看，
+            # pos=0 不清已有 Resume
+            if pos > 0:
+                try:
+                    _set_progress(item_id, pos)
+                except HTTPException:
+                    pass
+            return Response(status_code=204)
+        if pos == 0:
+            # progress/stopped 的 0 生效：清断点（此前被丢弃）
+            try:
+                _set_progress(item_id, 0)
+            except HTTPException:
+                pass
             return Response(status_code=204)
         now = utcnow()
         if not _users.is_admin():
@@ -5861,7 +9097,7 @@ async def session_playing(request: Request):
                 else:
                     wid = _parse_uuid_hex(item_id)
                     w0 = s.get(Work, wid) if wid else None
-                    if w0 and w0.media_type == "movie":
+                    if w0 and _player_is_movie(w0):
                         rt = int((w0.meta_json or {}).get("runtime_ticks") or 0)
                         st = _users.get_work_state(s, wid)
                         if rt > 0 and pos >= int(rt * 0.9):
@@ -5876,6 +9112,13 @@ async def session_playing(request: Request):
                         else:
                             st.playback_position_ticks = pos
                         st.last_played_at = now
+                        st.last_played_source = "vidora"
+                        if rt > 0 and pos >= int(rt * 0.9):
+                            s.add(WatchEvent(
+                                user_id=_users.current_user_id(),
+                                work_id=wid, kind="played",
+                                detail={"source": "vidora", "via": "session_playing"},
+                            ))
                         s.commit()
                         _wq_ok = refresh_watch_queue_entry(s, wid)
                         invalidate_light_caches(wid, {}, watch_queue=not _wq_ok)
@@ -5927,7 +9170,7 @@ async def session_playing(request: Request):
             else:
                 wid = _parse_uuid_hex(item_id)
                 w = s.get(Work, wid) if wid else None
-                if w and w.media_type == "movie":
+                if w and _player_is_movie(w):
                     rt = int((w.meta_json or {}).get("runtime_ticks") or 0)
                     if rt > 0 and pos >= int(rt * 0.9):
                         w.is_played = True
@@ -5940,22 +9183,31 @@ async def session_playing(request: Request):
                             w.rewatch_count = int(w.rewatch_count or 0) + 1
                         s.merge(WatchState(work_id=wid, status="watched", progress_seconds=0))
                         w.last_played_at = now
+                        w.last_played_source = "vidora"
+                        s.add(WatchEvent(
+                            work_id=wid, kind="played",
+                            detail={"source": "vidora", "via": "session_playing"},
+                        ))
                         clear_want_favorite_on_finished(s, w)
                         s.commit()
                         clear_root_boxsets_cache()
                         patch_work_snapshot(wid, {"is_played": True,
                                                   "is_favorite": bool(w.is_favorite),
                                                   "last_played_at": now,
+                                                  "last_played_source": "vidora",
                                                   "playback_position_ticks": 0,
                                                   "rewatch_count": int(w.rewatch_count or 0)})
                         _wq_ok = refresh_watch_queue_entry(s, wid)
-                        invalidate_light_caches(wid, {}, watch_queue=not _wq_ok)
+                        invalidate_light_caches(wid, {}, watch_queue=not _wq_ok, history=True)
                         push_trakt_watched_async(wid)
                     else:
                         w.playback_position_ticks = pos
                         s.merge(WatchState(work_id=wid, status="watching", progress_seconds=pos // 10_000_000))
                         w.last_played_at = now
+                        w.last_played_source = "vidora"
                         s.commit()
+                        _wq_ok = refresh_watch_queue_entry(s, wid)
+                        invalidate_light_caches(wid, {}, watch_queue=not _wq_ok, history=True)
                 elif not w and wid:
                     ep = s.get(Episode, wid)
                     if ep:
@@ -6063,6 +9315,10 @@ async def playback_info(request: Request, item_id: str, user_id: str = EMBY_USER
         jobs: Dict[str, Optional[Dict[str, Any]]] = {}
         with Session() as s:
             _assert_mode_allows_item(s, item_id)
+            # v3.5.26 不存在条目不返假源，直接 404
+            _exists_w, _exists_ep = _resolve_work_and_ep(s, item_id)
+            if not _exists_w:
+                raise HTTPException(status_code=404, detail="item not found")
             if _users.is_admin():  # v2.5.31 PlaybackInfo 触发拉该作品进度（异步节流）
                 _pw, _pep = _resolve_work_and_ep(s, item_id)
                 if _pw:
@@ -6073,7 +9329,7 @@ async def playback_info(request: Request, item_id: str, user_id: str = EMBY_USER
             if ps.get("passthrough_302", True):
                 w, ep = _resolve_work_and_ep(s, item_id)
                 if w:
-                    if ep is None and w.media_type == "tv":
+                    if ep is None and _player_is_series(w):
                         ep = _representative_episode(s, w)
                     try:
                         resolved = resolve_streams_for_work(
@@ -6082,7 +9338,8 @@ async def playback_info(request: Request, item_id: str, user_id: str = EMBY_USER
                     except Exception:
                         resolved = []
                     if resolved:
-                        media_sources = build_emby_media_sources(item_id, resolved)
+                        _is_av_pb = str(getattr(w, "classification_state", "") or "") == "av" or str(w.primary_category or "") == "AV"
+                        media_sources = build_emby_media_sources(item_id, resolved, limit=8 if _is_av_pb else 5)
                         _ms_ids = {str(m.get("Id") or "") for m in media_sources}
                         for st in resolved:
                             if str(st.get("stream_key")) in _ms_ids:
@@ -6097,9 +9354,15 @@ async def playback_info(request: Request, item_id: str, user_id: str = EMBY_USER
                         playable=False)
                 elif w2:
                     local = _local_media_sources(s, w2)
-                    media_sources = local or _virtual_media_sources(item_id, w2.canonical_title, w2.best_quality or "")
+                    # 无真实线路：不可播占位（SupportsDirectPlay=False
+                    # 由 _virtual_media_sources playable=False 保证），
+                    # 不假装可播、不编轨
+                    media_sources = local or _virtual_media_sources(
+                        item_id, w2.canonical_title, w2.best_quality or "",
+                        display=f"[暂无可用线路] {w2.canonical_title}",
+                        playable=False)
                 else:
-                    media_sources = _virtual_media_sources(item_id, "Virtual Library")
+                    raise HTTPException(status_code=404, detail="item not found")
                 # 本地归档线路同样透传转码（本地服 302/HLS 都经虚拟服代理）
                 for ms in media_sources:
                     ms_id = str(ms.get("Id") or "")
@@ -6369,12 +9632,19 @@ async def _proxy_upstream(
         detail="stream unavailable: upstream authorization failed" if auth_failed else "stream unavailable")
 
 
-def _local_candidate_url(session, media_source_id: str) -> Optional[str]:
+def _local_candidate_url(session, media_source_id: str,
+                         work_id=None) -> Optional[str]:
     if not media_source_id.startswith("local_"):
         return None
     rid = _parse_uuid_hex(media_source_id[len("local_"):])
     rv = session.get(ResourceVersion, rid) if rid else None
     if not rv:
+        return None
+    # v3.5.23：指定作品时本地线路必须属于该作品且同空间
+    if work_id is not None and rv.work_id != work_id:
+        return None
+    _rv_work = session.get(Work, rv.work_id)
+    if _rv_work is not None and not _mode_allows_work(_rv_work, session):
         return None
     return build_local_upstream_url(
         session, str(rv.source_id), rv.emby_item_id, rv.media_source_id, rv.container or "mkv")
@@ -6406,32 +9676,39 @@ async def video_stream(request: Request, item_id: str, ext: str = "mkv",
             _assert_mode_allows_item(s, item_id)
             ps = get_provider_settings(s)
             use_proxy, stream_network, stream_mode = _stream_transport_decision(ps, request)
-            local_url = _local_candidate_url(s, MediaSourceId)
+            w, ep = _resolve_work_and_ep(s, item_id)
+            if not w:
+                # v3.5.23：条目不存在/跨空间一律 404，不再凭 MediaSourceId
+                # 缓存键取任意作品的流（选线校验空间归属）
+                raise HTTPException(status_code=404, detail="item not found")
+            # v3.5.23 本地线路必须属于本作品：常规条目 + AV 的 local_
+            # MediaSourceId 此前可直接播 AV
+            local_url = _local_candidate_url(s, MediaSourceId, work_id=w.work_id)
             if local_url:
                 candidates.append(local_url)
-            w, ep = _resolve_work_and_ep(s, item_id)
+            # 优先线路键必须绑定本作品，无绑定/跨作品键忽略（只作排序提示）
+            _pref_key = MediaSourceId
+            if _pref_key and not _pref_key.startswith("local_"):
+                _pmeta = lookup_stream_meta(_pref_key)
+                _pwid = str(_pmeta.get("work_id") or "").replace("-", "")
+                if _pwid != w.work_id.hex:
+                    _pref_key = ""
             if w:
                 work_ref = w.work_id
-                if ep is None and w.media_type == "tv":
+                if ep is None and _player_is_series(w):
                     ep = _representative_episode(s, w)
                 if ep:
                     ep_ref = ep.episode_id
                 if use_proxy:
                     for _key, url, _meta in ordered_stream_candidates(
-                            s, w, preferred_stream_key=MediaSourceId, episode=ep, client_identity=client_identity):
+                            s, w, preferred_stream_key=_pref_key, episode=ep, client_identity=client_identity):
                         if url not in candidates:
                             candidates.append(url)
                             cand_meta_by_url[url] = _meta
                 else:
                     fallback_302 = pick_healthy_stream_url(
-                        s, w, preferred_stream_key=MediaSourceId, episode=ep,
+                        s, w, preferred_stream_key=_pref_key, episode=ep,
                         client_identity=client_identity, req_host=req_host) or ""
-            elif MediaSourceId:
-                meta = lookup_stream_meta(MediaSourceId)
-                url = str(meta.get("proxy_url") or lookup_stream_url(MediaSourceId) or "")
-                if url:
-                    candidates.append(url)
-                    cand_meta_by_url[url] = meta
         return candidates, cand_meta_by_url, fallback_302, work_ref, ep_ref, use_proxy, stream_network, stream_mode
     (candidates, cand_meta_by_url, fallback_302, work_ref, ep_ref,
      use_proxy, stream_network, stream_mode) = await run_in_threadpool(_candidates_sync)
@@ -6494,10 +9771,30 @@ async def video_stream(request: Request, item_id: str, ext: str = "mkv",
 @router.api_route("/StreamProxy/{key}/{filename}", methods=["GET", "HEAD"], dependencies=[Depends(require_emby_auth)])
 @router.api_route("/emby/StreamProxy/{key}/{filename}", methods=["GET", "HEAD"], dependencies=[Depends(require_emby_auth)])
 async def stream_proxy(request: Request, key: str, filename: str = ""):
-    """不透明代理键入口：HLS 主清单/分片/外挂字幕统一经虚拟服转发。"""
+    """不透明代理键入口：HLS 主清单/分片/外挂字幕统一经虚拟服转发。
+
+    v3.5.23 空间归属校验：代理键登记时绑定空间（vl_mode）与条目，
+    跨空间使用一律 404（常规 token + AV 代理键此前可直接取流）。
+    """
+    meta = lookup_stream_meta(key)
     upstream = lookup_stream_url(key)
     if not upstream:
         raise HTTPException(status_code=404, detail="proxy stream expired")
+    _bound_mode = str(meta.get("vl_mode") or "")
+    _bound_item = str(meta.get("item_id") or meta.get("work_id") or "")
+    def _check_sync():
+        with Session() as s:
+            _eff = _effective_midnight_mode(s)
+            if _bound_item:
+                _assert_mode_allows_item(s, _bound_item)
+            if _bound_mode in ("living_room", "midnight_only", "av_only") \
+                    and _eff != _bound_mode:
+                raise HTTPException(status_code=404, detail="proxy stream expired")
+            if _bound_mode == "normal" and _eff == "av_only":
+                raise HTTPException(status_code=404, detail="proxy stream expired")
+            if _bound_mode == "av_only" and _eff == "normal":
+                raise HTTPException(status_code=404, detail="proxy stream expired")
+    await run_in_threadpool(_check_sync)
     return await _proxy_upstream(request, [upstream], filename=filename)
 
 
@@ -6513,13 +9810,17 @@ async def subtitle_stream(request: Request, item_id: str, media_source_id: str,
         with Session() as s:
             # 1. 强校验 item_id 空间归属（跨空间直接 404）
             _assert_mode_allows_item(s, item_id, force=True)
+            _sub_w, _sub_ep = _resolve_work_and_ep(s, item_id)
+            if not _sub_w:
+                raise HTTPException(status_code=404, detail="item not found")
             # 2. 若 media_source_id 指向本地 ResourceVersion，强反查其 Work 空间归属
             if str(media_source_id or "").startswith("local_"):
                 rid = _parse_uuid_hex(media_source_id[len("local_"):])
                 rv_chk = s.get(ResourceVersion, rid) if rid else None
                 if rv_chk is not None:
                     w_chk = s.get(Work, rv_chk.work_id)
-                    if not _mode_allows_work(w_chk, s):
+                    # v3.5.23：本地线路必须属于本作品且同空间
+                    if rv_chk.work_id != _sub_w.work_id or not _mode_allows_work(w_chk, s):
                         raise HTTPException(status_code=404, detail="item not found")
             else:
                 rv_by_msid = s.scalar(
@@ -6527,8 +9828,12 @@ async def subtitle_stream(request: Request, item_id: str, media_source_id: str,
                 )
                 if rv_by_msid is not None:
                     w_chk = s.get(Work, rv_by_msid.work_id)
-                    if not _mode_allows_work(w_chk, s):
+                    if rv_by_msid.work_id != _sub_w.work_id or not _mode_allows_work(w_chk, s):
                         raise HTTPException(status_code=404, detail="item not found")
+                _ms_meta = lookup_stream_meta(media_source_id)
+                _ms_wid = str(_ms_meta.get("work_id") or "").replace("-", "")
+                if _ms_wid and _ms_wid != _sub_w.work_id.hex:
+                    raise HTTPException(status_code=404, detail="item not found")
 
             job = provider_credentials_for_stream(s, media_source_id)
             if job:
@@ -6537,7 +9842,7 @@ async def subtitle_stream(request: Request, item_id: str, media_source_id: str,
                     f"{job['base_url']}/emby/Videos/{job['remote_item_id']}/"
                     f"{job['remote_media_source_id']}/Subtitles/{index}/Stream.{fmt}?{qs}")
             else:
-                local_url = _local_candidate_url(s, media_source_id)
+                local_url = _local_candidate_url(s, media_source_id, work_id=_sub_w.work_id)
                 if local_url:
                     rid = _parse_uuid_hex(media_source_id[len("local_"):])
                     rv = s.get(ResourceVersion, rid) if rid else None
@@ -6559,7 +9864,12 @@ async def subtitle_stream(request: Request, item_id: str, media_source_id: str,
 def _warm_emby_views_caches() -> None:
     from ..db.session import (EMBY_USER_ID, reset_emby_mode_override,
                               set_emby_mode_override)
-    for _mmode in ("living_room", "normal", "midnight_only"):
+    try:  # v3.5.16 预热人物索引，收藏页首开不冷扫全表
+        with Session() as _ps:
+            _person_index(_ps)
+    except Exception:
+        pass
+    for _mmode in ("living_room", "normal", "midnight_only", "av_only"):  # v3.5.13 预热补 AV
         _tok = set_emby_mode_override(_mmode)
         try:
             user_views(EMBY_USER_ID)

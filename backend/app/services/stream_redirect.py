@@ -50,6 +50,8 @@ def redirect_target(target_url: str, *, ext: str = "mkv",
     from .stream_resolver import register_proxy_url
 
     key = register_proxy_url(target_url, {"kind": "redirect_302_opaque"})
-    prefix = f"/{mode_slug}" if mode_slug in ("regular", "full", "midnight") else ""
+    # v3.5.23 补 av：此前 AV 的 302 不透明键无空间前缀，被无前缀
+    # 拦截 410，AV 302 模式播不了
+    prefix = f"/{mode_slug}" if mode_slug in ("regular", "full", "midnight", "av") else ""
     safe_ext = "".join(c for c in str(ext or "mkv") if c.isalnum())[:8] or "mkv"
     return f"{prefix}/emby/StreamProxy/{key}/stream.{safe_ext}"

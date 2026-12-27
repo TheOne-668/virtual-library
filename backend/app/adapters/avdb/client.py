@@ -35,7 +35,7 @@ class AvdbClient:
         if not root or not self.username:
             raise AvdbApiError("AVDB 地址或用户名未配置")
         try:
-            with httpx.Client(timeout=self.timeout) as cli:
+            with httpx.Client(timeout=self.timeout, trust_env=False) as cli:
                 resp = cli.post(
                     f"{root}/api/v1/users/login",
                     data={"username": self.username, "password": self.password},
@@ -76,7 +76,7 @@ class AvdbClient:
         root = self._root()
         url = f"{root}{path}"
         try:
-            with httpx.Client(timeout=self.timeout) as cli:
+            with httpx.Client(timeout=self.timeout, trust_env=False) as cli:
                 resp = cli.request(
                     method,
                     url,
@@ -152,7 +152,7 @@ class AvdbClient:
             }
         except AvdbApiError as exc:
             return {
-                "reachable": True,
+                "reachable": exc.status_code > 0 and exc.status_code < 500,
                 "javdb_logged_in": False,
                 "javdb_username": "",
                 "warning": str(exc),
@@ -365,7 +365,7 @@ class AvdbClient:
         url = path if path.startswith(("http://", "https://")) else f"{root}{path}"
         headers = {"Authorization": f"Bearer {self._access_token}"} if url.startswith(root) else {}
         try:
-            with httpx.Client(timeout=self.timeout, follow_redirects=True) as cli:
+            with httpx.Client(timeout=self.timeout, follow_redirects=True, trust_env=False) as cli:
                 resp = cli.get(url, params=params, headers=headers)
         except httpx.HTTPError:
             return None

@@ -16,7 +16,7 @@ from ...core import config
 from ...core.security import require_api_auth
 from ...db.session import Session, get_favorite_persons, person_fav_scope, save_favorite_persons
 from ...models.schema import Work, utcnow
-from ...services.perf_cache import get_alive_works_snapshot, invalidate_response_keys
+from ...services.perf_cache import expire_response_keys, get_alive_works_snapshot, invalidate_response_keys
 from ...services.tmdb_enricher import get_tmdb_api_key
 from ...services.watch_queue import favorite_intent_of
 from ._works_query import _alive_works_list, _filter_works_adult_mode
@@ -308,11 +308,14 @@ def list_favorite_persons(adult_mode: str = Query(default=""), scope: str = Quer
 
 @router.post("/persons/favorites", dependencies=[Depends(require_api_auth)])
 def add_favorite_person(body: FavoritePersonReq):
+    from ...core.security import enforce_web_space_access
+
     name = body.name.strip()
     if not name:
         raise HTTPException(status_code=400, detail="请输入人物姓名")
     raw_sc = str(body.scope or "").strip().lower()
     scope = raw_sc if raw_sc in ("regular", "midnight", "av") else "regular"
+    enforce_web_space_access({"regular": "exclude", "midnight": "only", "av": "av"}[scope])
     with Session() as s:
         favs = get_favorite_persons(s)
         ex = next((p for p in favs if str(p.get("name") or "").strip().lower() == name.lower()
@@ -346,7 +349,8 @@ def add_favorite_person(body: FavoritePersonReq):
         save_favorite_persons(s, favs)
         fav_person = dict(next((x for x in favs if str(x.get("name") or "").strip().lower() == name.lower()
                                 and person_fav_scope(x) == scope), {"name": name}))
-    invalidate_response_keys("dashboard:", "emby-views:", "mapping-sublists:")
+    invalidate_response_keys("dashboard:")
+    expire_response_keys("emby-views:", "mapping-sublists:")
     try:
         from ...emby_server.router import clear_root_boxsets_cache
         clear_root_boxsets_cache()
@@ -359,17 +363,22 @@ def add_favorite_person(body: FavoritePersonReq):
 
 @router.delete("/persons/favorites/{name}", dependencies=[Depends(require_api_auth)])
 def delete_favorite_person(name: str, scope: str = Query(default="")):
+    from ...core.security import enforce_web_space_access
+
     nl = name.strip().lower()
     sc = str(scope or "").strip().lower()
+    if sc in ("regular", "midnight", "av"):
+        enforce_web_space_access({"regular": "exclude", "midnight": "only", "av": "av"}[sc])
     with Session() as s:
         favs = get_favorite_persons(s)
-        if sc in ("regular", "midnight"):
+        if sc in ("regular", "midnight", "av"):
             next_favs = [p for p in favs if not (
                 str(p.get("name") or "").strip().lower() == nl and person_fav_scope(p) == sc)]
         else:
             next_favs = [p for p in favs if str(p.get("name") or "").strip().lower() != nl]
         save_favorite_persons(s, next_favs)
-    invalidate_response_keys("dashboard:", "emby-views:", "mapping-sublists:")
+    invalidate_response_keys("dashboard:")
+    expire_response_keys("emby-views:", "mapping-sublists:")
     try:
         from ...emby_server.router import clear_root_boxsets_cache
         clear_root_boxsets_cache()
@@ -588,7 +597,7 @@ def person_all_works(name: str = Query(default=""),
             "counts": counts, "items": items}
 
 
-@router.get("/persons/avdb-image")
+@router.get("/persons/avdb-image", dependencies=[Depends(require_api_auth)])
 def avdb_cover_proxy_route(url: str = Query(default=""), number: str = Query(default="")):
     """V3.5.2 AV 独立域图片代理：拉取本机 AVDB / JavDB 封面图（严格校验 AV 空间权限）。"""
     from fastapi.responses import Response as _Resp
@@ -602,6 +611,25 @@ def avdb_cover_proxy_route(url: str = Query(default=""), number: str = Query(def
     if not got:
         raise HTTPException(status_code=404, detail="image not found")
     return _Resp(content=got[0], media_type=got[1], headers={"Cache-Control": "private, no-store"})
+
+
+@router.get("/persons/provider-image", dependencies=[Depends(require_api_auth)])
+def av_provider_cover_proxy_route(
+    source_id: str = Query(default=""),
+    item_id: str = Query(default=""),
+):
+    """C20 契约：AV 女优库外作品供源服兜底封面代理（仅允许已配置 AV 域源，严格校验 AV 空间权限）。"""
+    from fastapi.responses import Response as _Resp
+
+    from ...adapters.av_metadata.provider import fetch_av_provider_item_image_bytes
+    from ...core.security import enforce_web_space_access
+
+    enforce_web_space_access("av")
+    with Session() as s:
+        got = fetch_av_provider_item_image_bytes(s, source_id, item_id)
+    if not got:
+        raise HTTPException(status_code=404, detail="image not found")
+    return _Resp(content=got[0], media_type=got[1], headers={"Cache-Control": "private, max-age=3600"})
 
 
 @router.post("/persons/works/want", dependencies=[Depends(require_api_auth)])
@@ -635,7 +663,8 @@ def person_work_want(body: PersonWorkWantReq):
                       "created": False,
                       "state": "owned" if w.asset_status == "owned" else "intent",
                       "is_favorite": False}
-        invalidate_response_keys("dashboard:", "emby-views:", "mapping-sublists:")
+        invalidate_response_keys("dashboard:")
+        expire_response_keys("emby-views:", "mapping-sublists:")
         return result
     with Session() as s:
         dead = set(s.scalars(_select(Tombstone.work_id).where(
@@ -643,9 +672,17 @@ def person_work_want(body: PersonWorkWantReq):
             Tombstone.work_id.is_not(None))).all())
         fav = _resolve_fav_person(s, body.name, "all")
         pid = (fav or {}).get("tmdb_person_id") or ""
+        # v3.5.35 空间决定分类：午夜人物/午夜空间点收藏的作品归午夜，
+        # 不靠 TMDB adult 标记（港产三级片 TMDB adult=false，此前
+        # 《外賣情人》《靈界誘惑》无信号判 normal 混进常规收藏）。
+        # body.scope 前端可传；没传时按人物收藏 scope 兜底。
+        _want_scope = str(body.scope or "").strip().lower() or \
+            person_fav_scope(fav or {})
+        _want_midnight = bool(body.adult) or _want_scope in ("midnight", "only")
         w, is_new = _find_or_create_work(
             s, media_type=mt, title=body.title.strip(), year=body.year,
-            genres=["情色"] if body.adult else [],
+            genres=["情色"] if _want_midnight else [],
+            meta_json={"midnight_intake": True} if _want_midnight else None,
             tmdb_id=body.tmdb_id.strip(),
             intake_kind="person_want",
             intake_label=f"人物作品收藏想看:{body.name}",
@@ -670,5 +707,6 @@ def person_work_want(body: PersonWorkWantReq):
         result = {"ok": True, "work_id": str(w.work_id), "created": bool(is_new),
                   "state": "owned" if w.asset_status == "owned" else "intent",
                   "is_favorite": True}
-    invalidate_response_keys("dashboard:", "emby-views:", "mapping-sublists:")
+    invalidate_response_keys("dashboard:")
+    expire_response_keys("emby-views:", "mapping-sublists:")
     return result

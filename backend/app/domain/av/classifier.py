@@ -44,12 +44,13 @@ AV_VIRTUAL_LIBRARIES: tuple[str, ...] = (
     "FC2",
     "AV院线三级",
     "AV未分类（待复核）",
+    "成人短剧",
 )
 
 # V3.5 AV 侧边栏 6 一级 → 细化二级手风琴分类树
 AV_CATEGORY_TREE: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("日系 AV", ("有码", "中文字幕", "无码流出", "无码破解", "原生无码", "日系素人", "FC2")),
-    ("国产成人", ("国产传媒", "网红博主", "探花约拍", "私拍自拍")),
+    ("国产成人", ("国产传媒", "网红博主", "探花约拍", "私拍自拍", "成人短剧")),
     ("主播直播", ("中文主播", "韩国 BJ", "欧美主播")),
     ("欧美成人", ("欧美厂牌", "欧美素人")),
     ("里番动漫", ("2D 里番", "3D 动漫")),
@@ -60,6 +61,8 @@ AV_CATEGORY_TREE: tuple[tuple[str, tuple[str, ...]], ...] = (
 AV_CATEGORY_ALIASES: dict[str, tuple[str, ...]] = {
     "国产传媒": ("国产传媒", "国产"),
     "国产": ("国产传媒", "国产"),
+    "成人短剧": ("成人短剧", "AI短剧", "AI 短剧", "微短剧"),
+    "AI短剧": ("成人短剧", "AI短剧", "AI 短剧", "微短剧"),
     "网红博主": ("网红博主",),
     "探花约拍": ("探花约拍", "探花素人"),
     "探花素人": ("探花约拍", "探花素人"),
@@ -188,6 +191,8 @@ def classify_av_work(
     tags: list[str] = []
     if identity.is_vr:
         tags.append("VR")
+    if identity.is_ai_generated:
+        tags.append("AI")
     if has_zh:
         tags.append("中文字幕")
     if identity.is_fc2:
@@ -213,6 +218,9 @@ def classify_av_work(
     # Step 2c: 日系素人（彻底与探花解耦，不串入有码/探花）
     elif identity.is_jp_amateur:
         cats.append("日系素人")
+    # Step 2c-2: 成人短剧 / AI 短剧（优先于国产传媒，严禁串入有码或日系原生无码）
+    elif identity.is_short_drama or "短剧" in lib:
+        cats.append("成人短剧")
     # Step 2d: 国产传媒（严禁串入有码或日系原生无码）
     elif identity.is_cn_studio or "国产传媒" in lib:
         cats.append("国产传媒")
@@ -315,6 +323,99 @@ def rank_av_versions_for_category(
         return (playable, match_ed, ed_rank, has_zh)
 
     return sorted(versions, key=_score, reverse=True)
+
+
+# v3.5.46 AV 合集（BoxSet）按子条目自动分类：合集本身无番号，八步漏斗
+# 判不了恒进待审核（2026-12-26 41 部再审实证）。改看子条目证据：
+# 子条目在 VL 的既有分类（或子条目文件名身份分类）+ 子条目整理路径
+# 分类目录，两者一致才归；混合合集（子条目跨类）保留待审核不硬分。
+# 路径目录 -> 与之相容的 VL 分类集合（无码破解目录下既有破解版也有
+# 流出版，VL 主分类按版本下沉，两者都相容）。
+AV_PATH_CATEGORY_COMPAT: dict[str, frozenset[str]] = {
+    "日本有码": frozenset({"有码", "中文字幕"}),
+    "有码": frozenset({"有码", "中文字幕"}),
+    "无码破解": frozenset({"无码破解", "无码流出"}),
+    "破解流出": frozenset({"无码破解", "无码流出"}),
+    "无码流出": frozenset({"无码流出", "无码破解"}),
+    "日本无码": frozenset({"原生无码"}),
+    "原生无码": frozenset({"原生无码"}),
+    "FC2": frozenset({"FC2"}),
+    "素人": frozenset({"日系素人"}),
+    "日系素人": frozenset({"日系素人"}),
+    "国产": frozenset({"国产传媒", "国产", "成人短剧", "探花约拍", "网红博主", "私拍自拍"}),
+    "国产传媒": frozenset({"国产传媒", "国产"}),
+    "成人短剧": frozenset({"成人短剧"}),
+    "AI短剧": frozenset({"成人短剧"}),
+    "短剧": frozenset({"成人短剧"}),
+    "欧美": frozenset({"欧美厂牌", "欧美素人", "欧美成人", "欧美"}),
+    "欧美厂牌": frozenset({"欧美厂牌", "欧美"}),
+    "里番": frozenset({"2D 里番", "3D 动漫", "里番", "里番动漫"}),
+    "主播": frozenset({"中文主播", "韩国 BJ", "欧美主播"}),
+}
+
+# 不作合集主分类证据的投影/占位分类
+_AV_BOXSET_NON_EVIDENCE = frozenset({"", "AV未分类（待复核）", "VR专区", "中文字幕", "未分类", "AV"})
+
+
+@dataclass(frozen=True, slots=True)
+class AvBoxsetDecision:
+    category: str
+    confidence: float
+    child_count: int
+    evidence_categories: tuple[str, ...]
+    path_hints: tuple[str, ...]
+
+
+def av_path_category_hint(path: str) -> str:
+    """从子条目整理路径里取分类目录名（如 …/日本有码/女优/番号/文件）。"""
+    parts = [p.strip() for p in str(path or "").replace("\\", "/").split("/") if p.strip()]
+    for part in parts:
+        if part in AV_PATH_CATEGORY_COMPAT:
+            return part
+    return ""
+
+
+def decide_av_boxset_category(
+    child_categories: Sequence[str],
+    child_path_hints: Sequence[str] = (),
+) -> AvBoxsetDecision | None:
+    """合集子条目证据投票：子条目分类一致且与路径目录相容才归类。
+
+    - 子条目分类跨类（混合合集）-> None，保留待审核；
+    - 无子条目分类证据时，路径目录一致且只映射到单一分类才归
+      （无码破解/国产/欧美等一对多目录不单独定类）；
+    - 路径与子条目分类冲突 -> None，不硬分。
+    """
+    cats = [str(c or "").strip() for c in child_categories]
+    cats = [c for c in cats if c not in _AV_BOXSET_NON_EVIDENCE]
+    hints = [str(h or "").strip() for h in child_path_hints if str(h or "").strip() in AV_PATH_CATEGORY_COMPAT]
+    distinct = tuple(dict.fromkeys(cats))
+    if len(distinct) > 1:
+        return None
+    if len(distinct) == 1:
+        cat = distinct[0]
+        for hint in hints:
+            if cat not in AV_PATH_CATEGORY_COMPAT[hint]:
+                return None
+        return AvBoxsetDecision(
+            category=cat, confidence=0.9, child_count=len(cats),
+            evidence_categories=distinct, path_hints=tuple(dict.fromkeys(hints)),
+        )
+    distinct_hints = tuple(dict.fromkeys(hints))
+    if len(distinct_hints) == 1:
+        # 路径单独定类只认无歧义目录（无码破解/国产/欧美一对多不定）
+        single = {
+            "日本有码": "有码", "有码": "有码", "FC2": "FC2",
+            "日本无码": "原生无码", "原生无码": "原生无码",
+            "素人": "日系素人", "日系素人": "日系素人",
+            "成人短剧": "成人短剧", "AI短剧": "成人短剧", "短剧": "成人短剧",
+        }.get(distinct_hints[0])
+        if single:
+            return AvBoxsetDecision(
+                category=single, confidence=0.8, child_count=len(hints),
+                evidence_categories=(), path_hints=distinct_hints,
+            )
+    return None
 
 
 def compute_av_kpi(work_playable_flags: Sequence[tuple[str, bool]]) -> dict[str, int]:

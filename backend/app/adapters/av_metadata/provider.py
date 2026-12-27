@@ -172,7 +172,8 @@ def _fetch_from_avdb(session: Session, code: str, *, is_backdrop: bool) -> Optio
 def _connector_for_av_source(src: Source) -> Optional[EmbyConnector]:
     host = str(src.base_url or "").strip()
     cfg = src.config_json if isinstance(src.config_json, dict) else {}
-    tok = str(cfg.get("access_token") or cfg.get("api_key") or "").strip()
+    from app.services.provider_credentials import resolve_access_token
+    tok = resolve_access_token(cfg)
     if not host or not tok:
         return None
     from app.services.stream_resolver import line_mode_for_base, line_route_key
@@ -260,7 +261,7 @@ def fetch_av_poster_bytes(
         code
         and not code.startswith("EPISODIC:")
         and ":" not in code
-        and cat not in ("欧美厂牌", "欧美素人", "欧美成人", "欧美", "中文主播", "韩国 BJ", "欧美主播", "私拍自拍", "私拍合集", "探花约拍", "探花素人")
+        and cat not in ("欧美厂牌", "欧美素人", "欧美成人", "欧美", "中文主播", "韩国 BJ", "欧美主播", "私拍自拍", "私拍合集", "探花约拍", "探花素人", "成人短剧")
     )
     if should_try_avdb:
         got = _fetch_from_avdb(session, code, is_backdrop=is_bd)
@@ -323,8 +324,11 @@ def search_av_external(session: Session, q: str, *, limit: int = 20) -> dict[str
     try:
         raw_items = cli.search_javdb(kw, limit=limit)
     except AvdbApiError as exc:
+        if exc.status_code in (0, 502, 503, 504):
+            _trip_avdb_breaker()
         return {"configured": True, "provider": "avdb", "items": [], "warning": str(exc)}
     except Exception as exc:
+        _trip_avdb_breaker()
         return {"configured": True, "provider": "avdb", "items": [], "warning": f"AVDB 搜索异常：{exc}"}
 
     # 与本地 AV 账本交叉标记「已入库 / 已建账」
@@ -407,19 +411,54 @@ def search_av_actor_avatar_bytes(session: Session, name: str) -> Optional[Tuple[
                 got = cli.fetch_binary("/api/v1/actors/gfriends/image-proxy", params={"url": u})
             if got:
                 return got
+    except AvdbApiError as exc:
+        if exc.status_code in (0, 502, 503, 504):
+            _trip_avdb_breaker()
+        return None
     except Exception:
         return None
     return None
 
 
 def fetch_avdb_cover_proxy_bytes(session: Session, url: str, *, number: str = "") -> Optional[Tuple[bytes, str]]:
-    """通过本机 AVDB 专用图片代理（/api/v1/img-proxy/）拉取 JavDB 封面并缓存至 POSTER_DIR/av/。"""
+    """通过本机 AVDB 专用图片代理（/api/v1/img-proxy/）拉取 JavDB 封面并缓存至 POSTER_DIR/av/。
+
+    安全硬门禁（C1/P0-8）：严格白名单校验相对路径前缀，拒绝任意内网/回环 URL 防止 SSRF 携带 AVDB Token。
+    """
     import hashlib as _hl
+    import ipaddress as _ipaddr
+    import urllib.parse as _up_sec
     from app.core import config as _cfg
     from app.services.poster_cache import atomic_write_bytes
 
     u = str(url or "").strip()
     if not u:
+        return None
+    _ALLOWED_REL_PREFIXES = (
+        "/api/v1/img-proxy",
+        "/api/v1/articles/r18-gallery/image",
+        "/api/v1/articles/javdb-gallery/image",
+        "/api/v1/actors/gfriends/image-proxy",
+        "/static/",
+    )
+    if u.startswith("/"):
+        if ".." in u or not u.startswith(_ALLOWED_REL_PREFIXES):
+            return None
+    elif u.startswith(("http://", "https://")):
+        try:
+            parsed = _up_sec.urlparse(u)
+            host = (parsed.hostname or "").strip().lower()
+            if not host or host in ("localhost", "localhost.localdomain"):
+                return None
+            try:
+                ip = _ipaddr.ip_address(host)
+                if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                    return None
+            except ValueError:
+                pass
+        except Exception:
+            return None
+    else:
         return None
     cache_dir = _cfg.POSTER_DIR / "av"
     cache_fp = cache_dir / f"ext_{_hl.md5(u.encode('utf-8')).hexdigest()}.jpg"
@@ -448,6 +487,10 @@ def fetch_avdb_cover_proxy_bytes(session: Session, url: str, *, number: str = ""
                 )
             if not got:
                 got = cli.fetch_binary(u)
+    except AvdbApiError as exc:
+        if exc.status_code in (0, 502, 503, 504):
+            _trip_avdb_breaker()
+        got = None
     except Exception:
         got = None
     if got and got[0] and len(got[0]) > 500:
@@ -457,6 +500,64 @@ def fetch_avdb_cover_proxy_bytes(session: Session, url: str, *, number: str = ""
         except OSError:
             pass
         return got
+    return None
+
+
+def fetch_av_provider_item_image_bytes(
+    session: Session,
+    source_id: str,
+    item_id: str,
+    *,
+    max_width: int = 600,
+) -> Optional[Tuple[bytes, str]]:
+    """C20 契约：从已配置 AV 供源服代理拉取库外作品原生封面并缓存至 POSTER_DIR/av/。"""
+    import hashlib as _hl
+    from app.core import config as _cfg
+    from app.services.poster_cache import atomic_write_bytes
+
+    sid_s = str(source_id or "").strip()
+    iid_s = str(item_id or "").strip()
+    if not sid_s or not iid_s:
+        return None
+    try:
+        su = uuid.UUID(sid_s)
+    except ValueError:
+        return None
+
+    cache_dir = _cfg.POSTER_DIR / "av"
+    cache_fp = cache_dir / f"prov_{_hl.md5(f'{sid_s}:{iid_s}'.encode('utf-8')).hexdigest()}.jpg"
+    try:
+        if cache_fp.is_file() and cache_fp.stat().st_size > 500:
+            return cache_fp.read_bytes(), "image/jpeg"
+    except OSError:
+        pass
+
+    src = session.get(Source, su)
+    if src is None:
+        return None
+    # 严格限制仅允许 AV 域或名称含 Porn/🔞 的 Emby 源，防越权访问影视源
+    dom = str(getattr(src, "default_sync_domain", "") or "").strip().lower()
+    nm = str(getattr(src, "name", "") or "").lower()
+    if dom != "av" and "porn" not in nm and "🔞" not in nm:
+        return None
+    conn = _connector_for_av_source(src)
+    if conn is None:
+        return None
+    try:
+        for itype in ("Primary", "Thumb"):
+            try:
+                got = conn.fetch_image(iid_s, image_type=itype, max_width=max_width, quality=88)
+                if got and got[0] and len(got[0]) > 500:
+                    try:
+                        cache_dir.mkdir(parents=True, exist_ok=True)
+                        atomic_write_bytes(cache_fp, got[0])
+                    except OSError:
+                        pass
+                    return got[0], got[1]
+            except Exception:
+                continue
+    finally:
+        conn.close()
     return None
 
 
@@ -546,9 +647,10 @@ def get_av_person_all_works(session: Session, person_name: str) -> dict[str, Any
     # 2. 若本机 AVDB 可用，拉取该女优的 JavDB 全部作品并合并去重
     avdb_ok = False
     avdb_warning = ""
+    outside_from_avdb = 0
     cli = _get_avdb_client(session)
     if cli is None:
-        avdb_warning = "未启用本机 AVDB，仅展示本地 AV 库作品（在设置页启用 AVDB 后可查看该女优全网未入库作品并一键订阅）"
+        avdb_warning = "未启用本机 AVDB 或处于异常熔断期，优先展示本地库与 AV 供源服库外作品"
     else:
         try:
             actors = cli.search_javdb_actors(nm, limit=8)
@@ -625,8 +727,118 @@ def get_av_person_all_works(session: Session, person_name: str) -> dict[str, Any
                         "overview": title[:140],
                     }
                 )
+                outside_from_avdb += 1
+        except AvdbApiError as exc:
+            if exc.status_code in (0, 502, 503, 504):
+                _trip_avdb_breaker()
+            avdb_warning = f"查询本机 AVDB 女优全集失败（已回退 AV 供源服）：{exc}"
         except Exception as exc:
-            avdb_warning = f"查询本机 AVDB 女优全集失败（已回退本地库）：{exc}"
+            _trip_avdb_breaker()
+            avdb_warning = f"查询本机 AVDB 女优全集失败（已回退 AV 供源服）：{exc}"
+
+    # 3. C20 契约：当本机 AVDB 不可用（503/未配置）或返回 0 条库外时，
+    # 从已启用 AV 供源服通过标准 /emby/Persons -> PersonIds 拉取库外作品与封面兜底
+    provider_fallback_added = 0
+    if not avdb_ok or outside_from_avdb == 0:
+        try:
+            from app.services.stream_resolver import (
+                _extract_av_codes_from_text,
+                _query_provider_person_items,
+            )
+            av_providers = session.scalars(
+                select(Source).where(
+                    Source.kind == "emby_provider",
+                    Source.default_sync_domain == "av",
+                    Source.enabled.is_(True),
+                ).order_by(Source.created_at)
+            ).all()
+            if not av_providers:
+                av_providers = [
+                    sr for sr in session.scalars(
+                        select(Source).where(Source.kind == "emby_provider", Source.enabled.is_(True))
+                    ).all()
+                    if "porn" in str(sr.name or "").lower()
+                ]
+            for sr in av_providers[:2]:
+                raw_hits = _query_provider_person_items(sr, nm, limit=60)
+                for hit in raw_hits:
+                    htitle = str(hit.get("Name") or "").strip()
+                    horig = str(hit.get("OriginalTitle") or "").strip()
+                    hpath = str(hit.get("Path") or "").strip()
+                    codes = (
+                        _extract_av_codes_from_text(htitle)
+                        or _extract_av_codes_from_text(horig)
+                        or _extract_av_codes_from_text(hpath)
+                    )
+                    if not codes:
+                        continue
+                    num = str(next(iter(codes))).strip().upper()
+                    if not num or num in seen_codes:
+                        continue
+                    if num in by_code:
+                        w_loc, m_loc = by_code[num]
+                        if str(w_loc.work_id) not in seen_wids:
+                            seen_wids.add(str(w_loc.work_id))
+                            seen_codes.add(num)
+                            items.append(_pack_local(w_loc, m_loc))
+                        continue
+                    seen_codes.add(num)
+                    yr = None
+                    try:
+                        if hit.get("ProductionYear"):
+                            yr = int(hit["ProductionYear"])
+                    except Exception:
+                        yr = None
+                    rdate = str(hit.get("PremiereDate") or "")[:10]
+                    studios = hit.get("Studios") or []
+                    studio_nm = ""
+                    if studios and isinstance(studios[0], dict):
+                        studio_nm = str(studios[0].get("Name") or "")
+                    prov_iid = str(hit.get("Id") or "").strip()
+                    prov_sid = str(sr.source_id)
+                    prov_poster = (
+                        f"/api/v1/persons/provider-image?source_id={_up.quote(prov_sid, safe='')}&item_id={_up.quote(prov_iid, safe='')}"
+                        if prov_iid
+                        else ""
+                    )
+                    items.append(
+                        {
+                            "work_id": "",
+                            "tmdb_id": num,
+                            "number": num,
+                            "movie_id": "",
+                            "media_type": "movie",
+                            "title": htitle if num in htitle.upper() else f"{num} {htitle}",
+                            "raw_title": htitle,
+                            "year": yr,
+                            "release_date": rdate,
+                            "rating": float(hit["CommunityRating"]) if hit.get("CommunityRating") not in (None, "") else None,
+                            "poster_url": prov_poster,
+                            "provider_source_id": prov_sid,
+                            "provider_item_id": prov_iid,
+                            "state": "outside",
+                            "is_favorite": False,
+                            "favorite_intent": "",
+                            "is_played": False,
+                            "is_finished": False,
+                            "personal_rating": None,
+                            "rewatch_worthy": False,
+                            "rewatch_count": 0,
+                            "is_pinned": False,
+                            "is_subscribed": num in sub_codes,
+                            "studio": studio_nm,
+                            "has_zh_sub": ("中字" in htitle or "字幕" in htitle or "-C" in htitle.upper()),
+                            "primary_av_category": str(sr.name or "供源服"),
+                            "actresses": [nm],
+                            "overview": str(hit.get("Overview") or htitle)[:140],
+                            "source": "provider_fallback",
+                        }
+                    )
+                    provider_fallback_added += 1
+        except Exception:
+            pass
+    if provider_fallback_added and avdb_warning:
+        avdb_warning = f"{avdb_warning}；已从 AV 供源服补充 {provider_fallback_added} 部库外作品"
 
     # 排序：已入库优先，其次按发行日期/年份倒序
     items.sort(

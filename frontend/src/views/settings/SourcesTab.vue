@@ -1045,7 +1045,7 @@ onMounted(() => loadSources(false))
       </div>
 
       <!-- 全服进度同步实时进度条（#19 + V3.5.5 按序逐服可视化与耗时） -->
-      <div v-if="progSyncState?.running || progSyncState?.queued" class="alert-banner" style="border-color:rgba(52,211,153,.45);background:rgba(16,185,129,.1);color:#a7f3d0">
+      <div v-if="progSyncState?.running || progSyncState?.queued" class="alert-banner" style="border:none;background:transparent;color:var(--text2);padding:0;border-radius:0">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
           <span>
             <span class="sync-pulse-dot" />
@@ -1062,8 +1062,8 @@ onMounted(() => loadSources(false))
             </span>
           </span>
           <div style="display:flex;align-items:center;gap:8px">
-            <span class="pill green">已用 {{ fmtSyncDur(liveElapsedSec(progSyncState.started_at, progSyncState.elapsed_seconds)) }}</span>
-            <span v-if="progSyncState.queued" class="pill amber">已有排队补跑</span>
+            <span class="note">已用 {{ fmtSyncDur(liveElapsedSec(progSyncState.started_at, progSyncState.elapsed_seconds)) }}</span>
+            <span v-if="progSyncState.queued" class="note">· 已有排队补跑</span>
           </div>
         </div>
         <div v-if="progSyncState.percent != null" style="height:4px;border-radius:99px;background:rgba(255,255,255,.12);margin-top:6px;overflow:hidden">
@@ -1075,8 +1075,8 @@ onMounted(() => loadSources(false))
         class="alert-banner"
         :style="
           progSyncState.partial
-            ? 'border-color:rgba(245,158,11,.42);background:rgba(245,158,11,.08);color:#fde68a'
-            : 'border-color:rgba(52,211,153,.35);background:rgba(16,185,129,.07);color:#a7f3d0'
+            ? 'border:none;background:transparent;color:#fde68a;padding:0;border-radius:0'
+            : 'border:none;background:transparent;color:var(--text2);padding:0;border-radius:0'
         "
       >
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12.5px">
@@ -1099,7 +1099,7 @@ onMounted(() => loadSources(false))
         <div style="font-weight:700;margin-bottom:10px">新增外部 Emby 节点</div>
         <div class="bento-2" style="gap:10px;margin-bottom:10px">
           <input v-model="addForm.name" class="input" placeholder="显示名称（如：AV 主库 Emby / 守候直连）" />
-          <input v-model="addForm.base_url" class="input" placeholder="服务器地址（如：http://192.168.1.20:8096）" />
+          <input v-model="addForm.base_url" class="input" placeholder="服务器地址（如：http://192.168.1.100:8096）" />
           <input v-model="addForm.username" class="input" placeholder="Emby 用户名" />
           <input v-model="addForm.password" type="password" class="input" placeholder="Emby 密码（加密落库）" />
           <select v-model="addForm.role" class="select">
@@ -1780,37 +1780,41 @@ onMounted(() => loadSources(false))
 
 /* V3.5.5 逐服进度同步行内状态条与高亮 */
 .source-wrap.is-syncing {
-  border-color: rgba(52, 211, 153, 0.65) !important;
-  box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.28), 0 6px 20px rgba(16, 185, 129, 0.12);
-  background: linear-gradient(90deg, rgba(16, 185, 129, 0.08), transparent 45%), var(--card-solid);
+  /* 同步中不加框框高亮，只靠下方状态文字显示（哥哥 2026-12-26 定） */
 }
 .src-sync-line {
   margin-top: 6px;
-  padding: 5px 9px;
-  border-radius: 7px;
+  padding: 0;
+  border-radius: 0;
   font-size: 12px;
   display: flex;
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
-  background: rgba(255, 255, 255, 0.025);
-  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: transparent;
+  border: none;
 }
-.src-sync-line.st-running {
-  background: rgba(16, 185, 129, 0.1);
-  border-color: rgba(52, 211, 153, 0.35);
-  color: #d1fae5;
+.src-sync-line.st-running,
+.src-sync-line.st-pending {
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 0;
 }
 .src-sync-line.st-done {
-  background: rgba(16, 185, 129, 0.05);
-  border-color: rgba(52, 211, 153, 0.2);
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 0;
 }
 .src-sync-line.st-error {
-  background: rgba(239, 68, 68, 0.08);
-  border-color: rgba(248, 113, 113, 0.28);
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 0;
 }
 .sync-st-label { color: #34d399; }
-.sync-st-ok { color: #6ee7b7; }
+.sync-st-ok { color: var(--text2); }
 .sync-st-err { color: #fca5a5; }
 .sync-st-detail {
   color: var(--text2);

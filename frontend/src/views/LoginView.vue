@@ -3,7 +3,7 @@ import { reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { vlApi } from '../api/client'
 import { useAppStore } from '../stores/app'
-const logoUrl = '/logo.png'
+import logoUrl from '../assets/logo.png'
 
 const store = useAppStore()
 const router = useRouter()

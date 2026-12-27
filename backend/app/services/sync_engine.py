@@ -241,6 +241,23 @@ def _find_or_create_work(
         work = session.scalars(
             select(Work).where(Work.tmdb_id == tmdb_id, Work.media_type == media_type, Work.merged_into_work_id.is_(None))
         ).first()
+    if work is None and tmdb_id:
+        # v3.5.48 TMDB 重复条目别名：人工确认同一作品合并后，源 TMDB ID
+        # 以 is_primary=False 别名行挂在主档 external_ids。后续同步带别名
+        # ID 进来必须命中主档，否则会按新 ID 再拆出一部重复作品。
+        _alias = session.scalars(
+            select(ExternalId).where(
+                ExternalId.provider == "tmdb",
+                ExternalId.external_id == str(tmdb_id),
+                ExternalId.is_primary.is_(False),
+            )
+        ).all()
+        for _ex in _alias:
+            _cand = session.get(Work, _ex.work_id)
+            if _cand is not None and _cand.merged_into_work_id is None \
+                    and _cand.media_type == media_type:
+                work = _cand
+                break
     if work is None and imdb_id:
         cand = session.scalars(
             select(Work).where(Work.imdb_id == imdb_id, Work.media_type == media_type, Work.merged_into_work_id.is_(None))
@@ -281,11 +298,12 @@ def _find_or_create_work(
     # 墓碑拦截：手动删除过的作品绝不自动加回
     if work is not None and dead_work_ids and work.work_id in dead_work_ids:
         return None, False
-    # v2.5.77 墓碑身份指纹：换服/无 TMDB 新身份重导入也拦截
+    # v2.5.77 / C4 墓碑身份指纹：换服/无 TMDB 新身份/已彻底清除防复活指纹均拦截
     _fps = identity_fingerprints(media_type, title, year, tmdb_id, imdb_id)
     if _fps:
         _hit = session.scalars(select(Tombstone.tombstone_id).where(
-            Tombstone.active.is_(True), Tombstone.scope == "work",
+            Tombstone.active.is_(True),
+            Tombstone.scope.in_(("work", "fingerprint")),
             Tombstone.identity_fingerprint.in_(_fps))).first()
         if _hit:
             return None, False
@@ -364,8 +382,10 @@ def _find_or_create_work(
             work.overview = overview
         if rating is not None and work.rating is None:
             work.rating = rating
+        _is_av_axis = (getattr(work, "classification_state", "") == "av"
+                       or work.primary_category == "AV")
         _meta_filled = False
-        if genres and not work.genres:
+        if genres and not work.genres and not _is_av_axis:
             work.genres = list(genres); _meta_filled = True
         if origin_country and not work.origin_country:
             work.origin_country = list(origin_country); _meta_filled = True
@@ -418,6 +438,8 @@ def _find_or_create_work(
         # 弱信号 pending 不进常规、不自动午夜；服名只是弱信号。
         if _manual_override:
             apply_assessment(work, _assess, manual_single=True)
+        elif _is_av_axis:
+            pass  # v3.5.29：AV 两轴不被影视同步评估翻回常规/午夜
         elif _assess["classification_state"] == "midnight" or _assess["review_status"] == "pending":
             apply_assessment(work, _assess, bulk_lock=_bulk_lock)
         elif not work.category_locked and work.primary_category in ("未分类", "其他电影", "其他剧集") and cat not in ("未分类", "其他电影", "其他剧集"):
@@ -559,6 +581,10 @@ def _apply_emby_userdata(session, work: Work, ud: Dict[str, Any]) -> None:
             record_last_played(work, lp, "emby")
     else:
         ticks = int(ud.get("PlaybackPositionTicks") or 0)
+        if ticks > 0:
+            # v3.5.28 远程在看中（Played=False+断点）清存量已看标记，
+            # 此前只增不减致虚拟服 Resume 过滤掉真在看的作品
+            work.is_played = False
         if ticks > 0 and ticks > int(work.playback_position_ticks or 0):
             work.playback_position_ticks = ticks
             # 无 LastPlayedDate 绝不拿同步时刻冒充观看时间（v2.5.70 全历史扫修）：
@@ -613,13 +639,110 @@ def _connector_for_source(source_name: str, source_id: Optional[str] = None):
             return EmbyConnector()
         cfg = dict(src.config_json or {})
         host = (src.base_url or "").strip()
-        tok = str(cfg.get("access_token") or cfg.get("api_key") or "").strip()
+        from .provider_credentials import resolve_access_token
+        tok = resolve_access_token(cfg)
         if not host or not tok:
             raise ValueError(f"外部源「{src.name}」缺少地址或登录凭据，已拒绝同步（不回落基本盘）")
         from .stream_resolver import line_mode_for_base, line_route_key
         return EmbyConnector(host=host, apikey=tok,
                              route_mode=line_mode_for_base(src, host),
                              route_key=line_route_key(str(src.source_id), host))
+
+
+def _classify_av_boxsets_by_children(s, conn, source_id, lib_id: str,
+                                     emby_uid: str, stats: Dict[str, Any]) -> None:
+    """v3.5.46 AV 合集按子条目自动分类（今后同类自动生效）。
+
+    合集本身无番号、八步漏斗判不了恒进待审核。同步合集库时只处理
+    已入账、未人工锁定的合集（不新建空壳）：拉子条目，子条目分类
+    （VL 既有分类优先，子条目身份分类兜底）+ 整理路径目录一致才
+    确认归类，混合合集保留待审核。已自动定类的每轮复投，子条目
+    变化可更新；人工锁/手动改空间绝不覆盖。
+    """
+    from pathlib import PurePosixPath
+
+    from ..domain.av.classifier import classify_av_work
+    from ..domain.av.identity import parse_av_identity
+    from ..infra.av_store import apply_av_boxset_child_classification
+    from ..models.schema import AvWorkMeta
+
+    try:
+        boxsets, _, _ok = conn.iter_library_items(
+            lib_id, "BoxSet", fields="ChildCount", user_id=emby_uid)
+    except Exception:
+        _log.warning("AV 合集库拉取失败，跳过子条目自动分类", exc_info=True)
+        return
+    applied = 0
+    for bs in boxsets:
+        bs_id = str(bs.get("Id") or "")
+        if not bs_id:
+            continue
+        rv = s.scalars(
+            select(ResourceVersion).where(
+                ResourceVersion.source_id == source_id,
+                ResourceVersion.emby_item_id == bs_id,
+            )
+        ).first()
+        if rv is None or rv.work_id is None:
+            continue  # 未入账合集不新建空壳
+        work = s.get(Work, rv.work_id)
+        if work is None or getattr(work, "category_locked", False):
+            continue
+        if bool((work.meta_json or {}).get("manual_category_override")):
+            continue
+        # 墓碑隐藏的合集空壳不分类、不复活
+        if s.scalars(
+            select(Tombstone).where(
+                Tombstone.work_id == work.work_id, Tombstone.active.is_(True))
+        ).first() is not None:
+            continue
+        already_auto = bool((work.meta_json or {}).get("av_boxset_child_category"))
+        if work.review_status != "pending" and not already_auto:
+            continue
+        # 已自动定类且子条目数未变：不重复拉子条目复投
+        _ev = (work.meta_json or {}).get("av_boxset_child_evidence") or {}
+        if already_auto and int(_ev.get("child_total") or 0) > 0 \
+                and int(_ev.get("child_total") or 0) == int(bs.get("ChildCount") or 0):
+            continue
+        try:
+            data = conn.get("/Items", ParentId=bs_id, Fields="Path", Limit=200)
+        except Exception:
+            _log.warning("AV 合集子条目拉取失败 bs=%s", bs_id, exc_info=True)
+            continue
+        child_cats: list[str] = []
+        child_paths: list[str] = []
+        for child in data.get("Items") or []:
+            cpath = str(child.get("Path") or "")
+            if cpath:
+                child_paths.append(cpath)
+            cat = ""
+            crv = s.scalars(
+                select(ResourceVersion).where(
+                    ResourceVersion.source_id == source_id,
+                    ResourceVersion.emby_item_id == str(child.get("Id") or ""),
+                )
+            ).first()
+            if crv is not None and crv.work_id is not None and crv.work_id != work.work_id:
+                cmeta = s.get(AvWorkMeta, crv.work_id)
+                cwork = s.get(Work, crv.work_id)
+                if cmeta is not None and cwork is not None and cwork.review_status == "confirmed":
+                    cat = str(cmeta.primary_av_category or "")
+            if not cat and cpath:
+                fname = PurePosixPath(cpath.replace("\\", "/")).name
+                ident = parse_av_identity(fname, title=str(child.get("Name") or ""))
+                cat = classify_av_work(ident, []).primary_category
+            if cat:
+                child_cats.append(cat)
+        if not child_cats and not child_paths:
+            continue
+        res = apply_av_boxset_child_classification(
+            s, work, child_cats, child_paths,
+            child_total=len(data.get("Items") or []))
+        if res.get("applied"):
+            applied += 1
+    if applied:
+        stats["av_boxset_auto_classified"] = int(stats.get("av_boxset_auto_classified") or 0) + applied
+        _log.info("AV 合集按子条目自动分类 %d 部", applied)
 
 
 def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str = "manual",
@@ -748,8 +871,14 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
                     from ..domain.av.identity import is_emby_empty_shell
                     from ..infra.av_store import AvIngestPayload, get_av_display_settings, ingest_av_item
 
-                    # 跳过 Emby 合集/播放列表虚拟库（防止 491 条 BoxSet/Folder 空壳误当影片入库）
-                    if str(ctype or "").strip().lower() in ("boxsets", "playlists", "collections"):
+                    # 合集/播放列表虚拟库不作影片入库（防 BoxSet 空壳误入）；
+                    # v3.5.46 合集库改走子条目自动分类：已入账待审核合集
+                    # 按子条目证据定类，混合保留待审核，不新建空壳。
+                    if str(ctype or "").strip().lower() in ("boxsets", "collections"):
+                        _classify_av_boxsets_by_children(
+                            s, conn, source_id, lib_id, emby_uid, stats)
+                        continue
+                    if str(ctype or "").strip().lower() == "playlists":
                         continue
 
                     _av_hide_cens = bool(get_av_display_settings(s).get("hide_censored_after_cracked"))
@@ -778,10 +907,18 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
                         studio_name = str(studios[0].get("Name") or "") if studios and isinstance(studios[0], dict) else ""
 
                         # V3.5 空壳拦截：过滤 Emby 合集/目录/无视频流伪条目
+                        # 过滤 Emby 虚拟合集/无实体空壳：仅有真实视频文件（Size>0 或带视频后缀）的 MediaSource 才视为有效媒体源
+                        valid_ms_cnt = sum(
+                            1 for m in ms_list
+                            if isinstance(m, dict) and (
+                                int(m.get("Size") or 0) > 0
+                                or "." in str(m.get("Path") or "").rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+                            )
+                        )
                         if is_emby_empty_shell(
                             fname or str(item.get("Name") or ""),
                             path=raw_path,
-                            media_sources_count=len(ms_list),
+                            media_sources_count=valid_ms_cnt,
                             duration_seconds=dur_sec,
                             is_folder=bool(item.get("IsFolder")),
                             item_type=str(item.get("Type") or ""),
@@ -803,6 +940,22 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
                             for p in raw_people
                             if str(p.get("Type") or "Actor").strip().lower() in ("actor", "actress", "")
                         )
+                        # C4 防复活守卫：已进墓碑或彻底清除留指纹的 AV 条目绝不再建档
+                        try:
+                            from .tombstone_service import is_av_tombstoned as _is_av_tb
+                            from .stream_resolver import _extract_av_codes_from_text as _ext_av_codes
+                            _tb_codes = (
+                                _ext_av_codes(fname or "")
+                                or _ext_av_codes(str(item.get("Name") or ""))
+                                or _ext_av_codes(str(item.get("OriginalTitle") or ""))
+                            )
+                            _tb_code = str(next(iter(_tb_codes))).strip().upper() if _tb_codes else ""
+                            if _is_av_tb(s, canonical_code=_tb_code, title=str(item.get("Name") or ""), dead_work_ids=dead_work_ids):
+                                stats["tombstone_skipped"] += 1
+                                continue
+                        except Exception:
+                            pass
+
                         w_av, _ = ingest_av_item(
                             s,
                             AvIngestPayload(
@@ -845,6 +998,9 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
                         _apply_emby_userdata(s, w_av, ud_av)
                         stats["works_seen"] += 1
                         stats["resources_upserted"] += 1
+                        if stats["works_seen"] % 50 == 0:
+                            s.commit()  # C22 短事务：分批提交防长事务与连接超时
+                    s.commit()  # C22 短事务：AV 列表落库提交后再走下方 Emby HTTP 查询
                     stats["libraries"].append({"name": lib_name, "domain": "av", "items": len(av_items), "complete": lib_ok})
                     # V3.5.2 兜底专项拉取 AV 基本盘 Emby 红心收藏（防止主列表未返回 UserData 或遗漏）
                     if emby_uid:
@@ -880,8 +1036,9 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
                                     if mw and not mw.merged_into_work_id:
                                         _apply_emby_userdata(s, mw, {"IsFavorite": True})
                                         stats["favorites_synced"] += 1
+                                s.commit()
                         except Exception:
-                            pass
+                            s.rollback()
                     # 同步 AV 基本盘 Emby 中已收藏的女优/人物至 AV 域人物收藏
                     if emby_uid:
                         try:
@@ -1111,8 +1268,10 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
                                     ep.playback_position_ticks = 0
                             elif _played_clear_allowed(ep_lp, ep.last_played_at):
                                 ep.playback_position_ticks = ep_ticks
-                        elif ep_ticks > int(ep.playback_position_ticks or 0):
-                            ep.playback_position_ticks = ep_ticks
+                        elif ep_ticks > 0:
+                            ep.is_played = False  # v3.5.28 远程在看中清存量已看
+                            if ep_ticks > int(ep.playback_position_ticks or 0):
+                                ep.playback_position_ticks = ep_ticks
                         _ep_vl = ep.last_played_at
                         if _ep_vl is not None and _ep_vl.tzinfo is None:
                             _ep_vl = _ep_vl.replace(tzinfo=timezone.utc)
@@ -1702,6 +1861,16 @@ def sync_emby_items_incremental(batch: Dict[str, str]) -> Dict[str, Any]:
                     continue
                 itype = str(item.get("Type") or "")
                 slib, lib_name = _match_source_library(s, source_id, libs, item)
+                # C1：Webhook 增量同步必须遵循库级 sync_domain，禁止将 AV/ignore 库条目误扫进影视域
+                from ..domain.auth.sync_domain import resolve_library_sync_domain
+                from ..domain.types import SyncDomain as _SyncDom
+                _wh_dom = resolve_library_sync_domain(
+                    getattr(source, "default_sync_domain", _SyncDom.FILM.value),
+                    getattr(slib, "sync_domain", None) if slib else None,
+                )
+                if _wh_dom != _SyncDom.FILM:
+                    stats["skipped"] += 1
+                    continue
                 slib_id = slib.id if slib else None
                 if itype == "Movie":
                     w, created = _upsert_work_from_emby_item(s, item, "movie", lib_name, dead_works)
@@ -1781,8 +1950,10 @@ def sync_emby_items_incremental(batch: Dict[str, str]) -> Dict[str, Any]:
                                     ep.playback_position_ticks = 0
                             elif _played_clear_allowed(ep_lp, ep.last_played_at):
                                 ep.playback_position_ticks = ep_ticks
-                        elif ep_ticks > int(ep.playback_position_ticks or 0):
-                            ep.playback_position_ticks = ep_ticks
+                        elif ep_ticks > 0:
+                            ep.is_played = False  # v3.5.28 远程在看中清存量已看
+                            if ep_ticks > int(ep.playback_position_ticks or 0):
+                                ep.playback_position_ticks = ep_ticks
                         _ep_vl = ep.last_played_at
                         if _ep_vl is not None and _ep_vl.tzinfo is None:
                             _ep_vl = _ep_vl.replace(tzinfo=timezone.utc)

@@ -242,9 +242,18 @@ class EmbyModePrefixMiddleware:
             return
 
         # 3. 无前缀旧地址停用：播放器协议请求必须带有效空间前缀；Web 预览取图仍放行。
+        # v3.5.23 补漏：Genres/Years/Search/Shows/StreamProxy/Playlists
+        # 此前不在拦截表，无前缀旧地址可直达（带旧 token 跨空间读）
         _emby_roots = ("/emby/", "/System/", "/Users/", "/Items/",
-                       "/Videos/", "/Sessions/", "/Library/", "/Persons")
-        if path.startswith(_emby_roots) and "/Images/" not in path:
+                       "/Videos/", "/Sessions/", "/Library/", "/Persons",
+                       "/Genres", "/Years", "/Search/", "/Shows/",
+                       "/StreamProxy/", "/Playlists/",
+                       "/Studios", "/Tags")  # v3.5.25 新增端点同拦截
+        _emby_exact = {"/Items", "/Genres", "/Years", "/Persons",
+                       "/Studios", "/Tags",
+                       "/Search/Hints", "/Shows/NextUp"}
+        if (path.startswith(_emby_roots) or path in _emby_exact) \
+                and "/Images/" not in path:
             body = ('{"detail":"旧地址已停用，请使用常规 (/regular)、'
                     '午夜 (/midnight) 或 AV (/AV) 独立入口"}').encode("utf-8")
             await send({"type": "http.response.start", "status": 410,
@@ -362,7 +371,21 @@ class UserContextMiddleware:
                 _admin_img = self._admin()
                 _img_super_pw = bool(_admin_img.get("has_password"))
                 _img_super_name = _admin_img.get("username")
-                _img_trusted_super = not _img_super_pw
+                _img_space_locked = False
+                try:
+                    from .gateway.emby.full_deprecation import load_space_route_config
+                    from .infra.auth_store import is_space_password_locked
+                    import uuid as _uuid_img
+
+                    _matched_img = load_space_route_config().match_path(str(scope.get("path") or "/"))
+                    if _matched_img is not None and _admin_img.get("user_id"):
+                        with Session() as _s_ilock:
+                            _img_space_locked = is_space_password_locked(
+                                _s_ilock, _uuid_img.UUID(str(_admin_img["user_id"])), _matched_img[0]
+                            )
+                except Exception:
+                    _img_space_locked = False
+                _img_trusted_super = (not _img_super_pw) and (not _img_space_locked)
                 if _img_trusted_super:
                     _img_user = _admin_img
             scope = dict(scope)
@@ -468,15 +491,7 @@ def _brand_asset(name: str, media_type: str) -> Response:
     if fp.is_file():
         return FileResponse(str(fp), media_type=media_type,
                             headers={"Cache-Control": "public, max-age=604800"})
-    # 源码仓库不含二进制 logo 时的兜底（预构建镜像含正式圆形 logo 文件）
-    svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
-           '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
-           '<stop offset="0" stop-color="#7c3aed"/><stop offset="1" stop-color="#2563eb"/>'
-           '</linearGradient></defs><circle cx="50" cy="50" r="48" fill="url(#g)"/>'
-           '<text x="50" y="62" font-family="Arial,sans-serif" font-size="34" font-weight="700"'
-           ' fill="#fff" text-anchor="middle">VL</text></svg>')
-    return Response(content=svg, media_type="image/svg+xml",
-                    headers={"Cache-Control": "public, max-age=604800"})
+    return Response(status_code=404)
 
 
 @app.get("/favicon.ico")

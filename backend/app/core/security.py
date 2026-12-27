@@ -129,6 +129,22 @@ def _enforce_v3_emby_authorize(request: Request) -> None:
 
 
 def require_api_auth(request: Request, authorization: str = Header(default="")) -> None:
+    from ..domain.types import CredentialType
+
+    resolved = request.scope.get("vl_resolved_cred")
+    if resolved is not None:
+        # C5 契约：物理独立的 AdminToken 仅限管理接口（/api/admin/* 或显式 require_admin），
+        # 禁止冒充普通用户调用个人写操作或播片接口；单空间凭据允许通过基础鉴权并由
+        # enforce_web_space_access 校验其 mode_scope。
+        if resolved.ctx.cred_type == CredentialType.ADMIN_TOKEN:
+            path = str(request.url.path or "")
+            if not (path.startswith("/api/admin/") or path.startswith("/api/v1/admin/")):
+                if request.method not in ("GET", "HEAD") and any(
+                    seg in path for seg in ("/favorite", "/played", "/quick-rate", "/review", "/watch-queue", "/persons/works/want")
+                ):
+                    raise HTTPException(status_code=403, detail="管理凭据禁止修改个人观影状态")
+        if _session_user_ok(request):
+            return
     if _session_user_ok(request) or _trusted_super_ok(request):
         return
     tok = extract_emby_token(request)
@@ -211,14 +227,21 @@ def get_user_allowed_spaces(session, user_id, role: str = "user") -> list[str]:
     return ordered
 
 
-def enforce_web_space_access(adult_mode: str, session=None) -> None:
-    """V3.2 按账号空间授权硬校验（前后端双层闭环）：无对应空间授权禁止查询数据。"""
+def enforce_web_space_access(adult_mode: str, session=None, *, request: Request | None = None) -> None:
+    """V3.2 / C5 按账号空间授权与凭据 mode_scope 硬校验（前后端双层闭环）：无对应空间授权禁止查询数据。"""
     from ..services.users import current_user
 
     u = current_user()
     if u is None:
         return  # 单元测试 override 鉴权且未注入用户上下文时放行；线上由 require_api_auth 先拦 401
     amode = str(adult_mode or "exclude").strip().lower()
+    want_space = {"exclude": "regular", "only": "midnight", "av": "av"}.get(amode, "regular")
+    if request is not None:
+        resolved = request.scope.get("vl_resolved_cred")
+        if resolved is not None and resolved.ctx.mode_scope is not None:
+            cred_scope = resolved.ctx.mode_scope.value
+            if amode == "all" or cred_scope != want_space:
+                raise HTTPException(status_code=403, detail=f"当前空间凭据仅限访问 {cred_scope} 空间")
     uid = u.get("user_id")
     role = str(u.get("role") or "user")
     if session is not None:
@@ -231,6 +254,19 @@ def enforce_web_space_access(adult_mode: str, session=None) -> None:
         if "regular" not in allowed or "midnight" not in allowed:
             raise HTTPException(status_code=403, detail="当前账号无权跨空间查询（需要常规与午夜双授权）")
         return
-    want_space = {"exclude": "regular", "only": "midnight", "av": "av"}.get(amode, "regular")
     if want_space not in allowed:
         raise HTTPException(status_code=403, detail=f"当前账号未获授权访问 {want_space} 空间")
+
+
+def enforce_work_space_access(work, session=None, *, request: Request | None = None) -> None:
+    """C1 契约：单作品接口按作品实际归属空间复核当前账号授权，防跨空间 ID 直查。"""
+    if work is None:
+        return
+    from ..services.classifier import is_av_visible, is_midnight_visible
+    if is_av_visible(work):
+        amode = "av"
+    elif is_midnight_visible(work):
+        amode = "only"
+    else:
+        amode = "exclude"
+    enforce_web_space_access(amode, session=session, request=request)

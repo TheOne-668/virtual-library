@@ -124,7 +124,8 @@ def _ensure_external_id(session, work, provider, scope, ext):
 def enrich_work_with_tmdb(session, work: Work, api_key: str, client: Optional[httpx.Client] = None,
                           batch: bool = False) -> bool:
     """按 tmdb_id / imdb_id / 片名+年份反查 TMDB 并就地补全 work 元数据与本地离线海报。"""
-    if not api_key:
+    from .classifier import is_av_visible
+    if not api_key or work is None or is_av_visible(work):
         return False
     own_client = client is None
     cli = client or httpx.Client(timeout=15.0, headers={"Accept": "application/json"})
@@ -392,7 +393,9 @@ def enrich_work_with_tmdb(session, work: Work, api_key: str, client: Optional[ht
             official_rating=str(meta.get("official_rating") or ""),
             curated_midnight=bool(meta.get("nude_curated") or meta.get("midnight_intake")),
             source_midnight=bool(meta.get("source_midnight")))
-        if meta.get("manual_category_override"):
+        if work.classification_state == "av" or work.primary_category == "AV":
+            pass  # v3.5.30：AV 两轴不被 TMDB 补全分类翻回常规/confirmed
+        elif meta.get("manual_category_override"):
             apply_assessment(work, _a, manual_single=True)
         elif _a["classification_state"] == "midnight" or _a["review_status"] == "pending":
             apply_assessment(work, _a, bulk_lock=bool(
@@ -566,59 +569,70 @@ def backfill_episode_metadata(session, work: Work, api_key: str, client: Optiona
 
 
 def backfill_all_episode_metadata(limit: int = 400) -> Dict[str, Any]:
-    """批量补全全部剧集集信息：连载中优先，其次集简介/播出日缺失的。"""
+    """批量补全全部剧集集信息：连载中优先，其次集简介/播出日缺失的（C2 排除 AV、C22 短事务）。"""
     with Session() as s:
         api_key = get_tmdb_api_key(s)
         if not api_key:
             return {"ok": False, "error": "no tmdb key"}
         works = s.scalars(
             select(Work).where(Work.media_type == "tv", Work.merged_into_work_id.is_(None),
+                               Work.classification_state != "av", Work.primary_category != "AV",
                                Work.tmdb_id != "")
         ).all()
         def _prio(w: Work):
             st = str((w.meta_json or {}).get("status") or "")
             return (0 if st == "Continuing" else 1, -(w.episode_count or 0))
         works.sort(key=_prio)
-        works = works[:max(1, limit)]
-        total = {"works": 0, "eps_updated": 0, "future": 0, "seasons": 0}
-        with httpx.Client(timeout=15.0, headers={"Accept": "application/json"}) as cli:
-            for w in works:
+        work_ids = [w.work_id for w in works[:max(1, limit)]]
+    total = {"works": 0, "eps_updated": 0, "future": 0, "seasons": 0}
+    with httpx.Client(timeout=15.0, headers={"Accept": "application/json"}) as cli:
+        for wid in work_ids:
+            with Session() as s_one:
+                w = s_one.get(Work, wid)
+                if w is None:
+                    continue
                 try:
-                    st = backfill_episode_metadata(s, w, api_key, client=cli)
+                    st = backfill_episode_metadata(s_one, w, api_key, client=cli)
                     total["works"] += 1
                     total["eps_updated"] += st["eps_updated"]
                     total["future"] += st["future"]
                     total["seasons"] += st["seasons"]
-                    s.commit()
+                    s_one.commit()
                 except Exception:
-                    s.rollback()
-        return {"ok": True, **total}
+                    s_one.rollback()
+    return {"ok": True, **total}
 
 
 
 def backfill_chinese_metadata(limit: int = 600) -> Dict[str, Any]:
-    """片名/介绍全中文批量补全：无中文片名、无中文或空简介的作品走 TMDB zh-CN。"""
+    """片名/介绍全中文批量补全：无中文片名、无中文或空简介的作品走 TMDB zh-CN（C2 排除 AV、C22 短事务）。"""
     with Session() as s:
         api_key = get_tmdb_api_key(s)
         if not api_key:
             return {"ok": False, "error": "no tmdb key"}
         works = s.scalars(
-            select(Work).where(Work.merged_into_work_id.is_(None), Work.tmdb_id != "")
+            select(Work).where(Work.merged_into_work_id.is_(None),
+                               Work.classification_state != "av", Work.primary_category != "AV",
+                               Work.tmdb_id != "")
         ).all()
-        cands = [w for w in works
-                 if not _has_cjk(w.canonical_title)
-                 or not (w.overview or "").strip()
-                 or not _has_cjk(w.overview)][:max(1, limit)]
-        done = 0
-        with httpx.Client(timeout=10.0, headers={"Accept": "application/json"}) as cli:
-            for w in cands:
+        cand_ids = [w.work_id for w in works
+                    if not _has_cjk(w.canonical_title)
+                    or not (w.overview or "").strip()
+                    or not _has_cjk(w.overview)][:max(1, limit)]
+    done = 0
+    with httpx.Client(timeout=10.0, headers={"Accept": "application/json"}) as cli:
+        for wid in cand_ids:
+            with Session() as s_one:
+                w = s_one.get(Work, wid)
+                if w is None:
+                    continue
                 try:
-                    if enrich_work_with_tmdb(s, w, api_key, client=cli):
+                    if enrich_work_with_tmdb(s_one, w, api_key, client=cli):
                         done += 1
-                    s.commit()
+                    s_one.commit()
                 except Exception:
-                    s.rollback()
-        return {"ok": True, "candidates": len(cands), "enriched": done}
+                    s_one.rollback()
+    return {"ok": True, "candidates": len(cand_ids), "enriched": done}
 
 
 # v2.5.50 TMDB 自动补全：后台周期/手动触发，全部补齐不靠逐批点；

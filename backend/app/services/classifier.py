@@ -765,6 +765,9 @@ def identity_fingerprints(media_type="", title="", year=None, tmdb_id="", imdb_i
     if str(imdb_id or "").strip():
         out.append(f"imdb:{mt}:{str(imdb_id).strip().lower()}")
     norm = re.sub(r"[\s\-_:：·・'\"“”‘’()（）\[\]【】]+", "", str(title or "").strip().lower())
-    if norm and year:
-        out.append(f"title:{mt}:{norm}:{int(year)}")
+    if norm:
+        if year:
+            out.append(f"title:{mt}:{norm}:{int(year)}")
+        else:
+            out.append(f"title:{mt}:{norm}:0")
     return out

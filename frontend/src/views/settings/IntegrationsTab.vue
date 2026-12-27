@@ -482,7 +482,7 @@ onMounted(loadAll)
               {{ mpForm.has_token && mpForm.mp_base_url ? `已配置 · ${mpForm.source_label || '在线'}` : '未配置' }}
             </span>
           </div>
-          <input v-model="mpForm.mp_base_url" class="input" placeholder="MoviePilot 地址（如 http://192.168.1.10:3000）" />
+          <input v-model="mpForm.mp_base_url" class="input" placeholder="MoviePilot 地址（如 http://192.168.1.100:3000）" />
           <div style="display:grid;grid-template-columns:1fr 110px;gap:8px">
             <input
               v-model="mpForm.mp_api_token"
@@ -538,7 +538,7 @@ onMounted(loadAll)
               <span>启用 AVDB 联动</span>
             </label>
           </div>
-          <input v-model="avdbForm.base_url" class="input" placeholder="AVDB 服务地址（如 http://192.168.1.20:8020）" />
+          <input v-model="avdbForm.base_url" class="input" placeholder="AVDB 服务地址（如 http://192.168.1.100:8020）" />
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
             <input v-model="avdbForm.username" class="input" placeholder="AVDB 账号" />
             <input
@@ -761,26 +761,26 @@ onMounted(loadAll)
 
 <style scoped>
 .trakt-prog-box {
-  padding: 7px 11px;
-  border-radius: 8px;
+  padding: 0;
+  border-radius: 0;
   font-size: 12px;
-  border: 1px solid var(--border);
-  background: rgba(255, 255, 255, 0.03);
+  border: none;
+  background: transparent;
   color: var(--text2);
 }
 .trakt-prog-box.running {
-  border-color: rgba(96, 165, 250, 0.45);
-  background: rgba(59, 130, 246, 0.1);
+  border: none;
+  background: transparent;
   color: #bfdbfe;
 }
 .trakt-prog-box.ok {
-  border-color: rgba(52, 211, 153, 0.35);
-  background: rgba(16, 185, 129, 0.08);
+  border: none;
+  background: transparent;
   color: #a7f3d0;
 }
 .trakt-prog-box.err {
-  border-color: rgba(248, 113, 113, 0.4);
-  background: rgba(239, 68, 68, 0.1);
+  border: none;
+  background: transparent;
   color: #fca5a5;
 }
 .oauth-box {

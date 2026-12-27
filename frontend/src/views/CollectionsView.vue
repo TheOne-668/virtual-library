@@ -256,21 +256,39 @@ async function onImportText() {
   }
 }
 
+const colsSpaceCache: Record<string, { collections: CollectionSummary[]; smartPlaylists: SmartPlaylistSummary[]; templates: any[] }> = {}
+let colsSeq = 0
+
 async function loadAll() {
-  loading.value = true
+  const sp = store.currentSpace
+  const seq = ++colsSeq
+  const cached = colsSpaceCache[sp]
+  if (cached) {
+    collections.value = cached.collections
+    smartPlaylists.value = cached.smartPlaylists
+    templates.value = cached.templates
+    loading.value = false
+  } else {
+    loading.value = true
+  }
   try {
     const [cols, sps, tpls] = await Promise.all([
-      vlApi.listCollections(store.currentSpace),
-      vlApi.listSmartPlaylists(store.currentSpace),
-      vlApi.listSmartPlaylistTemplates(store.currentSpace).catch(() => []),
+      vlApi.listCollections(sp),
+      vlApi.listSmartPlaylists(sp),
+      vlApi.listSmartPlaylistTemplates(sp).catch(() => []),
     ])
-    collections.value = Array.isArray(cols) ? cols : []
-    smartPlaylists.value = Array.isArray(sps) ? sps : sps.items || []
-    templates.value = Array.isArray(tpls) ? tpls : (tpls as any)?.templates || (tpls as any)?.items || []
+    const cleanCols = Array.isArray(cols) ? cols : []
+    const cleanSps = Array.isArray(sps) ? sps : sps.items || []
+    const cleanTpls = Array.isArray(tpls) ? tpls : (tpls as any)?.templates || (tpls as any)?.items || []
+    colsSpaceCache[sp] = { collections: cleanCols, smartPlaylists: cleanSps, templates: cleanTpls }
+    if (seq !== colsSeq || store.currentSpace !== sp) return
+    collections.value = cleanCols
+    smartPlaylists.value = cleanSps
+    templates.value = cleanTpls
   } catch (err: any) {
-    store.toast(err?.message || '读取片单失败', 'error')
+    if (seq === colsSeq && !cached) store.toast(err?.message || '读取片单失败', 'error')
   } finally {
-    loading.value = false
+    if (seq === colsSeq) loading.value = false
   }
 }
 

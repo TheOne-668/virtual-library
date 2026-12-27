@@ -176,11 +176,12 @@ def _response_key_lock(key: str) -> threading.Lock:
 
 
 def _refresh_response_bg(key: str, builder_fn: Callable[[], Any],
-                         generation: int, user_ctx: Any) -> None:
+                         generation: int, user_ctx: Any, has_user_ctx: bool = True) -> None:
     try:
         from .users import set_current_user
 
-        set_current_user(user_ctx)
+        if has_user_ctx:
+            set_current_user(user_ctx)
         fresh = builder_fn()
         with _response_lock:
             # 构建期间发生写失效：旧结果不得回填覆盖失效状态
@@ -199,8 +200,11 @@ def get_cached_response(key: str, builder_fn: Callable[[], Any], ttl: float = 30
     写操作经 invalidate_* 立即清空，零陈旧；无写时过期先回旧值、后台单线程
     重算，避免仪表盘/模板等重接口每 30s 并发重复重算造成尖峰。冷启动同 key
     单飞，不同 key 可并行。"""
-    from .users import current_user, user_cache_prefix
+    from .users import _current_user, _NO_CONTEXT, user_cache_prefix
 
+    raw_user_ctx = _current_user.get()
+    has_user_ctx = raw_user_ctx is not _NO_CONTEXT
+    user_ctx = raw_user_ctx if has_user_ctx else None
     key = user_cache_prefix() + key
     now = time.time()
     with _response_lock:
@@ -211,9 +215,15 @@ def get_cached_response(key: str, builder_fn: Callable[[], Any], ttl: float = 30
         if hit is not None:
             if key not in _response_refreshing:
                 _response_refreshing.add(key)
-                threading.Thread(target=_refresh_response_bg,
-                                 args=(key, builder_fn, generation, current_user()),
-                                 daemon=True).start()
+                # v3.5.40 / v3.5.50 / C6：后台刷新线程完整继承 contextvars 且区分 _NO_CONTEXT，
+                # 防止把后台/超管上下文退化为匿名 None。
+                import contextvars as _ctxvars
+                _ctx = _ctxvars.copy_context()
+                threading.Thread(
+                    target=lambda _u=user_ctx, _h=has_user_ctx: _ctx.run(
+                        _refresh_response_bg, key, builder_fn,
+                        generation, _u, _h),
+                    daemon=True).start()
             return hit[1]
     # 冷启动单飞：同 key 只算一次，其余等待后命中
     with _response_key_lock(key):
@@ -385,10 +395,13 @@ def invalidate_history_cache(hard: bool = False) -> None:
 
 def get_history_entries_cached(builder_fn: Callable[[], List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
     """观看历史全量归并明细缓存（60s SWR + 写操作即时失效；多用户分桶）。"""
-    from .users import current_user, set_current_user, user_cache_prefix
+    import contextvars as _ctxvars
+    from .users import _current_user, _NO_CONTEXT, set_current_user, user_cache_prefix
 
     bucket_key = user_cache_prefix()
-    user_ctx = current_user()
+    raw_user_ctx = _current_user.get()
+    has_user_ctx = raw_user_ctx is not _NO_CONTEXT
+    user_ctx = raw_user_ctx if has_user_ctx else None
     now = time.time()
     with _history_lock:
         bucket = _history_cache.setdefault(
@@ -402,9 +415,11 @@ def get_history_entries_cached(builder_fn: Callable[[], List[Dict[str, Any]]]) -
                     bucket["refreshing"] = True
 
                     generation = _history_generation
+                    _ctx = _ctxvars.copy_context()
 
                     def _bg() -> None:
-                        set_current_user(user_ctx)
+                        if has_user_ctx:
+                            set_current_user(user_ctx)
                         try:
                             fresh = builder_fn()
                             with _history_lock:
@@ -419,7 +434,7 @@ def get_history_entries_cached(builder_fn: Callable[[], List[Dict[str, Any]]]) -
                                 if generation == _history_generation:
                                     bucket["refreshing"] = False
 
-                    threading.Thread(target=_bg, daemon=True).start()
+                    threading.Thread(target=lambda: _ctx.run(_bg), daemon=True).start()
         return entries
     with _history_lock:
         if bucket["entries"] is not None:

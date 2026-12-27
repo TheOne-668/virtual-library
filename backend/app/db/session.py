@@ -1095,6 +1095,118 @@ def _backfill_v2581() -> None:
         logger.info("[v2581] backfill %s", stats)
 
 
+def _backfill_v3529() -> None:
+    """v3.5.29 存量修复（幂等，AppState 标记只跑一次）：带 av_work_meta
+    却 classification_state!=av 的作品翻回 AV 两轴并清 TMDB 误配体裁。
+    根因：AV 入账已有作品分支此前不翻状态、全量重分类又把 AV 翻回
+    常规，41 部 AV 资源混进常规服（如初中出し解禁在纪录片）。
+    单部手动改空间（manual_category_override）绝对优先，不动。"""
+    from ..models.schema import AvWorkMeta as _AvMeta
+    with Session() as s:
+        if s.get(AppState, "v3529_av_axis_done"):
+            return
+        rows = s.scalars(
+            select(Work).join(_AvMeta, _AvMeta.work_id == Work.work_id)
+            .where(Work.classification_state != "av",
+                   Work.merged_into_work_id.is_(None))).all()
+        fixed = 0
+        for w in rows:
+            if bool((w.meta_json or {}).get("manual_category_override")):
+                continue
+            w.classification_state = "av"
+            w.primary_category = "AV"
+            w.genres = []
+            fixed += 1
+        s.merge(AppState(key="v3529_av_axis_done", value={"fixed": fixed}))
+        s.commit()
+        logger.info("[v3529] av axis backfill fixed=%s", fixed)
+
+
+def _backfill_v3530() -> None:
+    """v3.5.30 存量修复（幂等，AppState 标记只跑一次）：
+    AV未分类（待复核）是分类器 needs_review 桶，review 应为 pending
+    （不进 AV 主库/计数/首页大海报，只在待审核入口）。此前 38 部带
+    TMDB 的作品先被影视分类确认、v3.5.29 又翻回 AV 两轴，review
+    仍 confirmed，于是误入 AV 基本盘的常规片（如《你好世界》）
+    混进 AV 首页大海报。翻回 pending 与既有 489 部同口径；
+    单部手动改空间/手动锁定绝对优先，不动。"""
+    from ..models.schema import AvWorkMeta as _AvMeta
+    with Session() as s:
+        if s.get(AppState, "v3530_av_pending_done"):
+            return
+        rows = s.scalars(
+            select(Work).join(_AvMeta, _AvMeta.work_id == Work.work_id)
+            .where(_AvMeta.primary_av_category == "AV未分类（待复核）",
+                   Work.review_status != "pending",
+                   Work.merged_into_work_id.is_(None))).all()
+        fixed = 0
+        for w in rows:
+            if bool((w.meta_json or {}).get("manual_category_override")):
+                continue
+            if getattr(w, "category_locked", False) and \
+                    getattr(w, "category_source", "") == "manual":
+                continue
+            w.review_status = "pending"
+            fixed += 1
+        s.merge(AppState(key="v3530_av_pending_done", value={"fixed": fixed}))
+        s.commit()
+        logger.info("[v3530] av pending backfill fixed=%s", fixed)
+
+
+def _backfill_v3535() -> None:
+    """v3.5.35 存量修复（幂等，AppState 标记只跑一次）：
+    午夜人物作品点收藏想看入账的作品此前只靠 TMDB adult 标记判
+    分类，港产三级片 adult=false 无信号判 normal/confirmed，混进
+    常规收藏（如翁虹《外賣情人》《靈界誘惑》1992）。按入账标签
+    人物名对照 favorite_persons 的 midnight scope，翻回午夜两轴；
+    单部手动改空间（manual_category_override）绝对优先，不动。"""
+    with Session() as s:
+        if s.get(AppState, "v3535_person_want_midnight_done"):
+            return
+        fav_state = s.get(AppState, "favorite_persons")
+        items = []
+        if fav_state is not None:
+            val = fav_state.value or {}
+            items = val.get("items") if isinstance(val, dict) else []
+        midnight_names = {
+            str(p.get("name") or "").strip()
+            for p in (items or [])
+            if isinstance(p, dict) and str(p.get("scope") or "") == "midnight"
+        }
+        fixed = []
+        if midnight_names:
+            prefixes = ("人物作品收藏想看:", "播放器人物全集收藏想看:")
+            for w in s.scalars(select(Work).where(
+                    Work.classification_state == "normal",
+                    Work.merged_into_work_id.is_(None))).all():
+                tags = [str(t or "") for t in (w.intake_tags or [])]
+                hit = any(t.startswith(prefixes)
+                          and t.split(":", 1)[-1].strip() in midnight_names
+                          for t in tags)
+                if not hit:
+                    continue
+                if bool((w.meta_json or {}).get("manual_category_override")):
+                    continue
+                meta = dict(w.meta_json or {})
+                meta["midnight_intake"] = True
+                w.meta_json = meta
+                w.classification_state = "midnight"
+                w.review_status = "confirmed"
+                w.primary_category = "午夜剧场"
+                w.category_source = "auto"
+                w.classification_evidence = {
+                    "backfill": "v3535",
+                    "reason": "midnight_person_want_intake",
+                    "classification_state": "midnight",
+                    "review_status": "confirmed",
+                }
+                fixed.append(w.canonical_title)
+        s.merge(AppState(key="v3535_person_want_midnight_done",
+                         value={"fixed": fixed}))
+        s.commit()
+        logger.info("[v3535] person want midnight backfill fixed=%s", fixed)
+
+
 def init_db() -> None:
     config.POSTER_DIR.mkdir(parents=True, exist_ok=True)
     config.BACKUP_DIR.mkdir(parents=True, exist_ok=True)
@@ -1109,6 +1221,18 @@ def init_db() -> None:
         _backfill_v2581()
     except Exception:
         logger.exception('[v2581] backfill failed (non-blocking)')
+    try:
+        _backfill_v3529()
+    except Exception:
+        logger.exception('[v3529] backfill failed (non-blocking)')
+    try:
+        _backfill_v3530()
+    except Exception:
+        logger.exception('[v3530] backfill failed (non-blocking)')
+    try:
+        _backfill_v3535()
+    except Exception:
+        logger.exception('[v3535] backfill failed (non-blocking)')
     with Session() as s:
         s.merge(AppState(key="schema_version", value={"version": config.SCHEMA_VERSION}))
         if not s.get(AppState, "emby_server_id"):

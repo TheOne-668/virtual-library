@@ -76,6 +76,7 @@ from ...models.schema import (
     SubscriptionIntent,
     SyncRun,
     Tombstone,
+    UserWorkState,
     WatchEvent,
     WatchState,
     Work,
@@ -164,6 +165,7 @@ from ...services.watch_queue import (
     sort_queue_items,
 )
 from ...services.perf_cache import (
+    expire_response_keys,
     get_alive_works_snapshot,
     register_warm_hook,
     get_cached_json_response,
@@ -660,7 +662,7 @@ def auth_me(request: Request):
     source = request.scope.get("vl_auth_source")
     trusted_network = bool(request.scope.get("vl_trusted"))
     trusted_super_available = bool(request.scope.get("vl_trusted_super_available"))
-    explicit_session = source in ("session", "api_token")
+    explicit_session = source in ("session", "api_token", "client_session")
     allowed_spaces: list[str] = []
     if u is not None:
         with Session() as s:
@@ -1537,6 +1539,19 @@ def _dashboard_uncached(amode: str, request: Request):
             .join(Work, Work.work_id == ResourceVersion.work_id)
             .where(*_mc)).one()
         resources, stale = int(_res_row[0] or 0), int(_res_row[1] or 0)
+        # v3.5.56：侧边栏缺源中心角标与缺源中心「全部问题」完全对齐（缺源 ∪ 待匹配 ∪ 疑似断源去重作品数）
+        if stale > 0:
+            _stale_wids = set(
+                s.scalars(
+                    select(ResourceVersion.work_id)
+                    .where(
+                        ResourceVersion.availability.in_(("suspected_missing", "long_missing")),
+                        ResourceVersion.work_id.is_not(None),
+                    )
+                    .distinct()
+                ).all()
+            ) & mode_wids
+            missing_center_ids |= _stale_wids
         sources = s.scalars(select(Source)).all()
         last_run = s.scalar(select(SyncRun).order_by(SyncRun.started_at.desc()).limit(1))
         from ...emby_server.router import EROTIC_COLLECTION_PREFIX, MOVED_COLLECTION_NAMES
@@ -1619,25 +1634,9 @@ def _dashboard_uncached(amode: str, request: Request):
                 1 for w in all_mode_works
                 if (getattr(w, "review_status", "") or "") == "pending"
             )
-        # v3.5.7 墓碑回收站按模式计数（此前三模式都显全库总数，与列表不一致）：
-        # 与 /tombstones 列表同一空间判定口径。
-        _tb_space = {"exclude": "regular", "only": "midnight", "av": "av"}.get(amode)
-        if _tb_space is None:
-            tombstones_cnt = len(dead)
-        else:
-            tombstones_cnt = 0
-            for _tb_w in s.scalars(
-                select(Work).join(Tombstone, Tombstone.work_id == Work.work_id)
-                .where(Tombstone.active.is_(True))
-            ).all():
-                if _tombstone_work_space(_tb_w) == _tb_space:
-                    tombstones_cnt += 1
-            # 无 Work 行的墓碑按 regular 计（与列表口径一致）
-            if _tb_space == "regular":
-                tombstones_cnt += int(s.scalar(
-                    select(func.count(Tombstone.tombstone_id))
-                    .outerjoin(Work, Tombstone.work_id == Work.work_id)
-                    .where(Tombstone.active.is_(True), Work.work_id.is_(None))) or 0)
+        # v3.5.7 / C4 墓碑回收站按模式计数（排除已彻底清除的防复活指纹行）：
+        from ...services.tombstone_service import count_active_tombstones_by_space
+        tombstones_cnt = count_active_tombstones_by_space(s, amode)
         home_board = _home_board_payload(amode, all_mode_works, top_categories, wq_infos, s)
         # v2.5.63：进度同步上次完成只读一次（旧实现每服开新 Session 重读）
         try:
@@ -1883,6 +1882,25 @@ def _list_works_uncached(
         ts = _dt_ts(val)
         return (1 if nulls_first else 0, ts if asc_flag else -ts)
 
+    def _added_dt(w: Work) -> Optional[datetime]:
+        """v3.5.57 真实入库时间：优先 Emby DateCreated 与 first_seen_at 取较新，绝不混用扫库时间 last_seen_at。"""
+        meta = w.meta_json if isinstance(w.meta_json, dict) else None
+        dc = str((meta or {}).get("date_created") or "").strip()
+        parsed_dc: Optional[datetime] = None
+        if len(dc) >= 10:
+            try:
+                parsed_dc = datetime.fromisoformat(dc.replace("Z", "+00:00"))
+                if parsed_dc.tzinfo is None:
+                    parsed_dc = parsed_dc.replace(tzinfo=timezone.utc)
+            except Exception:
+                parsed_dc = None
+        base = w.first_seen_at or w.created_at
+        if base is not None and base.tzinfo is None:
+            base = base.replace(tzinfo=timezone.utc)
+        if parsed_dc and base:
+            return parsed_dc if parsed_dc >= base else base
+        return parsed_dc or base or w.created_at
+
     with Session() as s:
         # 若按智能规则片单浏览，直接由统一 smart_playlists 引擎求值（保证与 Vidora 播放器 100% 同口径）
         sp_rule_active: Optional[Dict[str, Any]] = None
@@ -1924,27 +1942,35 @@ def _list_works_uncached(
             ids_set = set(bucket_ids(wq_infos, "watching"))
             all_rows = [w for w in all_rows if w.work_id in ids_set]
         elif category == "百看不厌":
-            # 百看不厌三档：only=午夜子集，all=常规+午夜全部，常规=隔离午夜（方案 C：≥9分或标值得重刷）
+            # 百看不厌四档：av=AV 子集，only=午夜子集，all=常规+午夜全部，常规=隔离午夜（≥9分或标值得重刷）
+            # v3.5.45 修 AV 漏档：此前 av 落 else 走 is_regular_visible，AV 作品恒 False，
+            # 侧边栏计数（dashboard 按 is_av_visible 数）1 部、列表 0 部；影视收藏同 bug 一并修
+            # v3.5.32 两轴判定（此前只看大类，state=midnight/pending
+            # 收藏会漏进 Web 常规收藏，与播放器口径不一致）
             all_rows = [
                 w for w in all_rows
                 if (w.rewatch_worthy or int(w.personal_rating or 0) >= 9)
                 and (adult_mode == "all"
-                     or ((w.primary_category == "午夜剧场") if adult_mode == "only" else (w.primary_category != "午夜剧场")))
+                     or (is_av_visible(w) if adult_mode == "av"
+                         else is_midnight_visible(w) if adult_mode == "only"
+                         else is_regular_visible(w)))
             ]
         elif category == "影视收藏":
-            # 影视收藏：已收藏作品，三态隔离口径同百看不厌（常规隔离午夜 / 午夜只看午夜 / 全库全含）
+            # 影视收藏：已收藏作品，四档隔离口径同百看不厌（av 只看 AV / 常规隔离午夜 / 午夜只看午夜 / 全库全含）
             all_rows = [
                 w for w in all_rows
                 if is_loved_favorite(w)
                 and (adult_mode == "all"
-                     or ((w.primary_category == "午夜剧场") if adult_mode == "only" else (w.primary_category != "午夜剧场")))
+                     or (is_av_visible(w) if adult_mode == "av"
+                         else is_midnight_visible(w) if adult_mode == "only"
+                         else is_regular_visible(w)))
             ]
         elif adult_mode == "only" and not person_name.strip():
             # v2.3.75：午夜待观看/未入库在午夜大类全部显示（计数同口径）
             # v2.5.7：人物「查看全部作品」不按午夜大类过滤，未入库意向作品
             # 可能未归午夜剧场（如爱情类），全部作品含未入库一并显示；
             # 人物本身的三档隔离由收藏列表控制，不受影响。
-            all_rows = [w for w in all_rows if w.primary_category == "午夜剧场"]
+            all_rows = [w for w in all_rows if is_midnight_visible(w)]
         elif adult_mode == "av" and category:
             from ...infra.av_store import query_av_by_category
             if category == "中文字幕":
@@ -1962,7 +1988,7 @@ def _list_works_uncached(
         elif category:
             all_rows = [w for w in all_rows if w.primary_category == category]
         elif (adult_mode == "exclude" or hide_adult) and not collection_id and not person_name.strip():
-            all_rows = [w for w in all_rows if w.primary_category != "午夜剧场"]
+            all_rows = [w for w in all_rows if is_regular_visible(w)]
 
         # 按大类别切片（首页 / 待观看 / 百看不厌 / 片单通用）
         _SUB_GROUP_MAP = {
@@ -2110,10 +2136,9 @@ def _list_works_uncached(
         if category == "待审核":
             pass  # 待审核全库口径，不受三档隔离
         elif adult_mode == "exclude":
-            all_rows = [w for w in all_rows if w.primary_category != "午夜剧场"
-                        and (getattr(w, "review_status", "") or "") != "pending"]
+            all_rows = [w for w in all_rows if is_regular_visible(w)]
         elif adult_mode == "only":
-            all_rows = [w for w in all_rows if w.primary_category == "午夜剧场"]
+            all_rows = [w for w in all_rows if is_midnight_visible(w)]
 
         # 状态计数与大类别计数交叉统计：各自按当前视图全部其他条件统计、
         # 不含自身筛选，供前端两个下拉只显示有数据的项并带数量
@@ -2220,9 +2245,9 @@ def _list_works_uncached(
         elif sort_by == "played":
             all_rows.sort(key=lambda w: (_pin_k(w), _dt_k(w.last_played_at, is_asc), -_dt_ts(w.last_seen_at)))
         elif region.strip().lower() == "recent":
-            all_rows.sort(key=lambda w: (w.created_at is not None, w.created_at), reverse=True)
+            all_rows.sort(key=lambda w: (_pin_k(w), _dt_k(_added_dt(w), False), _dt_k(w.created_at, False)))
         elif sp_rule_active is None:
-            all_rows.sort(key=lambda w: (_pin_k(w), _dt_k(w.last_seen_at, is_asc), _dt_k(w.created_at, is_asc)))
+            all_rows.sort(key=lambda w: (_pin_k(w), _dt_k(_added_dt(w), is_asc), _dt_k(w.created_at, is_asc)))
 
         total = len(all_rows)
         rows = all_rows[(page - 1) * page_size : page * page_size]
@@ -2352,6 +2377,8 @@ def get_work(work_id: str):
         w = s.get(Work, wid)
         if not w:
             raise HTTPException(status_code=404, detail="work not found")
+        from ...core.security import enforce_work_space_access
+        enforce_work_space_access(w, session=s)
         eps = s.scalars(
             select(Episode).where(Episode.work_id == wid).order_by(asc(Episode.season_number), asc(Episode.episode_number))
         ).all()
@@ -2389,8 +2416,10 @@ def get_work(work_id: str):
                 })
         w = _users.personalize_works(s, [w])[0]
         eps = _users.personalize_episodes(s, eps)
-        # v2.5.9：详情追看状态全模式一致，不用默认 exclude 把午夜作品算成未追踪
-        watch_info = compute_watch_queue(s, [wid], adult_mode="all").get(wid)
+        # v2.5.9 / C6：详情追看状态按作品实际空间取，修复 AV 详情页被 adult_mode="all" 滤空的问题
+        from ...services.classifier import is_av_visible as _is_av_det
+        _wq_mode_det = "av" if _is_av_det(w) else "all"
+        watch_info = compute_watch_queue(s, [wid], adult_mode=_wq_mode_det).get(wid)
         sub_intent = s.scalar(select(SubscriptionIntent).where(SubscriptionIntent.work_id == wid)) if _users.is_privileged() else None
         subscription = None
         if sub_intent:
@@ -2556,6 +2585,8 @@ def update_personal_review(work_id: str, body: PersonalReviewReq):
         w = s.get(Work, wid)
         if not w:
             raise HTTPException(status_code=404, detail="work not found")
+        from ...core.security import enforce_work_space_access
+        enforce_work_space_access(w, session=s)
         t = w if _users.is_admin() else _users.get_work_state(s, wid)
         if body.personal_rating is not None:
             t.personal_rating = None if body.personal_rating == 0 else int(body.personal_rating)
@@ -2592,7 +2623,8 @@ def update_personal_review(work_id: str, body: PersonalReviewReq):
                        "personal_note": t.personal_note or "",
                        "is_pinned": bool(t.is_pinned),
                        "pinned_at": t.pinned_at,
-                       "is_favorite": bool(t.is_favorite), "favorite_intent": favorite_intent_of(t)}
+                       "is_favorite": bool(t.is_favorite),
+                       "meta_json": dict(t.meta_json or {})}
         _wq_ok = refresh_watch_queue_entry(s, wid)
         invalidate_light_caches(wid, _fields, watch_queue=not _wq_ok)
         return {
@@ -2631,7 +2663,8 @@ def set_work_midnight_tier(work_id: str, body: MidnightTierReq):
         s.commit()
         _meta = dict(meta)
     patch_work_snapshot(wid, {"meta_json": _meta})
-    invalidate_response_keys("dashboard:", "works:", "emby-views:", "mapping-sublists:")
+    invalidate_response_keys("dashboard:", "works:")
+    expire_response_keys("emby-views:", "mapping-sublists:")
     return {"ok": True, "work_id": work_id, "midnight_tier": val}
 
 
@@ -2745,9 +2778,12 @@ def _list_smart_templates_uncached(amode: str):
 @router.post("/smart-playlists/preview", dependencies=[Depends(require_api_auth)])
 def preview_smart_playlist(body: SmartPlaylistPreviewReq):
     """编辑智能片单参数时实时计算命中数量与前 6 部样片。"""
+    from ...core.security import enforce_web_space_access
+    rule = normalize_smart_rule(body.rule)
+    _sp_amode = "only" if (rule.get("top_group") == "午夜剧场" or rule.get("midnight_tier")) else "exclude"
+    enforce_web_space_access(_sp_amode)
     with Session() as s:
         works = _alive_works_list(s)
-        rule = normalize_smart_rule(body.rule)
         matched = eval_smart_playlist_works(s, works, rule)
         return {
             "count": len(matched),
@@ -2857,7 +2893,8 @@ class SmartPlaylistsReorderReq(BaseModel):
 @router.post("/smart-playlists/reorder", dependencies=[Depends(require_api_auth)])
 def reorder_smart_playlists(body: SmartPlaylistsReorderReq):
     """智能片单拖动排序持久化：按 order 重排保存列表，未列出的保持原序排尾。"""
-    invalidate_response_keys("smart-list:", "smart-templates:", "dashboard:", "emby-views:", "mapping-sublists:")
+    invalidate_response_keys("smart-list:", "smart-templates:", "dashboard:")
+    expire_response_keys("emby-views:", "mapping-sublists:")
     order = [str(x).strip() for x in body.order if str(x).strip()]
     with Session() as s:
         items = get_smart_playlists(s)
@@ -2875,7 +2912,8 @@ def reorder_smart_playlists(body: SmartPlaylistsReorderReq):
 
 @router.post("/smart-playlists", dependencies=[Depends(require_api_auth)])
 def create_smart_playlist(body: SmartPlaylistCreateReq):
-    invalidate_response_keys("smart-list:", "smart-templates:", "dashboard:", "works:", "emby-views:", "mapping-sublists:")  # 分级失效：只动相关键，不打穿 dashboard/历史
+    invalidate_response_keys("smart-list:", "smart-templates:", "dashboard:", "works:")  # 分级失效：只动相关键
+    expire_response_keys("emby-views:", "mapping-sublists:")
     """创建动态智能规则片单（支持推荐模板一键启用、片库一键保存、全参数自定义）。"""
     rule = normalize_smart_rule(body.rule)
     sp_id = uuid.uuid4().hex[:10]
@@ -2904,7 +2942,8 @@ def create_smart_playlist(body: SmartPlaylistCreateReq):
 
 @router.put("/smart-playlists/{sp_id}", dependencies=[Depends(require_api_auth)])
 def update_smart_playlist(sp_id: str, body: SmartPlaylistCreateReq):
-    invalidate_response_keys("smart-list:", "smart-templates:", "dashboard:", "works:", "emby-views:", "mapping-sublists:")  # 分级失效：只动相关键，不打穿 dashboard/历史
+    invalidate_response_keys("smart-list:", "smart-templates:", "dashboard:", "works:")  # 分级失效：只动相关键
+    expire_response_keys("emby-views:", "mapping-sublists:")
     """手动调整已有智能规则片单的名称、规则参数与播放器映射开关。"""
     rule = normalize_smart_rule(body.rule)
     with Session() as s:
@@ -2937,7 +2976,8 @@ def update_smart_playlist(sp_id: str, body: SmartPlaylistCreateReq):
 
 @router.delete("/smart-playlists/{sp_id}", dependencies=[Depends(require_api_auth)])
 def delete_smart_playlist(sp_id: str):
-    invalidate_response_keys("smart-list:", "smart-templates:", "dashboard:", "works:", "emby-views:", "mapping-sublists:")  # 分级失效：只动相关键，不打穿 dashboard/历史
+    invalidate_response_keys("smart-list:", "smart-templates:", "dashboard:", "works:")  # 分级失效：只动相关键
+    expire_response_keys("emby-views:", "mapping-sublists:")
     with Session() as s:
         items = [x for x in get_smart_playlists(s) if str(x.get("id") or "") != sp_id]
         save_smart_playlists(s, items)
@@ -3109,6 +3149,8 @@ def quick_rate_work(work_id: str, body: QuickRateReq):
         w = s.get(Work, wid)
         if not w:
             raise HTTPException(status_code=404, detail="work not found")
+        from ...core.security import enforce_work_space_access
+        enforce_work_space_access(w, session=s)
         t = w if _users.is_admin() else _users.get_work_state(s, wid)
         if body.personal_rating is not None:
             t.personal_rating_updated_at = utcnow()
@@ -3140,7 +3182,8 @@ def quick_rate_work(work_id: str, body: QuickRateReq):
             _fields = {"personal_rating": t.personal_rating,
                        "rewatch_worthy": bool(t.rewatch_worthy),
                        "personal_note": t.personal_note or "",
-                       "is_favorite": bool(t.is_favorite), "favorite_intent": favorite_intent_of(t)}
+                       "is_favorite": bool(t.is_favorite),
+                       "meta_json": dict(t.meta_json or {})}
         _wq_ok = refresh_watch_queue_entry(s, wid)
     if pushed_score is not None:
         push_trakt_rating_async(wid, pushed_score)
@@ -3217,12 +3260,15 @@ def delete_work_to_tombstone(work_id: str, body: TombstoneCreateReq):
         w = s.get(Work, wid)
         if not w:
             raise HTTPException(status_code=404, detail="work not found")
+        from ...models.schema import AvWorkMeta as _AvMetaTb
+        from ...services.tombstone_service import build_tombstone_fingerprint as _build_tb_fp
+        _avm_tb = s.get(_AvMetaTb, w.work_id)
         tb = Tombstone(scope="work", work_id=wid, reason=body.reason or "手动删除", actor="owner", active=True,
-                       media_type=w.media_type, title_snapshot=w.canonical_title,
+                       media_type="av" if _tombstone_work_space(w) == "av" else w.media_type,
+                       title_snapshot=w.canonical_title,
                        year_snapshot=w.year, tmdb_snapshot=w.tmdb_id or "",
                        imdb_snapshot=w.imdb_id or "",
-                       identity_fingerprint=identity_fingerprint(
-                           w.media_type, w.canonical_title, w.year, w.tmdb_id, w.imdb_id))
+                       identity_fingerprint=_build_tb_fp(w, _avm_tb))
         s.add(tb)
         s.add(AuditEvent(kind="tombstone_create", actor="owner", detail={"work_id": work_id, "title": w.canonical_title}))
         s.commit()
@@ -3233,9 +3279,12 @@ def delete_work_to_tombstone(work_id: str, body: TombstoneCreateReq):
 
 def _build_watch_history_entries() -> List[Dict[str, Any]]:
     alive_all, by_id, dead = get_alive_works_snapshot()
-    # 无 TMDB 且无 IMDb 直接过滤（v2.5.42 哥哥定）：同步存量无ID记录
-    # 不进观看历史（事件/作品/逐集三处统一滤，facets 随之干净）
+    # 无 TMDB 且无 IMDb 直接过滤（v2.5.42 哥哥定）；
+    # v3.5.50：AV 独立域作品以番号身份为准，不再因无 TMDB/IMDb 被观看历史拦截
     def _has_ext_id(w) -> bool:
+        if (str(getattr(w, "classification_state", "") or "").lower() == "av"
+                or str(getattr(w, "primary_category", "") or "") == "AV"):
+            return True
         return bool(str(getattr(w, "tmdb_id", "") or "").strip()
                     or str(getattr(w, "imdb_id", "") or "").strip())
     alive_all = [w for w in alive_all if _has_ext_id(w)]
@@ -3517,7 +3566,12 @@ def _build_watch_history_entries() -> List[Dict[str, Any]]:
         # 不得污染同步当天的具体日期与本月统计，归入末尾「时间未知」分组（若已有真实事件则跳过）。
         _FAKE_TIME_SOURCES = {"sync", "derived", "import"}
         dated_work_ids = {wid for wid, dstr in work_day_keys if dstr and dstr != "unknown"}
-        played_works = [w for w in alive_all if w.last_played_at is not None or w.is_played]
+        played_works = [
+            w for w in alive_all
+            if w.last_played_at is not None
+            or w.is_played
+            or int(getattr(w, "playback_position_ticks", 0) or 0) > 0
+        ]
         played_works.sort(
             key=lambda w: (
                 w.last_played_at.timestamp() if w.last_played_at else -1.0,
@@ -3854,56 +3908,93 @@ def list_watch_history(
 
 
 
-def _tombstone_work_space(w) -> str:
+def _tombstone_work_space(w, tb=None) -> str:
     """墓碑作品所属空间判定（列表与看板计数共用同一口径）。"""
-    if w is None:
-        return "regular"
-    is_av_w = (getattr(w, "classification_state", "") or "") == "av" or w.primary_category == "AV"
-    is_mid_w = (not is_av_w) and (w.primary_category == "午夜剧场" or (getattr(w, "classification_state", "") or "") == "midnight")
-    return "av" if is_av_w else ("midnight" if is_mid_w else "regular")
+    from ...services.tombstone_service import tombstone_work_space
+    return tombstone_work_space(w, tb)
+
+
+class TombstonePurgeReq(BaseModel):
+    tombstone_ids: List[str] = Field(default_factory=list)
+    purge_filter: Optional[Dict[str, Any]] = None
+    allow_reimport: bool = False
+
+
+class TombstoneRestoreBatchReq(BaseModel):
+    tombstone_ids: List[str] = Field(default_factory=list)
 
 
 @router.get("/tombstones", dependencies=[Depends(require_admin)])
 def list_tombstones(
-    limit: int = Query(default=500, ge=1, le=2000),
+    limit: int = Query(default=2000, ge=1, le=5000),
     adult_mode: str = Query(default="all"),
+    reason_kind: str = Query(default=""),
+    category: str = Query(default=""),
+    q: str = Query(default=""),
+    include_purged: bool = Query(default=False),
 ):
-    amode = str(adult_mode or "all").strip().lower()
-    if amode not in ("all", "exclude", "only", "av"):
-        amode = "all"
+    from ...services.tombstone_service import list_tombstones_enriched
     with Session() as s:
-        rows = s.execute(
-            select(Tombstone, Work)
-            .outerjoin(Work, Tombstone.work_id == Work.work_id)
-            .where(Tombstone.active.is_(True))
-            .order_by(desc(Tombstone.created_at))
-            .limit(limit)  # 长列表上限（v2.5.23），防墓碑堆积拖垮页面
-        ).all()
-        out = []
-        for tb, w in rows:
-            w_space = _tombstone_work_space(w)
-            if amode == "av" and w_space != "av":
-                continue
-            if amode == "only" and w_space != "midnight":
-                continue
-            if amode == "exclude" and w_space != "regular":
-                continue
-            prefix = "/AV" if w_space == "av" else ("/midnight" if w_space == "midnight" else "/regular")
-            poster_url = f"{prefix}/emby/Items/{w.work_id.hex}/Images/Primary?raw=1" if w is not None else ""
-            out.append(
-                {
-                    "tombstone_id": str(tb.tombstone_id),
-                    "scope": tb.scope,
-                    "space": w_space,
-                    "work_id": str(tb.work_id) if tb.work_id else None,
-                    "title": (w.canonical_title if w else "") or getattr(tb, "title_snapshot", "") or "",
-                    "year": w.year if w else None,
-                    "poster_url": poster_url,
-                    "reason": tb.reason,
-                    "created_at": tb.created_at.isoformat(),
-                }
-            )
-        return out
+        res = list_tombstones_enriched(
+            s,
+            adult_mode=adult_mode,
+            limit=limit,
+            reason_kind=reason_kind,
+            category=category,
+            q=q,
+            include_purged=include_purged,
+        )
+        return res["items"]
+
+
+@router.get("/tombstones/enriched", dependencies=[Depends(require_admin)])
+def list_tombstones_with_facets(
+    limit: int = Query(default=2000, ge=1, le=5000),
+    adult_mode: str = Query(default="all"),
+    reason_kind: str = Query(default=""),
+    category: str = Query(default=""),
+    q: str = Query(default=""),
+    include_purged: bool = Query(default=False),
+):
+    """C4 契约：返回按空间先过滤的墓碑列表 + 原因/分类双维度计数 + 已彻底清除防复活指纹计数。"""
+    from ...services.tombstone_service import list_tombstones_enriched
+    with Session() as s:
+        return list_tombstones_enriched(
+            s,
+            adult_mode=adult_mode,
+            limit=limit,
+            reason_kind=reason_kind,
+            category=category,
+            q=q,
+            include_purged=include_purged,
+        )
+
+
+@router.post("/tombstones/purge", dependencies=[Depends(require_admin)])
+def purge_tombstones_route(body: TombstonePurgeReq):
+    """C4 契约：单条/批量手动彻底清除墓碑作品（安全级联删除 24 张子表与海报缓存）。"""
+    from ...services.tombstone_service import purge_tombstones
+    with Session() as s:
+        res = purge_tombstones(
+            s,
+            tombstone_ids=body.tombstone_ids or None,
+            purge_filter=body.purge_filter,
+            allow_reimport=bool(body.allow_reimport),
+        )
+        s.commit()
+    invalidate_all_read_caches()
+    return res
+
+
+@router.post("/tombstones/restore-batch", dependencies=[Depends(require_admin)])
+def restore_tombstones_batch_route(body: TombstoneRestoreBatchReq):
+    """C4 契约：批量无损恢复墓碑条目。"""
+    from ...services.tombstone_service import restore_tombstones_batch
+    with Session() as s:
+        res = restore_tombstones_batch(s, body.tombstone_ids or [])
+        s.commit()
+    invalidate_all_read_caches()
+    return res
 
 
 @router.post("/tombstones/{tombstone_id}/restore", dependencies=[Depends(require_admin)])
@@ -3916,6 +4007,8 @@ def restore_tombstone(tombstone_id: str):
         tb = s.get(Tombstone, tid)
         if not tb:
             raise HTTPException(status_code=404, detail="tombstone not found")
+        if tb.scope == "fingerprint" or tb.work_id is None:
+            raise HTTPException(status_code=409, detail="该条目已彻底清除仅留防复活指纹，无法恢复主档（可选择解除防复活后重新同步）")
         tb.active = False
         tb.restored_at = utcnow()
         tb.restored_by = "owner"
@@ -4115,7 +4208,8 @@ def get_boxsets_order(adult_mode: str = Query(default="")):
 
 @router.post("/collections/reorder", dependencies=[Depends(require_api_auth)])
 def reorder_collections(body: CollectionsReorderReq):
-    invalidate_response_keys("collections:", "dashboard:", "emby-views:", "mapping-sublists:")  # 分级失效：只动相关键，不打穿 dashboard/历史
+    invalidate_response_keys("collections:", "dashboard:")  # 分级失效：只动相关键
+    expire_response_keys("emby-views:", "mapping-sublists:")
     """保存「我的片单」（只含自定义片单）排序与显隐，同时生效于 Web 管理台与 Vidora 播放器。"""
     from ...db.session import get_collections_hidden
     clean_order: List[str] = []
@@ -4149,7 +4243,8 @@ class CollectionAssignmentReq(BaseModel):
 
 @router.post("/collections/assignment", dependencies=[Depends(require_api_auth)])
 def set_collection_assignment(body: CollectionAssignmentReq):
-    invalidate_response_keys("collections:", "dashboard:", "emby-views:", "mapping-sublists:")  # 分级失效：只动相关键，不打穿 dashboard/历史
+    invalidate_response_keys("collections:", "dashboard:")  # 分级失效：只动相关键
+    expire_response_keys("emby-views:", "mapping-sublists:")
     """给自定义片单单独设归属：同时在归属合集里显示，仍保留在我的片单。
 
     container_key 空 = 取消归属（仅我的片单）；可选午夜剧场 / 订阅中心 /
@@ -4204,7 +4299,8 @@ def set_collection_assignment(body: CollectionAssignmentReq):
 
 @router.post("/collections", dependencies=[Depends(require_api_auth)])
 def create_collection(body: CollectionCreateReq):
-    invalidate_response_keys("collections:", "dashboard:", "emby-views:", "mapping-sublists:")  # 分级失效：只动相关键，不打穿 dashboard/历史
+    invalidate_response_keys("collections:", "dashboard:")  # 分级失效：只动相关键
+    expire_response_keys("emby-views:", "mapping-sublists:")
     with Session() as s:
         col = Collection(name=_validate_playlist_name(s, body.name),
                          description=body.description.strip(),
@@ -4222,7 +4318,8 @@ def create_collection(body: CollectionCreateReq):
 
 @router.post("/collections/{collection_id}/items", dependencies=[Depends(require_api_auth)])
 def add_work_to_collection(collection_id: str, body: CollectionAddWorkReq):
-    invalidate_response_keys("collections:", "dashboard:", "works:", "emby-views:", "mapping-sublists:")  # 分级失效：只动相关键，不打穿 dashboard/历史
+    invalidate_response_keys("collections:", "dashboard:", "works:")  # 分级失效：只动相关键
+    expire_response_keys("emby-views:", "mapping-sublists:")
     try:
         cid = uuid.UUID(collection_id)
         wid = uuid.UUID(body.work_id)
@@ -4246,7 +4343,8 @@ def add_work_to_collection(collection_id: str, body: CollectionAddWorkReq):
 
 @router.delete("/collections/{collection_id}/items/{work_id}", dependencies=[Depends(require_api_auth)])
 def remove_work_from_collection(collection_id: str, work_id: str):
-    invalidate_response_keys("collections:", "dashboard:", "works:", "emby-views:", "mapping-sublists:")  # 分级失效：只动相关键，不打穿 dashboard/历史
+    invalidate_response_keys("collections:", "dashboard:", "works:")  # 分级失效：只动相关键
+    expire_response_keys("emby-views:", "mapping-sublists:")
     try:
         cid = uuid.UUID(collection_id)
         wid = uuid.UUID(work_id)
@@ -4280,7 +4378,8 @@ def rename_collection(collection_id: str, body: CollectionRenameReq):
     首次改名记原名（可一键恢复）；午夜片单改名去掉午夜标记时自动补
     归属午夜剧场，隔离不丢；重名/系统保留名拦截。
     """
-    invalidate_response_keys("collections:", "dashboard:", "emby-views:", "mapping-sublists:")  # 分级失效：只动相关键，不打穿 dashboard/历史
+    invalidate_response_keys("collections:", "dashboard:")  # 分级失效：只动相关键
+    expire_response_keys("emby-views:", "mapping-sublists:")
     try:
         cid = uuid.UUID(collection_id)
     except ValueError:
@@ -4316,7 +4415,8 @@ def rename_collection(collection_id: str, body: CollectionRenameReq):
 
 @router.delete("/collections/{collection_id}", dependencies=[Depends(require_api_auth)])
 def delete_collection(collection_id: str):
-    invalidate_response_keys("collections:", "dashboard:", "works:", "emby-views:", "mapping-sublists:")  # 分级失效：只动相关键，不打穿 dashboard/历史
+    invalidate_response_keys("collections:", "dashboard:", "works:")  # 分级失效：只动相关键
+    expire_response_keys("emby-views:", "mapping-sublists:")
     """仅删除片单本身，绝不删除虚拟库中的任何作品。"""
     try:
         cid = uuid.UUID(collection_id)
@@ -4419,8 +4519,16 @@ def reclassify_all_works():
             select(CollectionItem.work_id).join(
                 Collection, Collection.collection_id == CollectionItem.collection_id
             ).where(Collection.name.startswith("情色高分"))).all())
+        # v3.5.29：AV 域作品不进影视全量重分类（此前会把带 TMDB 体裁的
+        # AV 作品翻回常规，如初中出し解禁混进纪录片）。
+        from ..models.schema import AvWorkMeta as _AvMeta
+        _av_wids = set(s.scalars(select(_AvMeta.work_id)).all())
         rows = s.scalars(select(Work).where(Work.merged_into_work_id.is_(None))).all()
         for w in rows:
+            if (getattr(w, "classification_state", "") == "av"
+                    or w.primary_category == "AV" or w.work_id in _av_wids):
+                dist["AV"] = dist.get("AV", 0) + 1
+                continue
             meta = w.meta_json if isinstance(w.meta_json, dict) else {}
             strong_midnight = (
                 w.work_id in adult_wids or w.work_id in erotic_col_wids
@@ -4700,7 +4808,7 @@ def add_emby_source(body: EmbySourceCreateReq):
 
     from ...domain.types import SourceRole, SyncDomain
     from ...infra.av_store import swap_av_base_source
-    from ...services.provider_credentials import encrypt_password
+    from ...services.provider_credentials import encrypt_access_token, encrypt_password
 
     mode = (body.mode or "provider_only").strip().lower()
     raw_role = str(body.role or "").strip().lower()
@@ -4740,7 +4848,8 @@ def add_emby_source(body: EmbySourceCreateReq):
             playback_enabled=bool(prov_en),
             is_default_base=False,
             config_json={
-                "access_token": tok,
+                # access_token 与密码统一 Fernet 加密存库（密钥与密文分离，读取兼容旧明文）
+                "access_token_enc": encrypt_access_token(tok),
                 # v2.4.54 密码加密存储（密钥与密文分离），401 自动重登用；明文不回显
                 "password_enc": encrypt_password(body.password),
                 "user_id": uid,
@@ -5453,6 +5562,8 @@ def tmdb_match_candidates(work_id: str, q: str = Query(default=""), year: int = 
         w = s.get(Work, wid)
         if not w or w.merged_into_work_id:
             raise HTTPException(status_code=404, detail="work not found")
+        if is_av_visible(w):
+            raise HTTPException(status_code=400, detail="AV 独立域作品严禁查询或绑定 TMDB")
         api_key = get_tmdb_api_key(s)
         if not api_key:
             raise HTTPException(status_code=400, detail="尚未配置 TMDB API Key")
@@ -5559,6 +5670,8 @@ def bind_work_tmdb(work_id: str, body: BindTmdbReq):
         w = s.get(Work, wid)
         if not w or w.merged_into_work_id:
             raise HTTPException(status_code=404, detail="work not found")
+        if is_av_visible(w):
+            raise HTTPException(status_code=400, detail="AV 独立域作品严禁绑定 TMDB")
         conflict = s.scalar(select(Work).where(
             Work.tmdb_id == tid, Work.media_type == w.media_type,
             Work.merged_into_work_id.is_(None), Work.work_id != w.work_id))
@@ -5606,6 +5719,9 @@ def bind_work_tmdb(work_id: str, body: BindTmdbReq):
 
 class MergeIntoReq(BaseModel):
     into_work_id: str
+    # v3.5.48：TMDB 本身有重复条目（同一作品两个 ID）时，人工核实后
+    # 显式确认同一作品才允许跨 TMDB ID 合并；源 ID 留作别名防再拆。
+    confirm_same_work: bool = False
 
 
 @router.post("/works/{work_id}/merge-into", dependencies=[Depends(require_admin)])
@@ -5625,18 +5741,30 @@ def merge_work_into(work_id: str, body: MergeIntoReq):
             raise HTTPException(status_code=400, detail="电影与剧集不能合并")
         # v2.5.48 合并口径：官方 ID 不同必须分开，人工合并也拦截
         # （存量多 TMDB 作品正是这样并出来的）。
-        if src.tmdb_id and dst.tmdb_id and str(src.tmdb_id) != str(dst.tmdb_id):
+        if src.tmdb_id and dst.tmdb_id and str(src.tmdb_id) != str(dst.tmdb_id) \
+                and not body.confirm_same_work:
             raise HTTPException(status_code=409, detail=f"两部 TMDB ID 不同（{src.tmdb_id} / {dst.tmdb_id}），是不同作品不能合并")
         if src.imdb_id and dst.imdb_id and str(src.imdb_id).lower() != str(dst.imdb_id).lower():
             raise HTTPException(status_code=409, detail=f"两部 IMDb ID 不同（{src.imdb_id} / {dst.imdb_id}），是不同作品不能合并")
         moved = {}
         for model, label in ((ResourceVersion, "resources"), (WatchEvent, "watch_events"),
-                             (SubscriptionIntent, "subscriptions"),
-                             (IntakeRecord, "intake")):
+                             (SubscriptionIntent, "subscriptions")):
             rows = s.scalars(select(model).where(model.work_id == wid)).all()
             for r in rows:
                 r.work_id = into
             moved[label] = len(rows)
+        # intake 唯一键 (work_id,kind,key)：目标已有同键删源行，否则迁
+        moved["intake"] = 0
+        for r in s.scalars(select(IntakeRecord).where(IntakeRecord.work_id == wid)).all():
+            exists = s.scalar(select(IntakeRecord).where(
+                IntakeRecord.work_id == into,
+                IntakeRecord.intake_kind == r.intake_kind,
+                IntakeRecord.intake_key == r.intake_key))
+            if exists:
+                s.delete(r)
+            else:
+                r.work_id = into; moved["intake"] += 1
+        s.flush()
         src_fav = s.get(Favorite, wid)
         moved["favorites"] = 0
         if src_fav:
@@ -5671,6 +5799,42 @@ def merge_work_into(work_id: str, body: MergeIntoReq):
                 s.delete(ex)
             else:
                 ex.work_id = into; moved["external_ids"] += 1
+                if ex.provider == "tmdb" and src.tmdb_id \
+                        and str(ex.external_id) == str(src.tmdb_id) \
+                        and str(src.tmdb_id) != str(dst.tmdb_id or ""):
+                    ex.is_primary = False  # 别名行，同步按此命中主档
+        # 个人状态无损迁移（同用户已有则合并标记，不覆盖手动记录）
+        moved["user_work_state"] = 0
+        for uws in s.scalars(select(UserWorkState).where(UserWorkState.work_id == wid)).all():
+            dst_uws = s.scalar(select(UserWorkState).where(
+                UserWorkState.user_id == uws.user_id, UserWorkState.work_id == into))
+            if dst_uws is None:
+                uws.work_id = into; moved["user_work_state"] += 1
+            else:
+                dst_uws.is_favorite = dst_uws.is_favorite or uws.is_favorite
+                dst_uws.is_played = dst_uws.is_played or uws.is_played
+                dst_uws.rewatch_worthy = dst_uws.rewatch_worthy or uws.rewatch_worthy
+                if dst_uws.personal_rating is None and uws.personal_rating is not None:
+                    dst_uws.personal_rating = uws.personal_rating
+                s.delete(uws)
+        # 集记录迁移（同季集已有保留目标，不重复）
+        moved["episodes"] = 0
+        for ep in s.scalars(select(Episode).where(Episode.work_id == wid)).all():
+            exists = s.scalar(select(Episode).where(
+                Episode.work_id == into,
+                Episode.season_number == ep.season_number,
+                Episode.episode_number == ep.episode_number))
+            if exists:
+                s.delete(ep)
+            else:
+                ep.work_id = into; moved["episodes"] += 1
+        if body.confirm_same_work and src.tmdb_id and str(src.tmdb_id) != str(dst.tmdb_id or ""):
+            _meta = dict(dst.meta_json or {})
+            _aliases = list(_meta.get("tmdb_alias_ids") or [])
+            if str(src.tmdb_id) not in _aliases:
+                _aliases.append(str(src.tmdb_id))
+            _meta["tmdb_alias_ids"] = _aliases
+            dst.meta_json = _meta
         dst.is_favorite = dst.is_favorite or src.is_favorite
         dst.is_played = dst.is_played or src.is_played
         if src.personal_rating is not None and dst.personal_rating is None:
@@ -5737,6 +5901,7 @@ def probe_work_streams(
     work_id: str,
     refresh: bool = Query(default=False),
     episode_id: str = Query(default=""),
+    include_all: bool = Query(default=False),
 ):
     """实时探测所有已启用供源服的可用线路（已按服优先级与画质排序，含自定义备用线路，零密钥泄露）。"""
     try:
@@ -5762,19 +5927,24 @@ def probe_work_streams(
                        (not str((e.meta_json or {}).get("premiere_date") or "")[:10] or
                         str((e.meta_json or {}).get("premiere_date") or "")[:10] <= today)),
                       eps[0] if eps else None)
-        res = resolve_streams_for_work(s, w, episode=ep, force_refresh=refresh, on_demand=True)
+        res = resolve_streams_for_work(
+            s, w, episode=ep, force_refresh=refresh, on_demand=True,
+            include_all_av_versions=include_all,
+        )
         if ep is not None:
             res["probe_episode"] = {"season": ep.season_number, "episode": ep.episode_number,
                                     "title": ep.title or f"第 {ep.episode_number} 集"}
         res["recommended_count"] = min(5, len(res.get("streams") or []))
         # 剔除冗长 media_streams 原文，保留精简前端视图字段 + 内部 302 播放地址
         emby_target_id = f"ep_{ep.episode_id.hex}" if ep else w.work_id.hex
+        _is_av_w = str(getattr(w, "classification_state", "") or "") == "av" or str(w.primary_category or "") == "AV"
+        _url_mode = "av_only" if _is_av_w else get_emby_views_settings(s).get("midnight_mode")
         clean_streams = []
         for st in res.get("streams") or []:
             item = {k: v for k, v in st.items() if k != "media_streams"}
             item["play_url"] = prefix_emby_url(
                 f"/emby/Videos/{emby_target_id}/stream.{st.get('container') or 'mkv'}?Static=true&MediaSourceId={st['stream_key']}",
-                get_emby_views_settings(s).get("midnight_mode"))
+                _url_mode)
             clean_streams.append(item)
         res["streams"] = clean_streams
         return res
@@ -6076,7 +6246,8 @@ def update_cover_style_settings(body: CoverStyleSettingsReq):
         settings = save_cover_style_settings(
             s, {"primary": body.primary, "secondary": body.secondary})
     # 封面风格只影响看板/映射封面键，不整库失效
-    invalidate_response_keys("dashboard:", "emby-views:", "mapping-sublists:", "collections:")
+    invalidate_response_keys("dashboard:", "collections:")
+    expire_response_keys("emby-views:", "mapping-sublists:")
     try:
         from ...emby_server.router import clear_root_boxsets_cache
         clear_root_boxsets_cache()
@@ -6209,8 +6380,17 @@ def set_work_favorite(work_id: str, body: FlagToggleReq):
         w = s.get(Work, wid)
         if not w:
             raise HTTPException(status_code=404, detail="work not found")
-        # v2.5.90：播放器 want 在 VL 再点（前端按已收藏发 False）升级真收藏，再点才取消
-        _val = True if (not body.value and w.is_favorite and favorite_intent_of(w) == "want") else body.value
+        from ...core.security import enforce_work_space_access
+        enforce_work_space_access(w, session=s)
+        # v2.5.90 / C7：外服 want 在 VL 再点（前端按已收藏发 False）升级真收藏，再点才取消（兼容非超管 overlay）
+        if _users.is_admin():
+            _cur_fav = bool(w.is_favorite)
+            _cur_intent = favorite_intent_of(w)
+        else:
+            _st_fav = _users.get_work_state(s, wid)
+            _cur_fav = bool(_st_fav.is_favorite)
+            _cur_intent = str(_st_fav.favorite_intent or "")
+        _val = True if (not body.value and _cur_fav and _cur_intent == "want") else body.value
         intent = apply_work_favorite(s, w, _val, note="管理台收藏", loved=True)
         s.commit()
         _wq_ok = refresh_watch_queue_entry(s, wid)
@@ -6252,12 +6432,15 @@ def set_work_played(work_id: str, body: FlagToggleReq):
         w = s.get(Work, wid)
         if not w:
             raise HTTPException(status_code=404, detail="work not found")
+        from ...core.security import enforce_work_space_access
+        enforce_work_space_access(w, session=s)
         if _users.is_admin():
             w.is_played = body.value
             if body.value:
-                # v2.5.71：手动标已看写真实时刻+事件，与 Trakt 回写同源，
-                # 不再只有 Trakt 一侧有历史、本地无佐证。
+                # v2.5.71 / C9：手动标已看写真实时刻、来源与事件，与 Trakt 回写同源，
+                # 不再因残留 sync 来源继续被归入「时间未知」。
                 w.last_played_at = utcnow()
+                w.last_played_source = "manual"
                 w.playback_position_ticks = 0
             if w.media_type == "tv":
                 for ep in s.scalars(select(Episode).where(Episode.work_id == wid)).all():
@@ -6507,7 +6690,21 @@ def read_emby_views_settings(adult_mode: str = Query(default="")):
     enforce_web_space_access(adult_mode or "exclude")
     return get_cached_json_response(
         f"emby-views:{(adult_mode or '').strip().lower()}",
-        lambda: _read_emby_views_uncached(adult_mode))
+        lambda: _read_emby_views_uncached(adult_mode),
+        ttl=120.0,
+    )
+
+
+def _get_emby_views_payload_cached(adult_mode: str = "") -> Dict[str, Any]:
+    """复用 emby-views 响应缓存（单飞），避免 mapping/sublists 重复冷算整套主映射。"""
+    import json as _json
+
+    resp = get_cached_json_response(
+        f"emby-views:{(adult_mode or '').strip().lower()}",
+        lambda: _read_emby_views_uncached(adult_mode),
+        ttl=120.0,
+    )
+    return _json.loads(resp.body)
 
 
 def _read_emby_views_uncached(adult_mode: str = ""):
@@ -6539,27 +6736,36 @@ def _read_emby_views_uncached(adult_mode: str = ""):
         if amode == "av":
             # v3.5.6 AV 映射完全参考常规：默认只有一级主映射（6 大类），
             # 二级分类收在一级合集内，可拖序/显隐/改名/平铺-合集/升主。
+            # v3.5.56：改用一次 count_av_categories 批量扫描替代 30+ 次循环查库
             from ...domain.av.classifier import AV_CATEGORY_TREE, AV_VIRTUAL_LIBRARIES
             from ...db.session import mapping_display_name as _mdn_av
-            from ...infra.av_store import get_av_kpi_summary, query_av_by_category
+            from ...infra.av_store import count_av_categories, get_av_display_settings, get_av_kpi_summary
             kpi = get_av_kpi_summary(s)
+            _av_hide = bool(get_av_display_settings(s).get("hide_censored_after_cracked"))
+            _all_av_names = [g for g, _ in AV_CATEGORY_TREE] + [k for _, kids in AV_CATEGORY_TREE for k in kids]
+            _av_counts = count_av_categories(
+                s, _all_av_names, hide_censored_after_cracked=_av_hide, zh_sub_group="日系 AV")
             dmodes_av = dict(vcfg.get("display_modes") or {})
             hidden_av = set(vcfg.get("hidden") or [])
             order_av = {n: i for i, n in enumerate(vcfg.get("order") or [])}
             promoted_av = list(vcfg.get("promoted_boxsets") or [])
             av_items = []
             for idx, (gname, kids) in enumerate(AV_CATEGORY_TREE):
-                cnt = len(query_av_by_category(s, gname))
+                cnt = int(_av_counts.get(gname) or 0)
                 if cnt <= 0:
                     continue
                 dm = dmodes_av.get(gname, "boxsets")
+                sub_cnt = sum(
+                    1 for k in kids
+                    if int(_av_counts.get("日系 AV|zh" if (k == "中文字幕" and gname == "日系 AV") else k) or 0) > 0
+                )
                 av_items.append({
                     "id": f"av_grp_{idx:02d}", "name": gname, "original_name": gname,
                     "rename_key": gname, "display_name": _mdn_av(vcfg, gname, gname),
                     "is_renamed": _mdn_av(vcfg, gname, gname) != gname,
                     "group": "AV 一级主映射", "kind": "片单合集" if dm == "boxsets" else "一级主库",
                     "count": cnt, "work_count": cnt,
-                    "sub_count": sum(1 for k in kids if len(query_av_by_category(s, k)) > 0),
+                    "sub_count": sub_cnt,
                     "display_mode": dm, "supports_dual_mode": True,
                     "sublist_key": f"av_grp_{idx:02d}", "is_promoted": False, "promoted_id": "",
                     "visible": gname not in hidden_av and f"av_grp_{idx:02d}" not in hidden_av,
@@ -6575,7 +6781,7 @@ def _read_emby_views_uncached(adult_mode: str = ""):
                 except Exception:
                     continue
                 parent = next((g for g, kids in AV_CATEGORY_TREE if cname in kids), "AV")
-                cnt = len(query_av_by_category(s, cname))
+                cnt = int(_av_counts.get(cname) or 0)
                 av_items.append({
                     "id": f"av_cat_{cidx:02d}", "name": cname, "original_name": cname,
                     "rename_key": f"av_cat_{cidx:02d}",
@@ -6599,42 +6805,50 @@ def _read_emby_views_uncached(adult_mode: str = ""):
                 "display_modes": dmodes_av, "promoted_boxsets": promoted_av,
                 "display_names": dict(vcfg.get("display_names") or {}),
             }
-        _wq = compute_watch_queue(s, adult_mode=amode)
-        _queued_ids = set(bucket_ids(_wq, "queued"))
-        cat_counts: Dict[str, int] = {}
-        fine_counts: Dict[str, int] = {}
-        for w in alive_all:
-            cname = str(w.primary_category or "")
-            cat_counts[cname] = cat_counts.get(cname, 0) + 1
-            fname = work_fine_view_name(w)
-            fine_counts[fname] = fine_counts.get(fname, 0) + 1
-        _sid = get_server_id(s)
-        my_sub_cnt = len(_root_boxsets(s, _sid, dead, COL_ROOT_ID) or [])
-        sub_box_cnt = len(_root_boxsets(s, _sid, dead, SUB_ROOT_ID) or [])
-        mid_box_cnt = len(_root_boxsets(s, _sid, dead, _cat_id("午夜剧场")) or [])
-        cn_mov_box_cnt = len(_root_boxsets(s, _sid, dead, _fine_view_id("华语电影")) or [])
-        for_mov_box_cnt = len(_root_boxsets(s, _sid, dead, _fine_view_id("外语电影")) or [])
-        track_sub_cnt = len(_root_boxsets(s, _sid, dead, TRACK_ROOT_ID) or [])
-        mine_sub_cnt = len(_root_boxsets(s, _sid, dead, MINE_ROOT_ID) or [])
-        _watching_ids = set(bucket_ids(_wq, "watching"))
-        _history_ids = set(_history_work_ids(s, dead, adult_mode=amode))
-        track_work_cnt = len(_queued_ids | _watching_ids | _history_ids)
-        _fav_ids = {w.work_id for w in _dyn_works(s, dead, "favorites", adult_mode=amode)}
-        _rewatch_ids = {w.work_id for w in _dyn_works(s, dead, "rewatch", adult_mode=amode)}
-        from ...emby_server.router import _rated_work_ids
-        _rated_ids = set(_rated_work_ids(s, dead, adult_mode=amode))
-        mine_work_cnt = len(_fav_ids | _rewatch_ids | _rated_ids)
-        promoted_map = _promoted_boxset_map(s, _sid, dead, list(vcfg.get("promoted_boxsets") or []))
+        # v3.5.56：统一与 mapping/sublists 相同的 emby_mode_override 上下文，
+        # 让两侧 _root_boxsets 共享同一批热缓存，避免冷算两遍
+        from ...db.session import reset_emby_mode_override, set_emby_mode_override
+        _emby_mode_tok = set_emby_mode_override(
+            {"all": "normal", "exclude": "living_room", "only": "midnight_only"}[amode])
+        gran = str(vcfg.get("granularity") or "fine")
+        top_sub_counts: Dict[str, int] = {}
+        try:
+            _wq = compute_watch_queue(s, adult_mode=amode)
+            _queued_ids = set(bucket_ids(_wq, "queued"))
+            cat_counts: Dict[str, int] = {}
+            fine_counts: Dict[str, int] = {}
+            for w in alive_all:
+                cname = str(w.primary_category or "")
+                cat_counts[cname] = cat_counts.get(cname, 0) + 1
+                fname = work_fine_view_name(w)
+                fine_counts[fname] = fine_counts.get(fname, 0) + 1
+            _sid = get_server_id(s)
+            my_sub_cnt = len(_root_boxsets(s, _sid, dead, COL_ROOT_ID) or [])
+            sub_box_cnt = len(_root_boxsets(s, _sid, dead, SUB_ROOT_ID) or [])
+            mid_box_cnt = len(_root_boxsets(s, _sid, dead, _cat_id("午夜剧场")) or [])
+            cn_mov_box_cnt = len(_root_boxsets(s, _sid, dead, _fine_view_id("华语电影")) or [])
+            for_mov_box_cnt = len(_root_boxsets(s, _sid, dead, _fine_view_id("外语电影")) or [])
+            track_sub_cnt = len(_root_boxsets(s, _sid, dead, TRACK_ROOT_ID) or [])
+            mine_sub_cnt = len(_root_boxsets(s, _sid, dead, MINE_ROOT_ID) or [])
+            _watching_ids = set(bucket_ids(_wq, "watching"))
+            _history_ids = set(_history_work_ids(s, dead, adult_mode=amode))
+            track_work_cnt = len(_queued_ids | _watching_ids | _history_ids)
+            _fav_ids = {w.work_id for w in _dyn_works(s, dead, "favorites", adult_mode=amode)}
+            _rewatch_ids = {w.work_id for w in _dyn_works(s, dead, "rewatch", adult_mode=amode)}
+            from ...emby_server.router import _rated_work_ids
+            _rated_ids = set(_rated_work_ids(s, dead, adult_mode=amode))
+            mine_work_cnt = len(_fav_ids | _rewatch_ids | _rated_ids)
+            promoted_map = _promoted_boxset_map(s, _sid, dead, list(vcfg.get("promoted_boxsets") or []))
+            sub_total = len(_sub_groups(s, adult_mode=amode).get("all") or [])
+            if gran == "coarse":
+                for grp in PRIMARY_TOP_GROUPS:
+                    if grp != "午夜剧场":
+                        top_sub_counts[grp] = len(_root_boxsets(s, _sid, dead, _top_group_id(grp)) or [])
+        finally:
+            reset_emby_mode_override(_emby_mode_tok)
 
-    gran = str(vcfg.get("granularity") or "fine")
     dmodes = dict(vcfg.get("display_modes") or DEFAULT_DISPLAY_MODES)
     promoted_ids = list(vcfg.get("promoted_boxsets") or [])
-    try:
-        _cal = subscription_calendar()
-    except Exception:
-        _cal = {"today": [], "calendar_total": 0}
-    with Session() as _s_sub:
-        sub_total = len(_sub_groups(_s_sub, adult_mode=amode).get("all") or [])
 
     track_dm = dmodes.get("追看", "boxsets")
     mine_dm = dmodes.get("我的", "boxsets")
@@ -6720,8 +6934,7 @@ def _read_emby_views_uncached(adult_mode: str = ""):
             if is_mid:
                 sub_cnt = int(mid_box_cnt)
             else:
-                with Session() as _s_top:
-                    sub_cnt = len(_root_boxsets(_s_top, _sid, dead, _top_group_id(grp)) or [])
+                sub_cnt = int(top_sub_counts.get(grp, 0))
             defaults.append({
                 "name": grp,
                 "kind": "片单合集" if dm == "boxsets" else "一级大类",
@@ -6907,10 +7120,12 @@ def save_emby_views_settings(body: EmbyViewsSettingsReq):
 
 @router.get("/mapping/sublists", dependencies=[Depends(require_api_auth)])
 def get_all_mapping_sublists(adult_mode: str = Query(default="")):
-    """片单合集容器：30s 响应缓存（SWR 单飞），映射/片单保存时失效对应键。"""
+    """片单合集容器：120s 响应缓存（SWR 单飞），映射/片单保存时失效对应键。"""
     return get_cached_json_response(
         f"mapping-sublists:{(adult_mode or '').strip().lower()}",
-        lambda: _get_all_mapping_sublists_uncached(adult_mode))
+        lambda: _get_all_mapping_sublists_uncached(adult_mode),
+        ttl=120.0,
+    )
 
 
 def _get_all_mapping_sublists_uncached(adult_mode: str = ""):
@@ -6921,22 +7136,30 @@ def _get_all_mapping_sublists_uncached(adult_mode: str = ""):
     )
 
     _alive, _by_id, dead = get_alive_works_snapshot()
+    amode_raw = str(adult_mode or "").strip().lower()
+    _views_payload: Optional[Dict[str, Any]] = None
+    if amode_raw in ("all", "exclude", "only"):
+        _views_payload = _get_emby_views_payload_cached(amode_raw)
     with Session() as s:
         sid = get_server_id(s)
         vcfg = get_emby_views_settings(s, mode=mapping_mode_for_adult(adult_mode))
         mm = str(vcfg.get("midnight_mode") or "normal")
-        amode = str(adult_mode or "").strip().lower()
+        amode = amode_raw
         if amode not in ("all", "exclude", "only", "av"):
             amode = "only" if mm == "midnight_only" else ("exclude" if mm == "living_room" else "all")
         if amode == "av":
             from ...domain.av.classifier import AV_CATEGORY_TREE, AV_VIRTUAL_LIBRARIES
-            from ...infra.av_store import query_av_by_category
+            from ...infra.av_store import count_av_categories, get_av_display_settings
+            _av_hide = bool(get_av_display_settings(s).get("hide_censored_after_cracked"))
+            _all_av_names = [g for g, _ in AV_CATEGORY_TREE] + [k for _, kids in AV_CATEGORY_TREE for k in kids]
+            _av_counts = count_av_categories(
+                s, _all_av_names, hide_censored_after_cracked=_av_hide, zh_sub_group="日系 AV")
             promoted_av = set(vcfg.get("promoted_boxsets") or [])
             ss_av = vcfg.get("sublist_settings") or {}
             containers_av = []
             for idx, (gname, kids) in enumerate(AV_CATEGORY_TREE):
                 ckey = f"av_grp_{idx:02d}"
-                if len(query_av_by_category(s, gname)) <= 0:
+                if int(_av_counts.get(gname) or 0) <= 0:
                     continue
                 cfg = ss_av.get(ckey) or {}
                 hset = set(cfg.get("hidden") or [])
@@ -6944,7 +7167,7 @@ def _get_all_mapping_sublists_uncached(adult_mode: str = ""):
                 rank = {x: i for i, x in enumerate(order_list)}
                 items_av = []
                 for kname in kids:
-                    cnt = len(query_av_by_category(s, kname))
+                    cnt = int(_av_counts.get("日系 AV|zh" if (kname == "中文字幕" and gname == "日系 AV") else kname) or 0)
                     if cnt <= 0:
                         continue
                     cid = f"av_cat_{AV_VIRTUAL_LIBRARIES.index(kname):02d}"
@@ -6962,6 +7185,8 @@ def _get_all_mapping_sublists_uncached(adult_mode: str = ""):
                     "items": items_av,
                 })
             return {"containers": containers_av}
+        if _views_payload is None:
+            _views_payload = _get_emby_views_payload_cached(amode)
         promoted_set = set(vcfg.get("promoted_boxsets") or [])
         my_hidden = set(get_collections_hidden(s, mode=amode))
         ss_all = vcfg.get("sublist_settings") or {}
@@ -6978,7 +7203,7 @@ def _get_all_mapping_sublists_uncached(adult_mode: str = ""):
         try:
             defs = []
             _seen_ckeys = set()
-            for _it in _read_emby_views_uncached(amode).get("items") or []:
+            for _it in (_views_payload or {}).get("items") or []:
                 ckey = str(_it.get("sublist_key") or "")
                 if not ckey or ckey in _seen_ckeys:
                     continue
@@ -7108,7 +7333,7 @@ def toggle_promote_boxset(body: PromoteBoxsetReq):
     # items，撤回后列表不刷新、要手动刷新）；算完顺手预热响应缓存免下一次冷重算
     views = _read_emby_views_uncached(str(body.adult_mode or ""))
     try:
-        from ..services.perf_cache import prime_cached_json_response
+        from ...services.perf_cache import prime_cached_json_response
         prime_cached_json_response(
             f"emby-views:{str(body.adult_mode or '').strip().lower()}", views)
     except Exception:
@@ -7187,14 +7412,16 @@ def _warm_routes_caches() -> None:
             # 真实 HTTP 请求（FastAPI 已解析为实际值）对不上且 q.strip
             # 会抛错被吞——旧预热因此从未真正热过 works（v2.5.85 实测抓到）
             list_works(**_WORKS_WARM_KW, page=1, page_size=48,
-                       sort_by="featured", sort_order="desc",
+                       sort_by="recent", sort_order="desc",
                        adult_mode=_amode)
         except Exception:
             pass
     for _amode in ("exclude", "all", "only", "av"):
         get_cached_json_response(
             f"emby-views:{_amode}",
-            lambda _a=_amode: _read_emby_views_uncached(_a))
+            lambda _a=_amode: _read_emby_views_uncached(_a),
+            ttl=120.0,
+        )
         get_all_mapping_sublists(adult_mode=_amode)
         get_cached_json_response(
             f"mp-subs:{_amode}",

@@ -30,7 +30,7 @@ Virtual Library registers, aggregates, and manages titles scattered across diffe
 
 ---
 
-Register your Emby libraries into a virtual film & TV library: only IDs and metadata are stored, never files; sync is append-only, and the result is mapped back over the standard Emby protocol to players such as Vidora / SenPlayer / Infuse. Features include multi-server aggregation, smart playlists, watch history, watchlist/watching queues, midnight-library isolation, MoviePilot subscription center, Trakt sync, multi-user roles, level-aware covers (landscape for top level, portrait for sub level), and a virtual Emby server dashboard. Current version: v3.5.11.
+Register your Emby libraries into a virtual film & TV library: only IDs and metadata are stored, never files; sync is append-only, and the result is mapped back over the standard Emby protocol to players such as Vidora / SenPlayer / Infuse. Features include multi-server aggregation, smart playlists, watch history, watchlist/watching queues, hard-isolated Regular / Midnight / AV spaces, MoviePilot & AVDB subscription centers, Trakt sync, multi-user RBAC with per-space locks, level-aware covers (landscape for top level, portrait for sub level), and a virtual Emby server dashboard. Current version: **v3.5.57** (architecture baseline & frozen contracts `C1 ~ C24` in [ARCHITECTURE.md](ARCHITECTURE.md)).
 
 > Open source under GPL-3.0 (see [LICENSE](LICENSE)). All features available — no activation, no trial period, no feature downgrade.
 
@@ -74,7 +74,7 @@ Each mode is a separate Emby-compatible server address in your player:
 | Mode | Address |
 |---|---|
 | Regular (midnight hidden) | `http://<host-ip>:18097/regular` |
-| Full (includes midnight) | `http://<host-ip>:18097/full` |
+| AV isolated space | `http://<host-ip>:18097/AV` |
 | Midnight only | `http://<host-ip>:18097/midnight` |
 
 Default username `owner` (changeable in the wizard); password empty by default for LAN use (set one in the wizard or settings).
@@ -105,10 +105,17 @@ Data lives in `./data` and survives upgrades; run a manual backup in the admin U
 
 ```bash
 docker run --rm -v "$PWD:/src" -w /src/backend python:3.12-slim \
-  sh -c "pip install -q -r requirements.txt && cd /src && PYTHONPATH=backend python -m pytest tests -q"
+  sh -c "pip install -q -r requirements.txt && cd /src && PYTHONPATH=backend python -m pytest tests/v3 -q"
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## What's new in v3.5.57
+
+- **Default sort by newest added (descending)** across Web and player using true intake timestamp (`DateCreated` / `first_seen_at` / `created_at`), never scrambled by routine library scans.
+- **Major speedup on space switching & mapping settings**: eliminated duplicate cold recomputations and per-category AV SQL loops, added per-space SWR caching and prefetch across Web views, and fixed sidebar auto-collapse on Missing Center / Tombstones / System Guide.
+- **AV space polish & new "Adult Short Drama" (`成人短剧`) subcategory** under Chinese Adult (`国产成人`), accurate code-based multi-source aggregation, pure uncensored filtering, full actress filmography (in-library & external), and balanced HD poster caching.
+- **Frozen architecture contracts (`C1 ~ C24`) & security hardening**: Fernet-encrypted Emby tokens at rest, strict three-space & SSRF isolation, short-transaction refactoring for outbound network calls, enhanced Tombstone Recycle Bin with dual-facet filtering and 24-table cascade purge, and synchronized System Guide diagrams.
 
 ## FAQ
 

@@ -142,12 +142,13 @@ def save_avdb_config(
         src.config_json = cfg
         src.health_status = health
         src.last_error = last_err
-    session.flush()
+    session.commit()  # C22 短事务：配置先落库提交，再调 sync_avdb_subscriptions 走网络
     if bool(enabled) and test_login:
         try:
             sync_avdb_subscriptions(session)
+            session.commit()
         except Exception:
-            pass
+            session.rollback()
     return {
         "ok": True,
         "config": get_avdb_public_config(session),
@@ -311,11 +312,16 @@ def sync_avdb_subscriptions(session: Session) -> dict[str, Any]:
         return {"ok": False, "configured": True, "error": "AVDB 订阅中心已禁用"}
 
     cli = _build_client(src)
+    src_id = src.source_id
+    # C22 短事务：AVDB HTTP 登录与分页拉取前结束读事务，防 60s idle-in-transaction 杀连接
+    if not session.new and not session.dirty and not session.deleted:
+        session.rollback()
     try:
         cli.login()
         account_status = cli.get_javdb_account_status()
         raw = cli.list_subscriptions()
     except AvdbApiError as exc:
+        src = session.get(Source, src_id) or src
         src.health_status = "error"
         src.last_error = str(exc)
         session.flush()
@@ -330,6 +336,8 @@ def sync_avdb_subscriptions(session: Session) -> dict[str, Any]:
     except AvdbApiError:
         raw_actors = []
         actor_total = 0
+
+    src = session.get(Source, src_id) or src
 
     items = _enrich_avdb_items(session, raw["active_items"], raw["completed_items"])
     actor_items = _enrich_avdb_actor_items(session, raw_actors)

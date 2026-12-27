@@ -144,7 +144,13 @@ def resolve_bucket(
     any_playable = bool(playable or external_playable)
     playable_source = "pool" if (playable or external_playable) else "none"  # v2.3.77 源池聚合，不分主库/外服
 
-    is_midnight = getattr(work, "primary_category", "") == "午夜剧场"
+    # v3.5.23 两轴标记：此前 info 只写 is_midnight（且只认大类），
+    # filter 的 av/all 分支因 is_av 缺失恒真，待观看/观看中三空间串台
+    from .classifier import is_av_visible as _is_av_wq
+    from .classifier import is_midnight_visible as _is_mid_wq
+    is_av = _is_av_wq(work)
+    is_midnight = _is_mid_wq(work)
+    is_pending = getattr(work, "review_status", "") == "pending"
 
     # 人工覆盖优先（永久抑制自动加回，直到手动恢复）
     if override == "dismissed":
@@ -253,6 +259,8 @@ def resolve_bucket(
     return {
         "bucket": bucket,
         "is_midnight": is_midnight,
+        "is_av": is_av,
+        "is_pending": is_pending,
         "bucket_label": BUCKET_LABELS.get(bucket, bucket),
         "watch_label": label,
         "group": group,
@@ -365,12 +373,13 @@ def refresh_watch_queue_entry(session, work_id) -> bool:
     return False
 
 
-def _refresh_watch_queue_bg(bucket, user_ctx, generation: int) -> None:
+def _refresh_watch_queue_bg(bucket, user_ctx, generation: int, has_user_ctx: bool = True) -> None:
     try:
         from ..db.session import Session
         from .users import set_current_user
 
-        set_current_user(user_ctx)
+        if has_user_ctx:
+            set_current_user(user_ctx)
         with Session() as s:
             data = _compute_watch_queue_uncached(s, None)
         with _wq_lock:
@@ -401,16 +410,19 @@ def filter_watch_queue_by_mode(
         return {wid: info for wid, info in infos.items() if not info.get("is_av")}
     if mode == "only":
         return {wid: info for wid, info in infos.items() if info.get("is_midnight") and not info.get("is_av")}
-    # exclude：常规模式默认隐藏午夜与 AV（仅手工显式加入的非 AV 除外）
+    # exclude：常规模式隐藏午夜/AV/待审核（仅手工显式加入的午夜除外，
+    # AV 与待审核手工加入也不进常规，v3.5.23）
     out: Dict[uuid.UUID, Dict[str, Any]] = {}
     for wid, info in infos.items():
         if info.get("is_av"):
             continue
-        if info.get("is_midnight") and "manual" not in (info.get("sources") or []):
+        if info.get("is_pending") or (
+                info.get("is_midnight")
+                and "manual" not in (info.get("sources") or [])):
             cp = dict(info)
             cp["bucket"] = "none"
             cp["group"] = ""
-            cp["reason"] = "常规模式隐藏午夜剧场"
+            cp["reason"] = "常规模式隐藏午夜剧场/待审核"
             out[wid] = cp
         else:
             out[wid] = info
@@ -428,15 +440,18 @@ def compute_watch_queue(
         if not wanted_list:
             return {}
         if not force_uncached:
-            # 优先直接命中全库热缓存切片（<1ms），避免首页/详情反复全表扫 1.8 万条集资源关联
+            # 优先直接命中全库热缓存切片（<1ms），避免首页/详情反复全表扫 1.8 万条集资源关联；
+            # 冷缓存预热后必须读取未过滤的全空间 bucket["data"]，防止 AV 作品被 adult_mode="all" 误滤空！
             cached_all = _wq_bucket()["data"]
             if cached_all is None:
-                cached_all = compute_watch_queue(session, None, adult_mode="all")
+                compute_watch_queue(session, None, adult_mode="all")
+                cached_all = _wq_bucket()["data"] or {}
             sub = {wid: cached_all[wid] for wid in wanted_list if wid in cached_all}
             return filter_watch_queue_by_mode(sub, adult_mode)
         raw = _compute_watch_queue_uncached(session, wanted_list)
         return filter_watch_queue_by_mode(raw, adult_mode)
-    from .users import current_user
+    import contextvars as _ctxvars
+    from .users import _current_user, _NO_CONTEXT
 
     bucket = _wq_bucket()
     now = time.time()
@@ -447,9 +462,14 @@ def compute_watch_queue(
                 if not bucket["refreshing"] and bucket["data"] is not None \
                         and time.time() - bucket["at"] >= 60:
                     bucket["refreshing"] = True
-                    threading.Thread(target=_refresh_watch_queue_bg,
-                                     args=(bucket, current_user(), _wq_generation),
-                                     daemon=True).start()
+                    raw_u = _current_user.get()
+                    has_u = raw_u is not _NO_CONTEXT
+                    u_ctx = raw_u if has_u else None
+                    _ctx = _ctxvars.copy_context()
+                    threading.Thread(
+                        target=lambda _u=u_ctx, _h=has_u: _ctx.run(
+                            _refresh_watch_queue_bg, bucket, _u, _wq_generation, _h),
+                        daemon=True).start()
         return filter_watch_queue_by_mode(data, adult_mode)
     with _wq_lock:
         data = bucket["data"]
@@ -465,10 +485,9 @@ def _compute_watch_queue_uncached(session, work_ids: Optional[Iterable[uuid.UUID
     wanted = list(work_ids) if work_ids is not None else None
     if wanted is not None and not wanted:
         return {}
-    from .users import current_user, personalize_episodes
+    from .users import is_super, personalize_episodes
 
-    _u = current_user()
-    _is_admin = _u is None or _u.get("role") == "super_admin"
+    _is_admin = is_super()
     # 复用作品快照（已含墓碑过滤与普通用户 overlay），不再全表查 works；
     # 写操作同时失效快照与追看缓存，口径与原 60s SWR 一致。
     from .perf_cache import get_alive_works_snapshot

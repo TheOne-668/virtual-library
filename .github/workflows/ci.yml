@@ -21,7 +21,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r backend/requirements.txt pytest
       - name: Run tests
-        run: python -m pytest tests -q
+        run: PYTHONPATH=backend python -m pytest tests/v3 -q
   publish:
     needs: test
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
@@ -47,6 +47,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: ./backend
+          file: ./backend/Dockerfile.release
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |

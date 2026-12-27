@@ -194,6 +194,10 @@ def push_work_to_mp_subscribe(
     adult_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """将指定缺源作品推送至 MoviePilot 创建订阅（带防重校验 + 审计日志 + 异步刷新订阅中心）。"""
+    from .classifier import is_av_visible
+
+    if work is None or is_av_visible(work):
+        raise ValueError("AV 独立域作品严禁推送至 MoviePilot（请使用 AVDB 订阅中心）")
     if not (config.MP_BASE_URL and config.MP_API_TOKEN):
         raise RuntimeError("尚未配置 MoviePilot 地址或 API Token")
     existing = session.scalar(

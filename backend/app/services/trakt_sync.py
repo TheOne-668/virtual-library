@@ -41,6 +41,7 @@ from ..models.schema import (
     utcnow,
 )
 from .base_filter import without_base_filter
+from .classifier import is_av_visible
 from .time_provenance import may_export_last_played, record_last_played
 from .sync_engine import _find_or_create_work
 from .tmdb_enricher import enrich_work_with_tmdb, get_tmdb_api_key
@@ -242,20 +243,21 @@ def push_trakt_watched_async(work_id: uuid.UUID, episode_id: Optional[uuid.UUID]
             if not conn:
                 return
             try:
+                payload = None
                 with Session() as s:
                     w = s.get(Work, work_id)
-                    if not w:
-                        return  # v2.5.50 哥哥定午夜可同步 Trakt
+                    if not w or is_av_visible(w):
+                        return  # C2 铁律：AV 作品绝不推送至 Trakt
                     ids = _trakt_ids_payload(w)
                     if not ids:
                         return
                     now_s = utcnow().isoformat().replace("+00:00", "Z")
                     if w.media_type == "movie":
-                        conn.add_history({"movies": [{"ids": ids, "watched_at": now_s}]})
+                        payload = {"movies": [{"ids": ids, "watched_at": now_s}]}
                     elif episode_id:
                         ep = s.get(Episode, episode_id)
                         if ep and int(ep.season_number or 0) >= 1 and int(ep.episode_number or 0) >= 1:
-                            conn.add_history({
+                            payload = {
                                 "shows": [{
                                     "ids": ids,
                                     "seasons": [{
@@ -263,9 +265,12 @@ def push_trakt_watched_async(work_id: uuid.UUID, episode_id: Optional[uuid.UUID]
                                         "episodes": [{"number": int(ep.episode_number), "watched_at": now_s}],
                                     }],
                                 }]
-                            })
+                            }
                     else:
-                        conn.add_history({"shows": [{"ids": ids, "watched_at": now_s}]})
+                        payload = {"shows": [{"ids": ids, "watched_at": now_s}]}
+                # C22 短事务：关闭 DB Session 后再发 Trakt HTTP
+                if payload:
+                    conn.add_history(payload)
             finally:
                 conn.close()
         except Exception:
@@ -285,10 +290,11 @@ def push_trakt_rating_async(work_id: uuid.UUID, rating: int, rated_at=None) -> N
             if not conn:
                 return
             try:
+                payload = None
                 with Session() as s:
                     w = s.get(Work, work_id)
-                    if not w:
-                        return  # v2.5.50 哥哥定午夜可同步 Trakt
+                    if not w or is_av_visible(w):
+                        return  # C2 铁律：AV 作品绝不推送评分至 Trakt
                     ids = _trakt_ids_payload(w)
                     if not ids:
                         return
@@ -297,7 +303,9 @@ def push_trakt_rating_async(work_id: uuid.UUID, rating: int, rated_at=None) -> N
                         return  # 无真实评分时间不推、不伪造现在
                     now_s = _ra.isoformat().replace("+00:00", "Z")
                     key = "movies" if w.media_type == "movie" else "shows"
-                    conn.add_ratings({key: [{"rating": int(rating), "rated_at": now_s, "ids": ids}]})
+                    payload = {key: [{"rating": int(rating), "rated_at": now_s, "ids": ids}]}
+                if payload:
+                    conn.add_ratings(payload)
             finally:
                 conn.close()
         except Exception:
@@ -313,15 +321,18 @@ def push_trakt_rating_remove_async(work_id: uuid.UUID) -> None:
             if not conn:
                 return
             try:
+                payload = None
                 with Session() as s:
                     w = s.get(Work, work_id)
-                    if not w:
-                        return  # v2.5.50 哥哥定午夜可同步 Trakt
+                    if not w or is_av_visible(w):
+                        return  # C2 铁律：AV 作品绝不向 Trakt 删分
                     ids = _trakt_ids_payload(w)
                     if not ids:
                         return
                     key = "movies" if w.media_type == "movie" else "shows"
-                    conn.remove_ratings({key: [{"ids": ids}]})
+                    payload = {key: [{"ids": ids}]}
+                if payload:
+                    conn.remove_ratings(payload)
             finally:
                 conn.close()
         except Exception:
@@ -911,6 +922,8 @@ def _push_trakt_diff(conn, wm, ws, wlm, wls, cm, cs, rm=(), rs=()) -> Dict[str, 
     movie_hist, coll_m, coll_s, watch_m, watch_s = [], [], [], [], []
     rate_m, rate_s = [], []
     for w in works:
+        if is_av_visible(w):
+            continue  # C2 铁律：AV 独立域绝不进入 Trakt 差集外推
         if int(w.playback_position_ticks or 0) > 0:
             out["resume_not_pushed"] += 1  # 续播断点不推 Trakt
         ids = _trakt_ids_payload(w)
@@ -960,6 +973,8 @@ def _push_trakt_diff(conn, wm, ws, wlm, wls, cm, cs, rm=(), rs=()) -> Dict[str, 
                 })
     shows_hist: Dict[str, Dict[str, Any]] = {}
     for ep, w in played_eps:
+        if is_av_visible(w):
+            continue  # C2 铁律：AV 独立域绝不进入 Trakt 差集外推
         ids = _trakt_ids_payload(w)
         if not ids or int(ep.season_number or 0) < 1 or int(ep.episode_number or 0) < 1:
             continue

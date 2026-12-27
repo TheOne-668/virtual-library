@@ -108,6 +108,8 @@ def _read_existing_poster(work: Work, img_type: str) -> Optional[Tuple[bytes, st
 
 def get_or_fetch_poster(session, work: Work, img_type: str = "Primary") -> Optional[Tuple[bytes, str]]:
     """同目标 singleflight 入口：并发同图只拉一次，其余等锁后命中磁盘。"""
+    if str(img_type or "").lower() == "thumb":
+        img_type = "Backdrop"  # 剧照 Thumb 与背景图同源（v3.5.15）
     hit = _read_existing_poster(work, img_type)
     if hit is not None:
         return hit
@@ -242,6 +244,11 @@ def _get_or_fetch_poster_locked(session, work: Work, img_type: str = "Primary") 
     except OSError:
         pass
 
+    if session is not None and not session.new and not session.dirty and not session.deleted:
+        try:
+            session.rollback()  # C22 短事务：拉图走外部网络前不占 PG 事务
+        except Exception:
+            pass
     fetched, source_label = _fetch_fresh_poster(session, work, img_type=img_type)
 
     if not fetched:

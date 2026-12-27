@@ -96,6 +96,27 @@ def has_saved_password(cfg: Dict[str, Any]) -> bool:
     return bool(str((cfg or {}).get("password_enc") or "").strip())
 
 
+def encrypt_access_token(token: str) -> str:
+    """将 Emby 供源 access_token 使用与密码同源的 Fernet 密钥加密存库。"""
+    tok = str(token or "").strip()
+    return encrypt_password(tok) if tok else ""
+
+
+def resolve_access_token(cfg: Optional[Dict[str, Any]]) -> str:
+    """兼容读取 Emby 源凭据：优先解密 access_token_enc，平滑兼容存量明文 access_token / api_key。"""
+    if not isinstance(cfg, dict):
+        return ""
+    enc = str(cfg.get("access_token_enc") or "").strip()
+    if enc:
+        try:
+            dec = decrypt_password(enc).strip()
+            if dec:
+                return dec
+        except Exception:
+            pass
+    return str(cfg.get("access_token") or cfg.get("api_key") or "").strip()
+
+
 def _enabled_lines(cfg: Dict[str, Any], base_url: str) -> list:
     """启用线路 [(url, route_mode)]；无 lines 时回退 base_url 默认直连。"""
     from .stream_resolver import normalize_source_lines
@@ -178,7 +199,7 @@ def relogin_source(
             if not src:
                 raise ReloginError("source not found")
             cfg = dict(src.config_json or {})
-            cur_token = str(cfg.get("access_token") or "").strip()
+            cur_token = resolve_access_token(cfg)
             # 并发 401 时另一个线程可能已换好 token：直接复用，不重复登录
             if auto and failed_token and cur_token and cur_token != failed_token:
                 return {"ok": True, "already_renewed": True, "token": cur_token,
@@ -234,7 +255,8 @@ def relogin_source(
             if not src:
                 raise ReloginError("source not found")
             cfg = dict(src.config_json or {})
-            cfg["access_token"] = tok
+            cfg["access_token_enc"] = encrypt_access_token(tok)
+            cfg.pop("access_token", None)
             cfg["user_id"] = uid
             cfg["username"] = uname
             if sname:

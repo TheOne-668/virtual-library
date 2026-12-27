@@ -23,10 +23,10 @@ function cleanTitle(raw: string): string {
     <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:12px;margin-bottom:14px;flex-wrap:wrap">
       <div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px">
-          <h1 style="margin:0;font-size:21px">Virtual Library V3.5 · 冻结架构基线与 12 大流程图解</h1>
-          <span class="pill blue">Architecture Frozen</span>
+          <h1 style="margin:0;font-size:21px">Virtual Library V3.5 · 冻结架构基线（C1–C24）与 12 大流程图解</h1>
+          <span class="pill blue">Architecture Frozen · C1–C24</span>
         </div>
-        <div class="note">常规 / 午夜 / AV 三空间硬隔离 · 永久 work_id 资产账本 · 双轨可插拔高清海报管道 · 整行点击标题栏即可折叠/展开</div>
+        <div class="note">常规 / 午夜 / AV 三空间硬隔离 · 永久 work_id 资产账本 · 收藏分级与墓碑可控清理 · PG 短事务红线 · 整行点击标题栏即可折叠/展开</div>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         <button type="button" class="btn ghost sm" @click="opened = GUIDE_SECTIONS.map((_, i) => i)">全部展开 ({{ GUIDE_SECTIONS.length }})</button>

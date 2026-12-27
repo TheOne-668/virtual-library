@@ -199,8 +199,13 @@ export const vlApi = {
     req<any>(`/api/v1/works/${encodeURIComponent(workId)}/mp-subscribe`, { method: 'DELETE' }),
 
   // 播放线路与备用直链、TMDB 绑定与去重合并
-  getWorkStreams: (workId: string, refresh = false) =>
-    req<any>(`/api/v1/works/${encodeURIComponent(workId)}/streams${refresh ? '?refresh=1' : ''}`),
+  getWorkStreams: (workId: string, refresh = false, includeAll = false) => {
+    const qs = new URLSearchParams()
+    if (refresh) qs.set('refresh', '1')
+    if (includeAll) qs.set('include_all', '1')
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return req<any>(`/api/v1/works/${encodeURIComponent(workId)}/streams${suffix}`)
+  },
   setPreferredStream: (workId: string, streamKey: string) =>
     req<any>(`/api/v1/works/${encodeURIComponent(workId)}/streams/preferred`, {
       method: 'POST',
@@ -424,11 +429,39 @@ export const vlApi = {
       body: '{}',
     }),
 
-  // 墓碑回收站
+  // 墓碑回收站（C4：分类筛选、无损恢复、单条/批量彻底清除）
   listTombstones: (space?: Space) =>
     req<TombstoneItem[]>(`/api/v1/tombstones${qs({ adult_mode: space ? spaceToAdultMode(space) : 'all', limit: 2000 })}`),
+  listTombstonesEnriched: (
+    space: Space,
+    params: { reason_kind?: string; category?: string; q?: string; include_purged?: boolean; limit?: number } = {},
+  ) =>
+    req<any>(
+      `/api/v1/tombstones/enriched${qs({
+        adult_mode: spaceToAdultMode(space),
+        limit: params.limit ?? 3000,
+        reason_kind: params.reason_kind || undefined,
+        category: params.category || undefined,
+        q: params.q || undefined,
+        include_purged: params.include_purged ? 'true' : undefined,
+      })}`,
+    ),
   restoreTombstone: (tombstoneId: string) =>
     req<any>(`/api/v1/tombstones/${encodeURIComponent(tombstoneId)}/restore`, { method: 'POST' }),
+  restoreTombstonesBatch: (tombstoneIds: string[]) =>
+    req<any>('/api/v1/tombstones/restore-batch', {
+      method: 'POST',
+      body: JSON.stringify({ tombstone_ids: tombstoneIds }),
+    }),
+  purgeTombstones: (payload: {
+    tombstone_ids?: string[]
+    purge_filter?: { adult_mode: string; reason_kind?: string; category?: string; q?: string; include_purged?: boolean }
+    allow_reimport?: boolean
+  }) =>
+    req<any>('/api/v1/tombstones/purge', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   // 用户管理、编辑、删除、观影概况与三空间授权
   listUsers: () => req<{ ok: boolean; users: VlUserInfo[] }>('/api/v1/users'),

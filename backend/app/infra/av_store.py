@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as _dc_replace
 from datetime import datetime, timezone
 from typing import Any
 
@@ -23,8 +23,10 @@ from sqlalchemy.orm import Session
 from app.domain.auth.sync_domain import assert_sync_domain_allows_space, resolve_library_sync_domain
 from app.domain.av.classifier import (
     AvVersionInput,
+    av_path_category_hint,
     classify_av_work,
     compute_av_kpi,
+    decide_av_boxset_category,
     rank_av_versions_for_category,
 )
 from app.domain.av.identity import (
@@ -264,6 +266,15 @@ def ingest_av_item(
         session.flush()
     else:
         work.last_seen_at = now
+        # v3.5.29：已有作品被 AV 域入账命中必须翻回 AV 两轴。此前只新建
+        # 分支设 av，存量先被影视同步按 TMDB 误配成常规（如纪录片）的
+        # 作品 AV 入账后仍留在常规服（初中出し解禁混纪录片根因）。
+        # 单部手动改空间绝对优先，不翻。
+        if not bool((work.meta_json or {}).get("manual_category_override")):
+            if work.classification_state != "av" or work.primary_category != "AV":
+                work.classification_state = "av"
+                work.primary_category = "AV"
+                work.genres = []  # TMDB 误配体裁不进 AV 分类口径
         if parsed_year and not work.year:
             work.year = parsed_year
         if payload.original_title and not (work.original_title or "").strip():
@@ -363,6 +374,17 @@ def ingest_av_item(
         hide_censored_after_cracked=hide_censored_after_cracked,
         library_hint=payload.library_name,
     )
+    # v3.5.46 合集已由子条目证据定类：无番号漏斗判待审核时不打回
+    if cls_res.needs_review and identity.identity_track == "uncoded_fingerprint":
+        _bs_cat = _boxset_auto_category(work)
+        if _bs_cat:
+            cls_res = _dc_replace(
+                cls_res, primary_category=_bs_cat,
+                version_categories=tuple(dict.fromkeys(
+                    [_bs_cat, *[c for c in cls_res.version_categories
+                                if c in ("VR专区", "中文字幕")]])),
+                needs_review=False,
+            )
     any_playable = any(v.is_playable for v in ver_inputs)
     work.asset_status = "owned" if any_playable else "intent"
     if not getattr(work, "category_locked", False):
@@ -450,6 +472,79 @@ def ingest_av_item(
     return work, meta
 
 
+def _boxset_auto_category(work: Work) -> str:
+    """v3.5.46 合集按子条目自动分类的已定分类（meta_json 证据留存）。
+
+    合集本身无番号，每轮同步 ingest/reclassify 都会判待审核；已由
+    子条目证据定类的合集靠此留存不被打回，子条目变化时由同步侧
+    重新投票覆盖（不设 category_locked，人工锁仍绝对优先）。
+    """
+    mj = work.meta_json or {}
+    cat = str(mj.get("av_boxset_child_category") or "").strip()
+    return cat if cat and cat != "AV未分类（待复核）" else ""
+
+
+def apply_av_boxset_child_classification(
+    session: Session,
+    work: Work,
+    child_categories: list[str],
+    child_paths: list[str],
+    child_total: int = 0,
+) -> dict[str, Any]:
+    """v3.5.46 AV 合集按子条目自动分类：证据一致才确认，混合保留待审核。
+
+    child_categories 为子条目在 VL 的既有分类（或子条目身份分类），
+    child_paths 为子条目整理路径。人工锁/手动改空间绝不覆盖。
+    """
+    if getattr(work, "category_locked", False):
+        return {"applied": False, "reason": "locked"}
+    if bool((work.meta_json or {}).get("manual_category_override")):
+        return {"applied": False, "reason": "manual_override"}
+    hints = [av_path_category_hint(p) for p in child_paths]
+    decision = decide_av_boxset_category(child_categories, hints)
+    if decision is None:
+        return {"applied": False, "reason": "mixed_or_no_evidence",
+                "child_categories": sorted({c for c in child_categories if c})}
+    now = _utcnow()
+    meta = session.get(AvWorkMeta, work.work_id)
+    if meta is None:
+        return {"applied": False, "reason": "no_av_meta"}
+    meta.primary_av_category = decision.category
+    keep = [c for c in (meta.version_categories or []) if c in ("VR专区", "中文字幕")]
+    meta.version_categories = list(dict.fromkeys([decision.category, *keep]))
+    meta.updated_at = now
+    work.review_status = "confirmed"
+    mj = dict(work.meta_json or {})
+    mj["av_boxset_child_category"] = decision.category
+    mj["av_boxset_child_evidence"] = {
+        "child_count": decision.child_count,
+        "child_total": int(child_total or 0),
+        "evidence_categories": list(decision.evidence_categories),
+        "path_hints": list(decision.path_hints),
+        "confidence": decision.confidence,
+        "decided_at": now.isoformat(),
+    }
+    work.meta_json = mj
+    session.add(
+        ClassificationDecision(
+            work_id=work.work_id,
+            space=Space.AV.value,
+            source_kind="auto_boxset_children",
+            category=decision.category,
+            confidence=float(decision.confidence),
+            evidence_json=mj["av_boxset_child_evidence"],
+            locked=False,
+            decision_status="confirmed",
+            previous_space=Space.AV.value,
+            previous_category="AV未分类（待复核）",
+            created_at=now,
+        )
+    )
+    session.flush()
+    return {"applied": True, "category": decision.category,
+            "child_count": decision.child_count}
+
+
 def merge_av_works(session: Session, keep_work_id: uuid.UUID, drop_work_id: uuid.UUID) -> dict[str, Any]:
     """V3.5 无损合并两部重复 AV 作品（迁移 ResourceVersion / 指纹 / 统一标识 / 个人状态，并保留 merged_into_work_id 重定向）。"""
     if keep_work_id == drop_work_id:
@@ -514,26 +609,54 @@ def reclassify_av_library(session: Session, *, clean_empty_shells: bool = True) 
     ).all()
 
     now = _utcnow()
-    stats = {"scanned": len(rows), "reclassified": 0, "years_filled": 0, "actresses_cleaned": 0, "shells_hidden": 0, "identifiers_added": 0}
+    stats = {"scanned": len(rows), "reclassified": 0, "years_filled": 0, "actresses_cleaned": 0, "shells_hidden": 0, "tmdb_cleared": 0, "identifiers_added": 0}
+    from app.services.tombstone_service import build_tombstone_fingerprint
+
     for w, m in rows:
+        # C2/C16：AV 独立域作品绝不允许保留误刮的 tmdb_id / imdb_id
+        if (w.tmdb_id or "").strip() or (w.imdb_id or "").strip():
+            w.tmdb_id = ""
+            w.imdb_id = ""
+            stats["tmdb_cleared"] += 1
+
         rvs = session.scalars(select(ResourceVersion).where(ResourceVersion.work_id == w.work_id)).all()
         fn0 = rvs[0].file_name if rvs else (w.canonical_title or "")
-        # 检查是否为空壳合集/目录
-        if clean_empty_shells and not getattr(w, "category_locked", False):
+        # 检查是否为 Emby 合集/目录空壳（0 字节、无视频扩展名、无时长，且来源非 115 离线索引）
+        is_emby_only = (not rvs) or all(
+            str(r.provenance or "") == "av_emby" or str(r.media_source_id or "").endswith("_unknown")
+            for r in rvs
+        )
+        # C16：区分人工显式分类锁（manual_category_override / category_source=="manual"）与历史自动锁；
+        # 历史早年自动分类写入的 category_locked=True 不应阻挡 0 字节空壳清理。
+        mj_pre = w.meta_json if isinstance(w.meta_json, dict) else {}
+        is_explicit_manual_lock = bool(
+            mj_pre.get("manual_category_override")
+            or str(getattr(w, "category_source", "") or "") == "manual"
+        )
+        if clean_empty_shells and is_emby_only and not is_explicit_manual_lock and str(w.asset_status or "") != "intent":
+            has_real_media = any(int(r.size_bytes or 0) > 0 for r in rvs)
             if is_emby_empty_shell(
                 fn0,
-                media_sources_count=0 if (not rvs or all(int(r.size_bytes or 0) <= 0 for r in rvs)) else len(rvs),
+                media_sources_count=len(rvs) if has_real_media else 0,
                 duration_seconds=int(m.duration_seconds or 0),
                 has_code=bool(m.canonical_code),
                 has_actresses=bool(m.actresses),
                 has_studio=bool(m.studio),
                 has_overview=bool((w.overview or "").strip()),
             ):
-                # 仅当没有任何扩展名且非人工收藏/评分时归入墓碑（可随时恢复）
+                # 非人工收藏/评分/已看时归入墓碑（可随时无损恢复或彻底清除）
                 if not w.is_favorite and not w.personal_rating and not w.is_played:
                     exist_tb = session.scalar(select(Tombstone).where(Tombstone.work_id == w.work_id, Tombstone.active.is_(True)))
                     if exist_tb is None:
-                        session.add(Tombstone(scope="work", work_id=w.work_id, reason="V3.5 自动清理 Emby 合集/目录空壳"))
+                        session.add(Tombstone(
+                            scope="work",
+                            work_id=w.work_id,
+                            reason="自动隐藏 Emby 空目录/合集壳（0 字节无视频文件，未删源盘）",
+                            media_type="av",
+                            title_snapshot=(w.canonical_title or "")[:512],
+                            year_snapshot=w.year,
+                            identity_fingerprint=build_tombstone_fingerprint(w, m),
+                        ))
                         stats["shells_hidden"] += 1
                     continue
 
@@ -595,6 +718,17 @@ def reclassify_av_library(session: Session, *, clean_empty_shells: bool = True) 
             for r in rvs
         ]
         cls_res = classify_av_work(ident, ver_inputs, hide_censored_after_cracked=hide_cens)
+        # v3.5.46 合集子条目定类不被存量重算打回待审核
+        if cls_res.needs_review and ident.identity_track == "uncoded_fingerprint":
+            _bs_cat = _boxset_auto_category(w)
+            if _bs_cat:
+                cls_res = _dc_replace(
+                    cls_res, primary_category=_bs_cat,
+                    version_categories=tuple(dict.fromkeys(
+                        [_bs_cat, *[c for c in cls_res.version_categories
+                                    if c in ("VR专区", "中文字幕")]])),
+                    needs_review=False,
+                )
         if ident.canonical_code and not m.canonical_code:
             m.canonical_code = ident.canonical_code
             m.identity_track = ident.identity_track
@@ -745,7 +879,7 @@ def _av_ctx_matches_leaf(ctx, leaf: str, *, hide_censored_after_cracked: bool = 
         if hide_censored_after_cracked and bool({"无码破解", "无码流出"} & (cats | tags)):
             return False
         # 严格地区门禁：非日系主类绝不出现在「有码」
-        if primary_cat in ("国产传媒", "国产", "网红博主", "探花约拍", "探花素人", "私拍自拍", "私拍合集", "欧美厂牌", "欧美素人", "欧美成人", "欧美", "2D 里番", "3D 动漫", "里番", "日系素人", "FC2", "原生无码"):
+        if primary_cat in ("国产传媒", "国产", "成人短剧", "网红博主", "探花约拍", "探花素人", "私拍自拍", "私拍合集", "欧美厂牌", "欧美素人", "欧美成人", "欧美", "2D 里番", "3D 动漫", "里番", "日系素人", "FC2", "原生无码"):
             return False
         return "有码" in cats or "有码" in tags
     if leaf == "日系素人":
@@ -777,14 +911,24 @@ def query_av_by_category(
         hide_censored_after_cracked = bool(get_av_display_settings(session).get("hide_censored_after_cracked"))
 
     group_children = {g: kids for g, kids in AV_CATEGORY_TREE}
-    # v3.5.6 提速：同一请求内 AV 全量行只查一次（此前每分类重查全表 ORM，
-    # 看板 26+28 次调用冷算约 15s）；session.info 随请求释放，不跨请求串数据。
+    # C16 契约：AV 分类查询必须严格排除活跃墓碑与待审核（pending）作品
     rows = session.info.get("av_category_rows")
     if rows is None:
+        from app.models.schema import Tombstone
+
+        dead_sq = select(Tombstone.work_id).where(
+            Tombstone.active.is_(True),
+            Tombstone.work_id.is_not(None),
+        )
         rows = session.execute(
             select(Work, AvWorkMeta)
             .join(AvWorkMeta, AvWorkMeta.work_id == Work.work_id)
-            .where(Work.classification_state == "av", Work.merged_into_work_id.is_(None))
+            .where(
+                Work.classification_state == "av",
+                Work.merged_into_work_id.is_(None),
+                Work.review_status != "pending",
+                Work.work_id.not_in(dead_sq),
+            )
         ).all()
         session.info["av_category_rows"] = rows
     out: list[tuple[Work, AvWorkMeta]] = []
@@ -844,6 +988,12 @@ def count_av_categories(
             leaves.update(k for k in group_children[c] if k != "中文字幕")
         else:
             leaves.add(c)
+    from app.models.schema import Tombstone
+
+    dead_sq = select(Tombstone.work_id).where(
+        Tombstone.active.is_(True),
+        Tombstone.work_id.is_not(None),
+    )
     rows = session.execute(
         select(
             AvWorkMeta.version_categories, AvWorkMeta.primary_av_category,
@@ -851,7 +1001,12 @@ def count_av_categories(
             AvWorkMeta.creator_group, AvWorkMeta.has_zh_sub,
         )
         .join(Work, Work.work_id == AvWorkMeta.work_id)
-        .where(Work.classification_state == "av", Work.merged_into_work_id.is_(None))
+        .where(
+            Work.classification_state == "av",
+            Work.merged_into_work_id.is_(None),
+            Work.review_status != "pending",
+            Work.work_id.not_in(dead_sq),
+        )
     ).all()
     counts: dict[str, int] = {c: 0 for c in all_names}
     zh_groups = {zh_sub_group} if zh_sub_group else set()

@@ -603,22 +603,27 @@ def export_portable_backup() -> str:
             except Exception:
                 pass
             os.replace(tmp_fp, fp)  # 原子落盘：半截文件不进备份列表、不占保留名额
-            # 真全量明文备份（无需密钥）与便携快照同轮产出（失败不拖垮便携快照）
-            full_fp = None
-            try:
-                from .services.full_backup import export_full_backup, prune_full_backups
+            cfg_snapshot = dict(get_backup_settings(s, public=False) or {})
+        # C22 短事务铁律：关闭上方 DB Session 后，再执行全量导出与 WebDAV 长耗时外网上传（最长 600s），
+        # 彻底杜绝 PG 60s idle-in-transaction 杀连接！
+        max_keep = int(cfg_snapshot.get("max_keep", 3) or 3)
+        destinations = list(cfg_snapshot.get("destinations") or [])
+        full_fp = None
+        try:
+            from .services.full_backup import export_full_backup, prune_full_backups
 
-                full_fp = export_full_backup(encrypt=False)
-                prune_full_backups(get_backup_settings(s, public=False).get("max_keep", 3))
-            except Exception as _fe:
-                logger.warning("[backup] 真全量备份失败（便携快照已成）：%s", type(_fe).__name__)
-            cfg = get_backup_settings(s, public=False)
-            _attempt_at = datetime.now(timezone.utc).isoformat()
-            prune_old_backups(cfg.get("max_keep", 3))
-            results = distribute_backup(fp, cfg.get("destinations"), cfg.get("max_keep", 3))
-            if full_fp:
-                results = results + distribute_backup(
-                    full_fp, cfg.get("destinations"), cfg.get("max_keep", 3))
+            full_fp = export_full_backup(encrypt=False)
+            prune_full_backups(max_keep)
+        except Exception as _fe:
+            logger.warning("[backup] 真全量备份失败（便携快照已成）：%s", type(_fe).__name__)
+        _attempt_at = datetime.now(timezone.utc).isoformat()
+        prune_old_backups(max_keep)
+        results = distribute_backup(fp, destinations, max_keep)
+        if full_fp:
+            results = results + distribute_backup(full_fp, destinations, max_keep)
+
+        with Session() as s_fin:
+            cfg = get_backup_settings(s_fin, public=False)
             cfg["last_results"] = results
             # P0-5：任一目的地失败或真全量未产出，不推进 last_backup_at/
             # last_backup_file（worker 计时认它，推进了失败也要等满周期）；
@@ -641,8 +646,8 @@ def export_portable_backup() -> str:
                 if r:
                     d["last_status"] = ("成功：" if r["ok"] else "失败：") + r["detail"]
                     d["last_at"] = _attempt_at
-            _merge_state(s, "backup_settings", cfg)
-            s.commit()
+            _merge_state(s_fin, "backup_settings", cfg)
+            s_fin.commit()
     except BaseException:
         # 导出失败不残留 .tmp 隐藏垃圾文件（v2.4.50）；成功时 tmp 已被 replace 走，unlink 无操作
         tmp_fp.unlink(missing_ok=True)

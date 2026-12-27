@@ -249,9 +249,16 @@ const mpWeeklyItems = computed(() =>
 const mpRestItems = computed(() =>
   filteredMpItems.value.filter((b) => !isMpToday(b) && !isMpWeekly(b)),
 )
-const visibleRestItems = computed(() =>
-  expandRest.value || mpRestItems.value.length <= 16 ? mpRestItems.value : mpRestItems.value.slice(0, 16),
-)
+const mpRestPage = ref(1)
+const mpRestPageSize = 24
+const mpRestTotalPages = computed(() => Math.max(1, Math.ceil(mpRestItems.value.length / mpRestPageSize)))
+const visibleRestItems = computed(() => {
+  const start = (mpRestPage.value - 1) * mpRestPageSize
+  return mpRestItems.value.slice(start, start + mpRestPageSize)
+})
+watch([mpTab, queryText, () => store.currentSpace], () => {
+  mpRestPage.value = 1
+})
 
 const filteredAvdbItems = computed(() => {
   const raw = avdbData.value?.items || []
@@ -316,23 +323,40 @@ watch([avTab, avActorTab, avMode, queryText], () => {
   avActorPage.value = 1
 })
 
+const subsSpaceCache: Record<string, any> = {}
+
 async function loadData(silent = false) {
+  const sp = store.currentSpace
   const seq = ++reqSeq
-  if (!silent && !loadedOnce.value) loading.value = true
+  const cached = subsSpaceCache[sp]
+  if (cached) {
+    if (sp === 'av') {
+      avdbData.value = cached
+    } else {
+      mpConfigured.value = cached.configured !== false
+      mpItems.value = cached.items || []
+    }
+    loadedOnce.value = true
+    loading.value = false
+  } else if (!silent && !loadedOnce.value) {
+    loading.value = true
+  }
   try {
-    if (isAvSpace.value) {
+    if (sp === 'av') {
       const res = await vlApi.listAvdbSubscriptions()
-      if (seq !== reqSeq) return
+      subsSpaceCache[sp] = res
+      if (seq !== reqSeq || store.currentSpace !== sp) return
       avdbData.value = res
     } else {
-      const res = await vlApi.listMpSubscriptions(store.currentSpace)
-      if (seq !== reqSeq) return
+      const res = await vlApi.listMpSubscriptions(sp)
+      subsSpaceCache[sp] = res
+      if (seq !== reqSeq || store.currentSpace !== sp) return
       mpConfigured.value = res.configured !== false
       mpItems.value = res.items || []
     }
     loadedOnce.value = true
   } catch (err: any) {
-    if (seq === reqSeq) store.toast(err?.message || '读取订阅数据失败', 'error')
+    if (seq === reqSeq && !cached) store.toast(err?.message || '读取订阅数据失败', 'error')
   } finally {
     if (seq === reqSeq) loading.value = false
   }
@@ -982,11 +1006,14 @@ onMounted(() => loadData(false))
               </div>
             </article>
           </div>
-          <div v-if="mpRestItems.length > 16" style="display:flex;justify-content:center;margin-top:14px">
-            <button type="button" class="btn ghost sm" style="border-radius:999px;padding:0 18px" @click="expandRest = !expandRest">
-              {{ expandRest ? '收起部分条目 ▴' : `展开其余 ${mpRestItems.length - 16} 部 ▾` }}
-            </button>
-          </div>
+          <PaginationBar
+            v-show="!closedSecs.rest && mpRestItems.length > mpRestPageSize"
+            :page="mpRestPage"
+            :total-pages="mpRestTotalPages"
+            :total="mpRestItems.length"
+            unit="部"
+            @change="(p) => { mpRestPage = p }"
+          />
         </section>
       </template>
     </template>

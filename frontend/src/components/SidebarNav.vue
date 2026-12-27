@@ -3,7 +3,7 @@ import { computed, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAppStore } from '../stores/app'
 import { spaceLabel, type Space, type TopCategoryItem } from '../types/vl'
-const logoUrl = '/logo.png'
+import logoUrl from '../assets/logo.png'
 
 const store = useAppStore()
 const route = useRoute()
@@ -180,8 +180,10 @@ async function onSwitchSpace(sp: Space) {
   if (hasCrossSpaceQuery && (route.path === '/library' || route.path === '/')) {
     await router.replace('/')
   }
-  if (!route.path.startsWith('/settings')) {
+  if (currentNavGroup() !== 'settings') {
     focusSidebar('watchmy')
+  } else {
+    openGroups.settings = true
   }
 }
 

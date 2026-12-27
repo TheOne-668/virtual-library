@@ -22,7 +22,7 @@ _SECONDARY_EXACT_KEYS = {
 }
 _SECONDARY_PREFIXES = (
     "topreg_", "mid_region_", "mid_tier_", "subs_cal_", "subs_grp_", "tvent_",
-    "cnmov_", "formov_", "dyn_", "uspl_", "col_", "scol_",
+    "cnmov_", "formov_", "dyn_", "uspl_", "col_", "scol_", "av_cat_",
 )
 
 _LEVEL_ALIASES = {
@@ -49,7 +49,8 @@ def _key_is_secondary(smart_key: str = "") -> bool:
         return False
     if sk in _SECONDARY_EXACT_KEYS or sk.startswith(_SECONDARY_PREFIXES):
         return True
-    if re.fullmatch(r"top_\d+", sk) or re.fullmatch(r"cat_\d+", sk) or sk.startswith("fview_"):
+    # av_grp_ 是 AV 一级大类（主映射），固有横版；av_cat_ 固有二级（见上）
+    if re.fullmatch(r"top_\d+", sk) or re.fullmatch(r"cat_\d+", sk) or re.fullmatch(r"av_grp_\d+", sk) or sk.startswith("fview_"):
         return False
     return True
 

@@ -32,6 +32,7 @@ const activeSeason = ref<number>(1)
 // 播放线路 Tab
 const streamsLoading = ref(false)
 const streamsData = ref<any>(null)
+const includeAllAvStreams = ref(false)
 const backupForm = reactive({ label: '', url: '', quality: '' })
 
 // 维护工具抽屉：TMDB 手动改数据与候选绑定 / 合并重复
@@ -67,7 +68,7 @@ const FILM_CATEGORIES = ['电影', '电视剧', '动漫', '国漫', '日漫', '�
 const REGION_CATS = ['', '大陆', '港台', '日本', '韩国', '欧美', '其他']
 const AV_SUB_CATS = [
   '有码', '无码流出', '无码破解', '原生无码', '日系素人', 'FC2',
-  '国产传媒', '网红博主', '探花约拍', '私拍自拍',
+  '国产传媒', '网红博主', '探花约拍', '私拍自拍', '成人短剧',
   '中文主播', '韩国 BJ', '欧美主播',
   '欧美厂牌', '欧美素人', '2D 里番', '3D 动漫', 'VR专区', 'AV院线三级',
 ]
@@ -326,12 +327,14 @@ async function loadDetail(workId: string | null) {
     activeTab.value = 'intro'
     maintPanel.value = 'none'
     streamsData.value = null
+    includeAllAvStreams.value = false
     return
   }
   loading.value = true
   activeTab.value = 'intro'
   maintPanel.value = 'none'
   streamsData.value = null
+  includeAllAvStreams.value = false
   rateSaveMsg.value = ''
   try {
     const [res, cols, fps] = await Promise.all([
@@ -600,12 +603,17 @@ async function loadStreams(refresh = false) {
   if (!detail.value) return
   streamsLoading.value = true
   try {
-    streamsData.value = await vlApi.getWorkStreams(detail.value.work_id, refresh)
+    streamsData.value = await vlApi.getWorkStreams(detail.value.work_id, refresh, includeAllAvStreams.value)
   } catch (err: any) {
     store.toast(err?.message || '读取播放线路失败', 'error')
   } finally {
     streamsLoading.value = false
   }
+}
+
+async function onToggleIncludeAllAvStreams() {
+  includeAllAvStreams.value = !includeAllAvStreams.value
+  await loadStreams(false)
 }
 
 async function onSetPreferredStream(streamKey: string) {
@@ -855,8 +863,8 @@ function fmtSize(bytes?: number) {
                   <span v-else-if="(detail as any).provider_availability === 'missing'" class="sbadge warn">源池全无资源</span>
                   <span v-else-if="detail.asset_status !== 'owned'" class="sbadge">源池未探测</span>
                   <span v-if="detail.best_quality" class="sbadge">{{ detail.best_quality }}</span>
-                  <span v-if="!isAv && detail.watch?.bucket" class="sbadge purple">
-                    追看 <b>{{ detail.watch.bucket === 'watching' ? '观看中' : detail.watch.bucket === 'queued' ? '待观看' : detail.watch.bucket === 'caught_up' ? '已追平' : detail.watch.bucket === 'snoozed' ? '已搁置' : '已看完' }}</b>
+                  <span v-if="detail.watch?.bucket" class="sbadge purple">
+                    {{ isAv ? '状态' : '追看' }} <b>{{ detail.watch.bucket === 'watching' ? '观看中' : detail.watch.bucket === 'queued' ? '待观看' : detail.watch.bucket === 'caught_up' ? '已追平' : detail.watch.bucket === 'snoozed' ? '已搁置' : '已看完' }}</b>
                   </span>
                   <span v-if="detail.watch?.bucket === 'watching' && detail.media_type !== 'movie'" class="sbadge">
                     已看 {{ detail.watch.ep_played || 0 }}/{{ detail.watch.ep_aired || 0 }} · 还差 {{ detail.watch.ep_remaining || 0 }} 集
@@ -1246,8 +1254,20 @@ function fmtSize(bytes?: number) {
             <!-- Tab 2：播放线路与备用源 -->
             <div v-show="activeTab === 'streams'">
               <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:12px">
-                <div class="note">按服务器优先级自动探测可用线路（主线路 + 备用线路）</div>
-                <div style="display:flex;gap:6px">
+                <div class="note">
+                  {{ isAv ? 'AV 线路按「基本盘优先 → 无码/破解 > 中字 > 分辨率」智能聚合' : '按服务器优先级自动探测可用线路（主线路 + 备用线路）' }}
+                </div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <button
+                    v-if="isAv && streamsData?.is_uncensored_work && ((streamsData?.av_hidden_censored_count || 0) > 0 || includeAllAvStreams)"
+                    type="button"
+                    class="btn sm"
+                    :class="includeAllAvStreams ? '' : 'ghost'"
+                    :disabled="streamsLoading"
+                    @click="onToggleIncludeAllAvStreams"
+                  >
+                    {{ includeAllAvStreams ? '仅看无码线路（推荐）' : `显示全部版本（含 ${streamsData.av_hidden_censored_count} 条有码）` }}
+                  </button>
                   <button type="button" class="btn ghost sm" :disabled="streamsLoading" @click="loadStreams(true)">
                     {{ streamsLoading ? '探测中…' : '重新探测全服' }}
                   </button>
@@ -1255,6 +1275,10 @@ function fmtSize(bytes?: number) {
                     恢复全局排序
                   </button>
                 </div>
+              </div>
+
+              <div v-if="isAv && streamsData?.av_fallback_censored" class="alert-banner" style="margin-bottom:10px;border-color:rgba(245,158,11,.4);background:rgba(245,158,11,.08);color:#fde68a">
+                ⚠️ 当前全服未找到无码线路，已临时为您兜底展示可用有码源。
               </div>
 
               <div v-if="streamsLoading" class="note">正在探测所有可用供源线路…</div>
@@ -1269,9 +1293,19 @@ function fmtSize(bytes?: number) {
                     class="res-row"
                   >
                     <div style="min-width:0;flex:1">
-                      <strong>{{ st.display_name || st.source_name || st.label || `线路 ${idx + 1}` }}</strong>
-                      <span v-if="st.quality" class="pill blue" style="margin-left:6px">{{ st.quality }}</span>
-                      <span v-if="st.is_preferred" class="pill green" style="margin-left:6px">当前首选</span>
+                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                        <strong>{{ st.display_name || st.source_name || st.label || `线路 ${idx + 1}` }}</strong>
+                        <span
+                          v-for="tg in (st.av_tags || [])"
+                          :key="tg"
+                          class="pill"
+                          :class="String(tg).includes('破解') || String(tg).includes('流出') || String(tg).includes('无码') ? 'pink' : tg === '中字' ? 'blue' : tg === '4K' ? 'green' : ''"
+                        >
+                          {{ tg }}
+                        </span>
+                        <span v-if="st.quality" class="pill blue">{{ st.quality }}</span>
+                        <span v-if="st.is_preferred" class="pill green">当前首选</span>
+                      </div>
                       <div v-if="st.file_name || st.url" class="note" style="word-break:break-all;margin-top:2px">
                         {{ st.file_name || st.url }}
                       </div>

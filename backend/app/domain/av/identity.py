@@ -184,9 +184,19 @@ _STREAMER_WEST_RE = re.compile(r"(?:chaturbate|stripchat|myfreecams|cam4|欧美�
 _STREAMER_CN_RE = re.compile(r"(?:直播录屏|黄播|大秀录屏|中文主播|国产主播|直播间大秀|女主播录屏)", re.IGNORECASE)
 _HANGUL_RE = re.compile(r"[\uac00-\ud7af]")
 
+# 成人短剧 / AI 短剧信号（优先于国产传媒，严禁误伤标准日系番号）
+_SHORT_DRAMA_RE = re.compile(
+    r"(?:成人短剧|AI\s*短剧|AI\s*漫剧|微短剧|竖屏短剧|连载短剧|情色短剧|色情短剧|国产短剧|短剧)",
+    re.IGNORECASE,
+)
+_AI_GENERATED_RE = re.compile(
+    r"(?:AI\s*短剧|AI\s*漫剧|AI\s*换脸|AI\s*生成|AI\s*成人|AIGC|deepfake)",
+    re.IGNORECASE,
+)
+
 # 里番 / 动漫信号（OVA / OAD 必须带严格词边界，绝不误杀 Ellie Nova / Lana Sharapova！）
 _EPISODIC_HINT_RE = re.compile(
-    r"(?:里番|裏番|hentai|\bova\b|\boad\b|the\s+motion\s+anime|3d动漫|3d同人|成人动漫|连载短剧|animation)",
+    r"(?:里番|裏番|hentai|\bova\b|\boad\b|the\s+motion\s+anime|3d动漫|3d同人|成人动漫|animation)",
     re.IGNORECASE,
 )
 _ANIME_3D_RE = re.compile(r"(?:3d动漫|3d同人|3d\s*hentai|\bsfm\b|\bblender\b|\bmmd\b|国漫3d)", re.IGNORECASE)
@@ -250,6 +260,8 @@ class AvIdentityResult:
     is_3d_anime: bool = False
     is_western: bool = False
     is_western_amateur: bool = False
+    is_short_drama: bool = False
+    is_ai_generated: bool = False
     streamer_region: str = ""  # "" | "cn" | "kr" | "west"
     raw_code_aliases: tuple[str, ...] = ()
 
@@ -310,8 +322,8 @@ def is_emby_empty_shell(
             if e in _VIDEO_EXTS:
                 ext = e
                 break
-    # 无视频扩展名 + 无媒体源 + 无时长 + 无元数据特征 -> 确定是 Emby 合集/目录壳
-    if not ext and media_sources_count <= 0 and duration_seconds <= 0 and not has_code and not has_actresses and not has_studio and not has_overview:
+    # 无视频扩展名 + 无实体媒体源 + 无时长 -> 确定是 Emby 合集/目录/人物空壳（即便被误刮了简介/厂牌/TMDB 也严禁当成影片入库）
+    if not ext and media_sources_count <= 0 and duration_seconds <= 0:
         return True
     return False
 
@@ -583,6 +595,8 @@ def parse_av_identity(
     path_blob = f"{folder_name} {library_name} {' '.join(tags or ())}"
     hint_blob = f"{struct_blob} {path_blob} {studio_clean}"
     is_vr = bool(_VR_TOKEN_RE.search(hint_blob))
+    is_short_drama = bool(_SHORT_DRAMA_RE.search(f"{stem} {display} {path_blob}"))
+    is_ai_generated = bool(_AI_GENERATED_RE.search(hint_blob))
 
     # 轨 2（第 1 步优先拦截：明确里番/OVA/3D动漫，使用严格词边界避免误杀 Ellie Nova / Lana Sharapova！）
     is_hentai_studio = bool(studio_low and any(hs in studio_low for hs in _HENTAI_STUDIOS))
@@ -798,6 +812,8 @@ def parse_av_identity(
             is_vr=is_vr,
             is_jp_amateur=is_jp_ama,
             is_jp_native=is_jp_nat,
+            is_short_drama=bool(is_cn and is_short_drama),
+            is_ai_generated=is_ai_generated,
             confidence=0.98,
             raw_code_aliases=aliases,
         )
@@ -822,7 +838,7 @@ def parse_av_identity(
         actresses=actresses,
         duration_seconds=duration_seconds,
     )
-    conf = 0.85 if (streamer_region or is_cn_inf or is_tanhua or is_cn_by_studio or is_jp_ama_studio) else (0.78 if creator else 0.55)
+    conf = 0.90 if is_short_drama else (0.85 if (streamer_region or is_cn_inf or is_tanhua or is_cn_by_studio or is_jp_ama_studio) else (0.78 if creator else 0.55))
     return AvIdentityResult(
         identity_track="uncoded_fingerprint",
         canonical_code="",
@@ -840,6 +856,8 @@ def parse_av_identity(
         is_jp_amateur=is_jp_ama_studio,
         is_jp_native=is_native_studio,
         is_cn_influencer=is_cn_inf,
+        is_short_drama=is_short_drama,
+        is_ai_generated=is_ai_generated,
         streamer_region=streamer_region,
         confidence=conf,
     )

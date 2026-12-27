@@ -30,7 +30,7 @@ Virtual Library 以资源资产为核心，将分散在不同 Emby 服务器和�
 
 ---
 
-把你的 Emby 媒体库登记成一座虚拟影视库：只记 ID 与元信息、不存文件，单向同步只增不减，再以标准 Emby 协议映射给 Vidora / SenPlayer / Infuse 等播放器。支持多服聚合、智能片单、观看历史、待观看/观看中、午夜剧场与 AV 独立空间隔离、MoviePilot 订阅中心、Trakt 同步、多用户三级权限、一级横版/二级竖版封面、虚拟 Emby 服看板，管理台内置「系统规则图解」说明系统规则与玩法。当前版本 v3.5.11。
+把你的 Emby 媒体库登记成一座虚拟影视库：只记 ID 与元信息、不存文件，单向同步只增不减，再以标准 Emby 协议映射给 Vidora / SenPlayer / Infuse 等播放器。支持多服聚合、智能片单、观看历史、待观看/观看中、午夜剧场与 AV 独立空间硬隔离、MoviePilot / AVDB 双轨订阅中心、Trakt 同步、多用户三空间权限与分空间独立锁、一级横版/二级竖版封面、虚拟 Emby 服看板，管理台内置「系统规则图解」说明系统规则与玩法。当前版本 **v3.5.57**（架构基线与核心契约 `C1 ~ C24` 见 [ARCHITECTURE.md](ARCHITECTURE.md)）。
 
 > 开源软件，GPL-3.0 许可（见 [LICENSE](LICENSE)）。全部功能可用，无激活、无试用期、无功能降级。
 
@@ -97,7 +97,7 @@ docker compose up -d --build
 
 - 端口：改 `.env` 的 `VL_PORT`（默认 18097），重启生效。
 - 数据持久化：`./data/db`（数据库）、`./data/posters`（海报缓存）、`./data/backups`（自动备份快照）。
-- 同步间隔默认 6 小时、MoviePilot 订阅同步默认 60 分钟、排序默认混合推荐、午夜默认常规隔离，均可在管理台调整。
+- 同步间隔默认 6 小时、MoviePilot 订阅同步默认 60 分钟、全局默认按**真实最新入库时间倒序**展示、午夜与 AV 默认独立硬隔离，均可在管理台调整。
 - 代理：出站请求（TMDB / Trakt / 海报）如需代理，在设置页填 HTTP/HTTPS 代理。
 - 挂载指南地址：环境变量 `VL_MOUNT_LAN_HOST` / `VL_MOUNT_TAILSCALE_HOST`（主机:端口）或管理台「同步与配置」里填，默认留空（指南用当前访问地址）。
 
@@ -123,9 +123,9 @@ docker compose up -d
 ## 开发与测试
 
 ```bash
-# 隔离容器里跑全量测试（conftest 把数据库指向临时 sqlite，不碰真实库）
+# 隔离容器里跑全量 V3 契约与回归测试（conftest 把数据库指向临时 sqlite，不碰真实库）
 docker run --rm -v "$PWD:/src" -w /src/backend python:3.12-slim \
-  sh -c "pip install -q -r requirements.txt && cd /src && PYTHONPATH=backend python -m pytest tests -q"
+  sh -c "pip install -q -r requirements.txt && cd /src && PYTHONPATH=backend python -m pytest tests/v3 -q"
 ```
 
 贡献方式见 [CONTRIBUTING.md](CONTRIBUTING.md)。
@@ -137,17 +137,26 @@ docker run --rm -v "$PWD:/src" -w /src/backend python:3.12-slim \
 - **海报不显示**：多为 TMDB 未配置或出站网络不通，设置页补 TMDB Key 或代理后等下轮补全。
 - **改了 .env 不生效**：`docker compose up -d` 重建容器；数据库密码改动需与已有数据卷一致，勿随意改。
 
-## v3.5.11 更新要点
+## v3.5.57 更新要点（含 v3.5.12 ~ v3.5.57 累计升级）
+
+- **全局默认排序统一为「最新入库倒序」**：Web 媒体库与播放器统一按真实入库时间（Emby `DateCreated` / `first_seen_at` / `created_at`）倒序展示，彻底不再受例行全量扫库时间戳干扰。
+- **切空间与映射设置百倍提速**：消除后端 `emby-views` / `mapping/sublists` 重复冷算与 AV 逐类循环查询（改为单次批量扫描），叠加全站高频视图按空间分桶 SWR 缓存与后台预取，切换「常规 / 午夜 / AV」丝滑秒显；同步修复侧边栏「设置与维护」在缺源中心 / 墓碑回收站 / 系统规则图解切空间时自动折叠的问题。
+- **AV 独立域全面打磨与新增「成人短剧」**：
+  - 6 大一级 × 20 精细二级分类，新增 `国产成人 → 成人短剧`（兼容 AI 短剧自动打 `AI` 标签，严守地域门禁不漏入有码）；
+  - 精准番号多服线路聚合 + 无码专区纯净过滤，AV 首页大海报与 Latest 严格净化不混片；
+  - Web 与播放器演员/女优页均支持库内外全部作品浏览（AVDB 优先 → AV 供源服兜底带封面），可直达 AVDB 演员检索并自动按无码优先订阅；
+  - 外部 AV 供源 4 守卫同步建意向与按番号双向推送进度，0 字节 Emby 空目录/合集壳自动清理进回收站。
+- **核心业务契约固化（`C1 ~ C24`）与全面安全加固**：
+  - 固化 [ARCHITECTURE.md](ARCHITECTURE.md) 架构冻结宪法与 24 条业务契约，并同步升级管理台「系统规则图解」全部 12 节架构图与契约速查表；
+  - 升级墓碑回收站：支持按原因/分类双维筛选、批量恢复及 24 张关联子表级联彻底清除（默认保留防复活指纹，支持按需解除）；
+  - Emby 供源凭据 Fernet 静态加密存储（向后兼容旧数据）、图片代理 SSRF 与三空间权限鉴权收紧、外网请求与 WebDAV 上传全链路短事务改造（消除 PG 60s `idle-in-transaction` 风险）；
+  - 统一收藏分层（VL Web / 三虚拟服 / AV 双服 / ≥ 8 分 = 真收藏 `loved`；外部影视服 = 想看 `want`）、评分金字塔（1–10 整分无 `/10`，≥ 9 分/重刷进百看不厌）、缺源中心侧边栏角标与全部问题总数对齐、全站统一分页（改状态不跳回第 1 页）与整行点击折叠。
+- **均衡高清离线海报（方案 A）**：主海报 900px / 横版 1920px（质量 92）分空间落盘缓存，清晰度与加载速度兼顾。
+
+### 历史重要版本：v3.5.11
 
 - 旧版数据卷直升自动补列：v2.6.4 等旧库升级时自动补齐新表新列，不再因缺列启动失败。
-
-- AV 收藏自动订阅：AV 作品收藏时库里没资源，自动加入 AVDB 订阅（已订不重复、取消收藏不连带取消，失败明确提示）；AV 评分（JavDB）全站显示与排序，订阅卡、看板双评分（公众/JavDB + 个人）并排。
-
-- 全新 VL 紫蓝渐变圆形 logo：侧边栏、登录页、favicon 与触摸图标统一换新，小尺寸裁切适配。
-- 三空间硬隔离定型：常规 `/regular`、午夜 `/midnight`、AV `/AV` 独立入口，旧 `/full` 全库混排取消；AV 看板只显示主映射媒体库。
-- Vidora 映射修复：一级主映射文件夹成员与详情恢复，墓碑作品不再计入文件夹计数；上游取流补 Emby UserId，播放流恢复。
-- 女优收藏卡等高：无作品展示时卡片高度与有作品时保持统一。
-- Vue 3 + TypeScript 管理台为默认前端，旧版单文件前端保留在 `/legacy`。
+- AV 收藏自动订阅、全新 VL 紫蓝渐变圆形 logo、三空间硬隔离定型（`/regular`、`/midnight`、`/AV`）与 Vue 3 + TypeScript 默认管理台。
 
 ## 第三方组件
 

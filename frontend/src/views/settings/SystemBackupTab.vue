@@ -814,7 +814,7 @@ onMounted(() => {
         </label>
         <label class="field">
           <span class="note">局域网挂载主机（主机:端口）</span>
-          <input v-model="netForm.mount_lan_host" class="input" placeholder="192.168.1.10:18097" />
+          <input v-model="netForm.mount_lan_host" class="input" placeholder="192.168.1.100:18097" />
         </label>
         <label class="field">
           <span class="note">Tailscale 挂载主机（主机:端口，可选）</span>
@@ -822,11 +822,11 @@ onMounted(() => {
         </label>
         <label class="field">
           <span class="note">HTTP 出站代理（Trakt / TMDB / 海报）</span>
-          <input v-model="netForm.http_proxy" class="input" placeholder="http://192.168.1.66:7899" />
+          <input v-model="netForm.http_proxy" class="input" placeholder="http://192.168.1.100:7890" />
         </label>
         <label class="field">
           <span class="note">HTTPS 出站代理</span>
-          <input v-model="netForm.https_proxy" class="input" placeholder="http://192.168.1.66:7899" />
+          <input v-model="netForm.https_proxy" class="input" placeholder="http://192.168.1.100:7890" />
         </label>
       </div>
 
@@ -886,7 +886,7 @@ onMounted(() => {
           </span>
         </label>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <span class="pill blue">v{{ store.dashboard?.version || '3.5.1' }}</span>
+          <span class="pill blue">v{{ store.dashboard?.version || '3.5.53' }}</span>
           <span class="pill green">Vue 3 + TypeScript + Vite</span>
         </div>
       </div>
