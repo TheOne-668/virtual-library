@@ -675,6 +675,120 @@ def _daily_full_window(now=None) -> bool:
     return local.hour == 2
 
 
+def _av_daily_sync_window(now=None) -> tuple[bool, str]:
+    """V3.5.64 AV 每日定时同步窗口（Asia/Shanghai 20:30–21:59）：
+    衔接飞牛 19:00 AI 归档 → 20:00 TTD STRM → 20:30 VL 记账；忙则退避 15 分钟在窗口内自动补跑。"""
+    try:
+        from zoneinfo import ZoneInfo
+        local = (now or datetime.now(timezone.utc)).astimezone(ZoneInfo("Asia/Shanghai"))
+    except Exception:
+        local = datetime.now()
+    in_win = (local.hour == 20 and local.minute >= 30) or (local.hour == 21)
+    return in_win, local.strftime("%Y-%m-%d")
+
+
+def _run_scheduled_av_daily_sync(now=None) -> dict | None:
+    """执行每日一次 AV 基本盘礼貌全量 + AVDB 订阅同步（有人播放自动让路退避）。"""
+    in_win, today_str = _av_daily_sync_window(now)
+    if not in_win:
+        return None
+    from .services.app_state import read_state as _read_state
+    with Session() as s:
+        st, _ = _read_state(s, "av_daily_sync_last_run")
+    if st.get("last_date") == today_str:
+        return None
+    last_try = float(st.get("last_attempt_ts") or 0.0)
+    if time.time() - last_try < 900:
+        return None
+
+    # 查找所有已启用 AV 基本盘源
+    with Session() as s:
+        from .models.schema import SourceLibrary
+        av_sources = []
+        for src in s.scalars(
+            select(Source).where(
+                Source.enabled.is_(True),
+                Source.kind == "emby",
+                Source.role == "owned_media",
+                Source.scan_enabled.is_(True),
+            )
+        ).all():
+            cfg = src.config_json or {}
+            has_av_lib = bool(
+                s.scalar(
+                    select(SourceLibrary.id).where(
+                        SourceLibrary.source_id == src.source_id,
+                        SourceLibrary.sync_domain == "av",
+                    ).limit(1)
+                )
+            )
+            if has_av_lib or str(getattr(src, "default_sync_domain", "") or "").lower() == "av":
+                av_sources.append((src.name, str(src.base_url or "").strip(), cfg))
+
+    if not av_sources:
+        return None
+
+    # 礼貌检测：若任一 AV 基本盘有人正在播放则推迟 15 分钟在 21:00 前补跑
+    for sname, base_url, cfg in av_sources:
+        try:
+            url = base_url or str(cfg.get("url") or "").strip()
+            api_key = str(cfg.get("api_key") or "").strip()
+            if url and api_key:
+                conn = EmbyConnector(base_url=url, api_key=api_key, user_id=str(cfg.get("user_id") or ""))
+                try:
+                    if conn.active_playback_count() > 0:
+                        with Session() as s:
+                            _merge_state(s, "av_daily_sync_last_run", {**st, "last_attempt_ts": time.time(), "status": "deferred_busy"})
+                            s.commit()
+                        logger.info("[av-daily-sync] %s 正在播放，顺延 15 分钟重试", sname)
+                        return {"status": "deferred_busy", "source": sname}
+                finally:
+                    conn.close()
+        except Exception:
+            pass
+
+    results = []
+    any_ok = False
+    for sname, _, _ in av_sources:
+        try:
+            res = sync_emby_source(source_name=sname, trigger="scheduled")
+            results.append({"source": sname, "ok": not (isinstance(res, dict) and res.get("error"))})
+            if isinstance(res, dict) and not res.get("error") and res.get("status") != "skipped":
+                any_ok = True
+        except Exception as exc:
+            logger.warning("[av-daily-sync] 同步 %s 异常: %s", sname, exc)
+            results.append({"source": sname, "ok": False, "error": str(exc)[:180]})
+
+    avdb_ok = False
+    try:
+        from .services.avdb_sync import sync_avdb_subscriptions
+        with Session() as s:
+            avdb_res = sync_avdb_subscriptions(s)
+            s.commit()
+            avdb_ok = bool(isinstance(avdb_res, dict) and avdb_res.get("ok"))
+    except Exception as exc:
+        logger.warning("[av-daily-sync] AVDB 订阅同步异常: %s", exc)
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    new_state = {
+        "last_attempt_ts": time.time(),
+        "last_attempt_at": now_iso,
+        "sources": results,
+        "avdb_ok": avdb_ok,
+        "status": "ok" if any_ok else "partial",
+    }
+    if any_ok:
+        new_state["last_date"] = today_str
+        new_state["last_success_at"] = now_iso
+        _bump_cache_epoch()
+    else:
+        new_state["last_date"] = st.get("last_date") or ""
+    with Session() as s:
+        _merge_state(s, "av_daily_sync_last_run", new_state)
+        s.commit()
+    return new_state
+
+
 def main() -> None:
     # v2.5.47：worker 此前无 logging 配置，logger.warning 靠 lastResort
     # 裸输出无时间/级别；统一格式与 app 一致，docker logs 可定位。
@@ -763,6 +877,12 @@ def main() -> None:
               if _ps_due and _daily_full_window(now):
                   sync_progress_all(trigger="monthly")
                   _bump_cache_epoch()
+          except Exception:
+              pass
+
+          # V3.5.64 AV 基本盘 + AVDB 订阅每日 20:30 礼貌定时全量同步（忙则延后，21:00+ 窗口内补跑）
+          try:
+              _run_scheduled_av_daily_sync(now)
           except Exception:
               pass
 
