@@ -116,6 +116,7 @@ _NON_CODE_PREFIXES = frozenset(
         "SAMPLE", "UNKNOWN", "RANDOM", "VIP", "AV", "BT", "STRM", "HTTP", "HTTPS",
         "XVID", "DIVX", "AC3", "DTS", "FLAC", "OPUS", "VP9", "AV1", "H264", "H265",
         "X264", "X265", "COM", "NET", "ORG", "TOP", "TV", "CC",
+        "TMDBID", "IMDBID", "TVDBID", "TMDB", "IMDB", "TVDB",
     }
 )
 
@@ -145,14 +146,26 @@ JP_NATIVE_PREFIXES = frozenset(
 _JP_NATIVE_STUDIO_HINTS = (
     "heyzo", "1pon", "一本道", "carib", "加勒比", "10musume", "天然むすめ",
     "tokyo-hot", "tokyohot", "pacopacomama", "sky high", "ラフォーレ",
-    "laforet", "kin8tengoku", "金8天国", "muramura", "加勒比",
+    "laforet", "kin8tengoku", "金8天国", "muramura", "カムカム", "comecome",
+    "heydouga", "カリビアン", "パコパコママ",
 )
+_JP_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+_JP_AMATEUR_TEXT_RE = re.compile(
+    r"(?:素人|初撮り|初撮影|シロウト|ナンパ|ラグジュ|街角素人|素人撮影|素人妻|素人娘)",
+    re.IGNORECASE,
+)
+_CN_PRIVATE_HINT_RE = re.compile(
+    r"(?:私拍|自拍|国产自拍|国产私拍|泄密|流出合集|反差婊|良家|偷拍|门事件|推特福利|福利合集)",
+    re.IGNORECASE,
+)
+# 日系原生无码特殊短号（如 カムカムぴゅっ！ COM-2）
+_COM_JP_CODE_RE = re.compile(r"(?:^|[^A-Z0-9.])COM[\-_](\d{1,4})(?=$|[^0-9])", re.IGNORECASE)
 
 # 国产传媒厂牌番号前缀与厂牌名特征
 _CN_STUDIO_PREFIXES = frozenset(
     {
         "MD", "MDX", "MSD", "MDS", "MCY", "MKY", "MDAG", "MDCM", "MHG", "MDWP",
-        "PMC", "PM", "PME", "PMX", "PMS", "PMFC", "PMD",
+        "PMC", "PM", "PME", "PMX", "PMS", "PMFC", "PMD", "PMV",
         "TM", "TMW", "TMG", "TMY", "TMBC", "TMQ",
         "XK", "XKG", "XKTC", "XKQP", "XKVP", "XKCY",
         "91CM", "91KCM", "91MS", "91YCM", "91BCM", "91TCM",
@@ -160,6 +173,7 @@ _CN_STUDIO_PREFIXES = frozenset(
         "LY", "MMZ", "PH", "RAS", "SA", "SATM", "SZL", "TZ", "WMOG", "YTV",
         "QQOG", "CZ", "IDG", "ID", "EMG", "BLX", "XJX", "DYX", "DA", "QY", "MGL",
         "RS", "SX", "WM", "WTB", "XHX", "XSJ", "YK", "YX", "ZJZ",
+        "NHAV", "MXJ", "MTVQ", "EDMOSAIC", "SWAG",
     }
 )
 _CN_STUDIO_HINTS = (
@@ -205,11 +219,38 @@ _HENTAI_STUDIOS = (
     "アンモライト", "ピンクパイナップル", "pink pineapple", "ルネピクチャーズ",
     "bunnywalker", "queen bee", "mary jane", "t-rex", "milky", "collaboration works",
     "nur", "chippai", "bootleg", "gold bear", "majin", "pashmina", "showten",
+    "king bee", "white bear", "black bear", "suzuki mirano", "lune pictures",
+    "mediabank", "selfish",
+    # V3.5.63 补全主流日文片假名/汉字里番厂牌，防止 Mary Jane(アムモ/メリー・ジェーン) 等滑入有码
+    "メリージェーン", "メリー・ジェーン", "アムモ", "バニーウォーカー", "ばにぃうぉ",
+    "クイーンビー", "キングビー", "ミルキー", "ティ・レックス", "ティーレックス",
+    "ルネ", "ブートレグ", "ゴールドベア", "ホワイトベア", "ブラックベア",
+    "ショーテン", "パシュミナ", "魔人", "あんてきぬす", "コラボワークス",
+    "ちっぱい", "せるふぃっしゅ", "すずきみら乃", "サバイブモア", "メディアバンク",
+)
+# 高置信度专属里番番号前缀（与日系真人 AV 厂牌前缀零冲突）
+_HENTAI_CODE_PREFIXES = frozenset({
+    "MJAD",    # Mary Jane Anime DVD
+    "AMCP",    # SurviveMORE The Motion Anime
+    "ACNDP",   # Anime DVD
+    "ACPDPR",  # PoRO / Anime DVD
+    "AICST",   # A1C / Anime
+    "SGCP",    # Anime DVD
+    "APCP",    # Apatite Anime
+    "ACRN",    # Lune / Anime
+    "QNBM",    # Queen Bee
+    "KNBM",    # King Bee
+    "TOCP",    # Anime DVD
+    "JDXA",    # Anime DVD
+})
+_HENTAI_CODE_RE = re.compile(
+    r"(?:^|[^A-Z0-9])(" + "|".join(sorted(_HENTAI_CODE_PREFIXES)) + r")[\-_]?(\d{2,5})(?:$|[^0-9])",
+    re.IGNORECASE,
 )
 
 # 版本后缀与中字/无码信号
 _CRACKED_TOKEN_RE = re.compile(r"(?:[\-_.\[\(\s](?:UC|U|UNCENSORED[\-_]?LEAK|CRACKED|无码破解|破解版?)(?:[\-_.\]\)\s]|$))", re.IGNORECASE)
-_LEAKED_TOKEN_RE = re.compile(r"(?:无码流出|流出版?|LEAKED)", re.IGNORECASE)
+_LEAKED_TOKEN_RE = re.compile(r"(?:无码流出|流出版|LEAKED)", re.IGNORECASE)
 _NATIVE_UNCENSORED_RE = re.compile(r"(?:原生无码|步兵|无码(?!破解|流出)|CARIB|1PON|HEYZO|PACO|10MUSUME|TOKYO[\-_]?HOT)", re.IGNORECASE)
 _VR_TOKEN_RE = re.compile(
     r"(?:^|[^A-Z0-9])(?:SIVR|KMVR|DSVR|VRKM|IPVR|SAVR|KSVR|WVR|VR[\-_]?\d{2,}|180°|360°|3DVR|SBS)(?:$|[^A-Z0-9])"
@@ -264,6 +305,11 @@ class AvIdentityResult:
     is_ai_generated: bool = False
     streamer_region: str = ""  # "" | "cn" | "kr" | "west"
     raw_code_aliases: tuple[str, ...] = ()
+    has_jp_kana: bool = False
+    has_cn_private_hint: bool = False
+    # V3.5.64 上游 AI/NFO 结构化显式标签契约：仅认「VL分类:{合法二级名}」定主类；主题/系列标签只保留展示
+    explicit_vl_category: str = ""
+    theme_tags: tuple[str, ...] = ()
 
 
 def normalize_av_code(prefix: str, num: str) -> tuple[str, tuple[str, ...]]:
@@ -566,6 +612,74 @@ def _parse_western_date(text: str) -> str:
     return f"{yr}-{mm}-{dd}"
 
 
+def _is_valid_jp_date_code(d6: str) -> bool:
+    """校验 6 位日系无码日期号（一本道/加勒比/10musume/pacopacomama：MMDDYY，兼容 YYMMDD）。"""
+    if len(d6) != 6 or not d6.isdigit():
+        return False
+    a, b, c = int(d6[0:2]), int(d6[2:4]), int(d6[4:6])
+    # 主流 MMDDYY（如 090126 / 062126 / 122713）
+    if 1 <= a <= 12 and 1 <= b <= 31 and 0 <= c <= 45:
+        return True
+    # 少量 YYMMDD（如 260517）
+    if 10 <= a <= 45 and 1 <= b <= 12 and 1 <= c <= 31:
+        return True
+    return False
+
+
+# V3.5.64 显式主分类标签白名单（严格只认「VL分类:{二级名}」前缀，裸标签绝不抢占主类）
+_EXPLICIT_VL_CAT_NORM_MAP: dict[str, str] = {
+    "有码": "日本有码",
+    "日本有码": "日本有码",
+    "无码流出": "无码流出",
+    "无码破解": "无码破解",
+    "原生无码": "原生无码",
+    "日系素人": "日系素人",
+    "fc2": "FC2",
+    "国产传媒": "国产传媒",
+    "成人短剧": "成人短剧",
+    "探花约拍": "探花约拍",
+    "网红博主": "网红博主",
+    "国产剧情": "国产剧情",
+    "私拍自拍": "私拍自拍",
+    "中文主播": "中文主播",
+    "韩国bj": "韩国 BJ",
+    "欧美主播": "欧美主播",
+    "欧美厂牌": "欧美厂牌",
+    "欧美素人": "欧美素人",
+    "2d里番": "2D 里番",
+    "3d动漫": "3D 动漫",
+    "r18综艺": "R18综艺",
+    "院线三级": "院线三级",
+    "av院线三级": "院线三级",
+    "其他精选": "其他精选",
+}
+_EXPLICIT_VL_CAT_PREFIX_RE = re.compile(r"^VL分类\s*[:：]\s*(.+?)\s*$", re.IGNORECASE)
+_THEME_OR_SERIES_TAG_RE = re.compile(r"^(?:主题|系列)\s*[:：]\s*(.+?)\s*$")
+
+
+def _extract_structured_av_tags(tags: Sequence[str] | None) -> tuple[str, tuple[str, ...]]:
+    """从 Emby Tags/Genres 中提取显式主分类（仅认 VL分类: 前缀）与受控主题/系列标签。"""
+    explicit_cat = ""
+    themes: list[str] = []
+    for raw in tags or ():
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        m_cat = _EXPLICIT_VL_CAT_PREFIX_RE.match(s)
+        if m_cat and not explicit_cat:
+            norm_k = re.sub(r"\s+", "", m_cat.group(1)).lower()
+            if norm_k in _EXPLICIT_VL_CAT_NORM_MAP:
+                explicit_cat = _EXPLICIT_VL_CAT_NORM_MAP[norm_k]
+            continue
+        m_th = _THEME_OR_SERIES_TAG_RE.match(s)
+        if m_th:
+            prefix = "系列" if s.startswith("系列") else "主题"
+            val = m_th.group(1).strip()
+            if val:
+                themes.append(f"{prefix}:{val}")
+    return explicit_cat, tuple(dict.fromkeys(themes))
+
+
 def parse_av_identity(
     raw_name: str,
     *,
@@ -580,6 +694,44 @@ def parse_av_identity(
     duration_seconds: int = 0,
 ) -> AvIdentityResult:
     """V3.5 分槽四轨 AV 身份解析入口（纯函数，无 IO）。"""
+    explicit_vl_cat, theme_tags = _extract_structured_av_tags(tags)
+    res = _parse_av_identity_core(
+        raw_name,
+        title=title,
+        original_title=original_title,
+        folder_name=folder_name,
+        library_name=library_name,
+        studio=studio,
+        tags=tags,
+        actresses=actresses,
+        emby_subtitle_langs=emby_subtitle_langs,
+        duration_seconds=duration_seconds,
+    )
+    if not explicit_vl_cat and not theme_tags:
+        return res
+    from dataclasses import replace as _dc_replace
+    new_conf = max(res.confidence, 0.95) if explicit_vl_cat else res.confidence
+    return _dc_replace(
+        res,
+        explicit_vl_category=explicit_vl_cat,
+        theme_tags=theme_tags,
+        confidence=new_conf,
+    )
+
+
+def _parse_av_identity_core(
+    raw_name: str,
+    *,
+    title: str = "",
+    original_title: str = "",
+    folder_name: str = "",
+    library_name: str = "",
+    studio: str = "",
+    tags: tuple[str, ...] = (),
+    actresses: tuple[str, ...] = (),
+    emby_subtitle_langs: tuple[str, ...] = (),
+    duration_seconds: int = 0,
+) -> AvIdentityResult:
     display = title or raw_name or ""
     stem = re.sub(r"\.(?:mp4|mkv|avi|wmv|mov|ts|flv|m4v|strm)$", "", str(raw_name or display), flags=re.IGNORECASE)
     norm_hash = compute_norm_title_hash(display or stem)
@@ -600,7 +752,8 @@ def parse_av_identity(
 
     # 轨 2（第 1 步优先拦截：明确里番/OVA/3D动漫，使用严格词边界避免误杀 Ellie Nova / Lana Sharapova！）
     is_hentai_studio = bool(studio_low and any(hs in studio_low for hs in _HENTAI_STUDIOS))
-    if is_hentai_studio or _EPISODIC_HINT_RE.search(f"{stem} {display} {path_blob}"):
+    hentai_code_m = _HENTAI_CODE_RE.search(stem) or _HENTAI_CODE_RE.search(original_title) or _HENTAI_CODE_RE.search(display)
+    if is_hentai_studio or hentai_code_m or _EPISODIC_HINT_RE.search(f"{stem} {display} {path_blob}"):
         ep_m = _EP_NUM_RE.search(display) or _EP_NUM_RE.search(stem)
         ep_num = None
         if ep_m:
@@ -611,9 +764,14 @@ def parse_av_identity(
         series_clean = _EP_NUM_RE.sub("", display)
         series_key = clean_title_for_hash(series_clean or folder_name or display)[:48]
         is_3d = bool(_ANIME_3D_RE.search(hint_blob))
+        if hentai_code_m:
+            h_code, h_aliases = normalize_av_code(hentai_code_m.group(1).upper(), hentai_code_m.group(2))
+        else:
+            h_code = f"EPISODIC:{series_key}" if series_key else ""
+            h_aliases = ()
         return AvIdentityResult(
             identity_track="episodic",
-            canonical_code=f"EPISODIC:{series_key}" if series_key else "",
+            canonical_code=h_code,
             censor_edition=edition,
             zh_sub_type=zh,
             part_number=part_no,
@@ -625,6 +783,7 @@ def parse_av_identity(
             is_vr=is_vr,
             is_3d_anime=is_3d,
             confidence=0.95,
+            raw_code_aliases=h_aliases,
         )
 
     # 轨 3（欧美商业厂牌：严禁跑日系番号正则；支持 2 位与 4 位年份！）
@@ -726,27 +885,65 @@ def parse_av_identity(
                 raw_code_aliases=(code, th_m.group(1).upper()),
             )
 
-    # 日系原生无码日期号（如 052626_01 天然むすめ / 一本道 / 加勒比）
+    # 日系原生无码日期号（如 052626_01 / 090126-001 一本道/加勒比/天然むすめ/Pacopacomama）
+    # V3.5.60：不强依赖 studio 非空——只要 6 位数字通过合法日期校验且无国产特征，直接识别为日系原生无码
     is_native_studio = bool(studio_low and any(h in studio_low for h in _JP_NATIVE_STUDIO_HINTS))
-    if is_native_studio or "无码" in library_name or "一本道" in hint_blob or "加勒比" in hint_blob or "天然" in studio_low:
-        dt_m = _JP_DATE_CODE_RE.search(stem) or _JP_DATE_CODE_RE.search(display)
-        if dt_m:
-            code = f"{dt_m.group(1)}-{dt_m.group(2)}"
+    has_jp_kana_text = bool(_JP_KANA_RE.search(f"{display} {original_title} {studio_clean}"))
+    has_cn_studio_hint = bool(
+        (studio_clean and any(h in studio_clean for h in _CN_STUDIO_HINTS))
+        or any(h in display for h in ("【麻豆】", "[麻豆]", "麻豆传媒", "麻豆傳媒", "长治传媒", "三只狼", "SA国际传媒", "蜜桃影像"))
+    )
+    dt_m = _JP_DATE_CODE_RE.search(stem) or _JP_DATE_CODE_RE.search(original_title) or _JP_DATE_CODE_RE.search(display)
+    if dt_m and not has_cn_studio_hint and (
+        is_native_studio
+        or "无码" in library_name
+        or "一本道" in hint_blob
+        or "加勒比" in hint_blob
+        or "天然" in studio_low
+        or _is_valid_jp_date_code(dt_m.group(1))
+    ):
+        code = f"{dt_m.group(1)}-{dt_m.group(2)}"
+        return AvIdentityResult(
+            identity_track="strict_code",
+            canonical_code=code,
+            censor_edition=CensorEdition.UNCENSORED_NATIVE,
+            zh_sub_type=zh,
+            part_number=part_no,
+            is_episodic=False,
+            episode_number=None,
+            studio_hint=studio_clean or "NATIVE",
+            creator_group="",
+            norm_title_hash=norm_hash,
+            is_vr=is_vr,
+            is_jp_native=True,
+            has_jp_kana=has_jp_kana_text,
+            confidence=0.95,
+            raw_code_aliases=(code, f"{dt_m.group(1)}_{dt_m.group(2)}"),
+        )
+
+    # 日系特殊短号（如 カムカムぴゅっ！ COM-2，避免因 _NON_CODE_PREFIXES 含 COM 被误杀进国产私拍）
+    if has_jp_kana_text or is_native_studio:
+        com_m = _COM_JP_CODE_RE.search(stem) or _COM_JP_CODE_RE.search(display)
+        if com_m:
+            code = f"COM-{com_m.group(1)}"
             return AvIdentityResult(
                 identity_track="strict_code",
                 canonical_code=code,
-                censor_edition=CensorEdition.UNCENSORED_NATIVE,
+                censor_edition=CensorEdition.UNCENSORED_NATIVE if is_native_studio else (
+                    edition if edition != CensorEdition.UNKNOWN else CensorEdition.UNCENSORED_NATIVE
+                ),
                 zh_sub_type=zh,
                 part_number=part_no,
                 is_episodic=False,
                 episode_number=None,
-                studio_hint=studio_clean or "NATIVE",
+                studio_hint=studio_clean or "COM",
                 creator_group="",
                 norm_title_hash=norm_hash,
                 is_vr=is_vr,
                 is_jp_native=True,
-                confidence=0.95,
-                raw_code_aliases=(code, f"{dt_m.group(1)}_{dt_m.group(2)}"),
+                has_jp_kana=has_jp_kana_text,
+                confidence=0.92,
+                raw_code_aliases=(code,),
             )
 
     # 标准番号 / 单字母+两位数字（T38-067）/ 紧凑无横杠番号（SSIS001, CZ0006）
@@ -780,7 +977,7 @@ def parse_av_identity(
         is_cn = (
             matched_pref in _CN_STUDIO_PREFIXES
             or any(h in studio_clean for h in _CN_STUDIO_HINTS)
-            or any(h in display for h in ("长治传媒", "三只狼", "SA国际传媒", "蜜桃影像", "麻豆传媒", "麻豆傳媒"))
+            or any(h in display for h in ("【麻豆】", "[麻豆]", "长治传媒", "三只狼", "SA国际传媒", "蜜桃影像", "麻豆传媒", "麻豆傳媒"))
         )
         is_jp_nat = (matched_pref in JP_NATIVE_PREFIXES) or is_native_studio
         is_jp_ama = (
@@ -818,27 +1015,64 @@ def parse_av_identity(
             raw_code_aliases=aliases,
         )
 
-    # 轨 4（无番号：主播直播 / 网红博主 / 探花约拍 / 国产私拍 / 碎片短视频）
+    # 轨 4（无番号：主播直播 / 网红博主 / 探花约拍 / 国产私拍 / 日系素人合集 / 碎片短视频）
     streamer_region = ""
     if _STREAMER_KR_RE.search(hint_blob) or (_HANGUL_RE.search(display) and ("bj" in hint_blob.lower() or "直播" in path_blob)):
         streamer_region = "kr"
     elif _STREAMER_WEST_RE.search(hint_blob):
         streamer_region = "west"
-    elif _STREAMER_CN_RE.search(hint_blob) or "主播" in library_name:
+    elif not has_jp_kana_text and (_STREAMER_CN_RE.search(hint_blob) or "主播" in library_name):
         streamer_region = "cn"
 
-    is_cn_inf = bool(_CN_INFLUENCER_RE.search(hint_blob))
-    is_tanhua = bool(_TANHUA_RE.search(hint_blob))
-    is_cn_by_studio = bool(studio_clean and any(h in studio_clean for h in _CN_STUDIO_HINTS))
-    is_jp_ama_studio = bool(studio_low and any(h in studio_low for h in _JP_AMATEUR_STUDIO_HINTS))
-
-    creator = extract_creator_group(
-        display,
-        folder_name=folder_name,
-        actresses=actresses,
-        duration_seconds=duration_seconds,
+    # V3.5.60 硬门禁：含日文假名的作品绝不触发国产网红/探花/国产传媒/国产私拍
+    is_cn_inf = (not has_jp_kana_text) and bool(_CN_INFLUENCER_RE.search(hint_blob))
+    is_tanhua = (not has_jp_kana_text) and bool(_TANHUA_RE.search(hint_blob))
+    is_cn_by_studio = (not has_jp_kana_text) and bool(studio_clean and any(h in studio_clean for h in _CN_STUDIO_HINTS))
+    is_jp_ama_studio = bool(
+        (studio_low and any(h in studio_low for h in _JP_AMATEUR_STUDIO_HINTS))
+        or (has_jp_kana_text and _JP_AMATEUR_TEXT_RE.search(f"{display} {original_title} {studio_clean}"))
     )
-    conf = 0.90 if is_short_drama else (0.85 if (streamer_region or is_cn_inf or is_tanhua or is_cn_by_studio or is_jp_ama_studio) else (0.78 if creator else 0.55))
+    has_cn_text = bool(re.search(r"[\u4e00-\u9fff]", f"{stem} {display} {folder_name}"))
+    has_cn_private = (not has_jp_kana_text) and bool(
+        _CN_PRIVATE_HINT_RE.search(f"{stem} {display} {path_blob}")
+        or "私拍" in library_name
+        or "自拍" in library_name
+        or ("国产" in library_name and not is_cn_by_studio)
+        or (0 < duration_seconds < 600 and has_cn_text and bool(str(folder_name or "").strip()))
+    )
+
+    creator = (
+        ""
+        if has_jp_kana_text
+        else extract_creator_group(
+            display,
+            folder_name=folder_name,
+            actresses=actresses,
+            duration_seconds=duration_seconds,
+        )
+    )
+    # V3.5.64 库名强信号兜底（三级/网红/探花/主播/短剧/国产剧情/R18综艺/其他精选）：补库后自动过审可见不卡 pending
+    lib_low = str(library_name or "").lower()
+    has_lib_strong_hint = any(
+        k in library_name for k in ("三级", "伦理", "网红", "探花", "主播", "短剧", "国产剧情", "其他精选", "综艺")
+    ) or ("r18综艺" in lib_low)
+    conf = (
+        0.90
+        if is_short_drama
+        else (
+            0.85
+            if (
+                streamer_region
+                or is_cn_inf
+                or is_tanhua
+                or is_cn_by_studio
+                or is_jp_ama_studio
+                or has_cn_private
+                or has_lib_strong_hint
+            )
+            else 0.55
+        )
+    )
     return AvIdentityResult(
         identity_track="uncoded_fingerprint",
         canonical_code="",
@@ -856,9 +1090,11 @@ def parse_av_identity(
         is_jp_amateur=is_jp_ama_studio,
         is_jp_native=is_native_studio,
         is_cn_influencer=is_cn_inf,
-        is_short_drama=is_short_drama,
+        is_short_drama=(not has_jp_kana_text) and is_short_drama,
         is_ai_generated=is_ai_generated,
         streamer_region=streamer_region,
+        has_jp_kana=has_jp_kana_text,
+        has_cn_private_hint=has_cn_private,
         confidence=conf,
     )
 

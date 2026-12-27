@@ -1,9 +1,25 @@
+# Virtual Library 本地 git 防分叉（v2.5.30）：只记源码，不记密钥与数据
 .env
-data/
+*.env
+backups/
+backup-*/
+backups-*/
+backend.bak*/
+dist-release/
+.pytest_cache/
 __pycache__/
 *.pyc
-.pytest_cache/
-*.bak*
-*.egg-info/
-backend/app/data/initial_snapshot.json.gz
-backend/app/static/fonts/
+*.bak
+*.bak-*
+data/
+secrets/
+cache/
+*.jsonl
+*.jsonl.enc
+
+# compose 内含真实密钥，不进 git（防分叉只记源码）
+docker-compose.yml
+docker-compose.yaml
+
+# 大字体二进制不进本地git（NAS源码库原文件保留）
+backend/app/static/fonts/NotoSansSC.ttf

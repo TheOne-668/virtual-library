@@ -29,6 +29,7 @@ from sqlalchemy import asc, desc, func, or_, select, text
 from ...connectors.emby import EmbyConnector
 from ...connectors.trakt import TraktConnector
 from ...core import config
+from ...domain.av.classifier import display_av_category
 from ...core.security import enforce_web_space_access, extract_emby_token, is_trusted_request, require_admin, require_api_auth
 from ...db.session import (
     COLLECTION_ASSIGNMENT_LABELS,
@@ -205,7 +206,12 @@ router = APIRouter(prefix="/api/v1")
 
 # 阶段3拆分：子路由模块（无前缀，原位置 include_router）+ 共享小工具。
 # 迁出名字在此回导，routes 命名空间与拆分前保持一致，外部 import 不受影响。
-from ._works_query import _alive_works_list, _filter_works_adult_mode  # noqa: F401
+from ._works_query import (  # noqa: F401
+    _alive_works_list,
+    _filter_works_adult_mode,
+    work_image_url,
+    work_provider_playable_info,
+)
 from .backup_routes import (  # noqa: F401
     _resolve_backup_path,
     download_backup,
@@ -226,6 +232,7 @@ from .persons_routes import (  # noqa: F401
     search_persons,
 )
 from .persons_routes import router as persons_router
+from .ai_routes import router as ai_router
 from .trakt_routes import (  # noqa: F401
     TraktConfigReq,
     TraktDevicePollReq,
@@ -1504,10 +1511,10 @@ def _dashboard_uncached(amode: str, request: Request):
             from ...domain.av.classifier import AV_CATEGORY_TREE
             from ...infra.av_store import count_av_categories, get_av_display_settings
             _av_hide = bool(get_av_display_settings(s).get("hide_censored_after_cracked"))
-            # v3.5.7：一次扫描算全部一级/二级计数（此前 54 次逐分类 query）
+            # v3.5.7 / v3.5.70：一次扫描算全部一级/二级计数（合集系列均计为 1 部）
             _all_names = [g for g, _ in AV_CATEGORY_TREE] + [k for _, kids in AV_CATEGORY_TREE for k in kids]
             _av_counts = count_av_categories(
-                s, _all_names, hide_censored_after_cracked=_av_hide, zh_sub_group="日系 AV")
+                s, _all_names, hide_censored_after_cracked=_av_hide, zh_sub_group="日系 AV", fold_series=True)
             top_categories = []
             for _grp_name, _sub_names in AV_CATEGORY_TREE:
                 _kids = []
@@ -1520,6 +1527,27 @@ def _dashboard_uncached(amode: str, request: Request):
                 top_categories.append({"name": _grp_name,
                                        "count": int(_av_counts.get(_grp_name) or 0),
                                        "children": _kids})
+            # v3.5.70 / v3.5.71 方案 A：AV 首页左侧徽标同步按合集计 1 部（PG 走 =ANY 数组绑定避免 1700 参数展开）
+            from ...models.schema import AvWorkMeta as _AvDashM
+            _av_m_rows = {
+                row[0]: (row[1] or [], str(row[2] or ""))
+                for row in s.execute(
+                    select(_AvDashM.work_id, _AvDashM.av_tags, _AvDashM.primary_av_category)
+                    .where(id_in(_AvDashM.work_id, [w.work_id for w in all_mode_works], s))
+                ).all()
+            } if all_mode_works else {}
+            _seen_av_ser: set[str] = set()
+            _folded_tot = 0
+            for _aw in all_mode_works:
+                _t_list, _p_cat = _av_m_rows.get(_aw.work_id, ([], ""))
+                _am_stub = type("_S", (), {"av_tags": _t_list, "primary_av_category": _p_cat})()
+                _sn_aw = _extract_av_series_name(_aw, _am_stub)
+                if _sn_aw:
+                    if _sn_aw in _seen_av_ser:
+                        continue
+                    _seen_av_ser.add(_sn_aw)
+                _folded_tot += 1
+            total_works = _folded_tot
         else:
             top_categories = [{"name": g, "count": int(top_map.get(g, 0)),
                                "children": _children_for(g)}
@@ -1661,6 +1689,21 @@ def _dashboard_uncached(amode: str, request: Request):
         except Exception:
             _avdb_pub_url = ""
             _avdb_status_payload = {}
+        try:
+            from ...infra.av_store import get_av_display_settings as _get_av_disp_dash
+            _av_disp_cfg = _get_av_disp_dash(s)
+        except Exception:
+            _av_disp_cfg = {
+                "hide_censored_after_cracked": False,
+                "poster_layout_mode": "smart",
+                "landscape_ratio": "16:9",
+                "category_overrides": {},
+            }
+        try:
+            from ...services.ai_assistant import get_gemini_public_status as _get_gemini_pub
+            _gemini_pub = _get_gemini_pub(s, include_config=False)
+        except Exception:
+            _gemini_pub = {"configured": False, "enabled": False, "ready": False, "model": ""}
         _mp_subs_total = len(_sub_rows) if _users.is_privileged() else 0
 
     return {
@@ -1668,6 +1711,8 @@ def _dashboard_uncached(amode: str, request: Request):
         "adult_mode": amode,
         "trusted_network": is_trusted_request(request),
         "tmdb_configured": tmdb_ok,
+        "gemini": _gemini_pub,
+        "av_display": _av_disp_cfg,
         "avdb_base_url": _avdb_pub_url if amode == "av" else "",
         "mp_subscriptions_total": int(_mp_subs_total),
         "avdb_status": _avdb_status_payload if _users.is_privileged() else {},
@@ -1764,12 +1809,204 @@ def _dashboard_uncached(amode: str, request: Request):
     }
 
 
+def _av_meta_matched_categories(am: Any) -> set[str]:
+    """返回单部 AV 作品命中的全部一级大类与二级子类名（供动态计数与统一筛选共用）。"""
+    from ...domain.av.classifier import AV_CATEGORY_ALIASES, AV_CATEGORY_TREE
+
+    if am is None:
+        return set()
+    raw_cats: set[str] = set()
+    pcat = str(getattr(am, "primary_av_category", "") or "").strip()
+    if pcat:
+        raw_cats.add(pcat)
+    for vc in (getattr(am, "version_categories", None) or []):
+        s_vc = str(vc or "").strip()
+        if s_vc:
+            raw_cats.add(s_vc)
+    matched: set[str] = set()
+    for grp_name, sub_names in AV_CATEGORY_TREE:
+        grp_hit = False
+        for sn in sub_names:
+            if sn == "中文字幕" and grp_name == "日系 AV":
+                continue
+            aliases = set(AV_CATEGORY_ALIASES.get(sn, (sn,)))
+            if raw_cats & aliases:
+                matched.add(sn)
+                grp_hit = True
+        if grp_hit:
+            matched.add(grp_name)
+    if bool(getattr(am, "has_zh_sub", False)) and "日系 AV" in matched:
+        matched.add("中文字幕")
+    return matched
+
+
+def _count_work_categories(session, works: List[Work], adult_mode: str) -> Dict[str, int]:
+    """V3.5.60 统一统计三空间（常规/午夜/AV）当前集合的一级大类与二级子类作品数。"""
+    from ...domain.av.classifier import AV_CATEGORY_TREE
+
+    counts: Dict[str, int] = {}
+    if not works:
+        return counts
+    amode = (adult_mode or "exclude").strip().lower()
+    if amode == "av":
+        from ...models.schema import AvWorkMeta
+
+        for grp_name, sub_names in AV_CATEGORY_TREE:
+            counts[grp_name] = 0
+            for sn in sub_names:
+                counts[sn] = 0
+        wids = [w.work_id for w in works]
+        am_map = {
+            r.work_id: r
+            for r in session.scalars(select(AvWorkMeta).where(AvWorkMeta.work_id.in_(wids))).all()
+        }
+        for w in works:
+            for k in _av_meta_matched_categories(am_map.get(w.work_id)):
+                counts[k] = counts.get(k, 0) + 1
+        return counts
+
+    if amode == "only":
+        counts["午夜剧场"] = len(works)
+        counts["movie"] = 0
+        counts["tv"] = 0
+        for rg in ("大陆", "港台", "欧美", "日本", "韩国", "东南亚", "其他"):
+            counts[rg] = 0
+        for w in works:
+            if w.media_type == "movie":
+                counts["movie"] += 1
+            elif w.media_type == "tv":
+                counts["tv"] += 1
+            mreg = midnight_subcategory(
+                w.origin_country or [],
+                w.original_title or "",
+                str((w.meta_json or {}).get("official_rating") or ""),
+                work=w,
+            )
+            counts[mreg] = counts.get(mreg, 0) + 1
+        return counts
+
+    # 常规 / 全库：同时统计一级大类（含英文 sub_group 别名）与精确二级子类
+    _top_to_sg = {
+        "电影": "movie", "电视剧": "tv", "动漫": "anime",
+        "综艺": "variety", "纪录片": "doc", "儿童片": "kids", "演唱会": "concert",
+    }
+    for tg, sg in _top_to_sg.items():
+        counts[tg] = 0
+        counts[sg] = 0
+    for w in works:
+        pc = str(w.primary_category or "").strip()
+        if pc:
+            counts[pc] = counts.get(pc, 0) + 1
+        tg = category_top_group(pc, w.media_type)
+        if tg:
+            counts[tg] = counts.get(tg, 0) + 1
+            if tg in _top_to_sg:
+                counts[_top_to_sg[tg]] = counts.get(_top_to_sg[tg], 0) + 1
+    return counts
+
+
+def _work_matches_cat_filter(
+    w: Work,
+    cat_want: str,
+    adult_mode: str,
+    av_meta_map: Optional[Dict[uuid.UUID, Any]] = None,
+) -> bool:
+    """V3.5.60 三空间统一类别筛选（支持一级大类、精细二级子类与午夜形态/地区）。"""
+    want = str(cat_want or "").strip()
+    if not want:
+        return True
+    amode = (adult_mode or "exclude").strip().lower()
+    if amode == "av":
+        am = (av_meta_map or {}).get(w.work_id)
+        return want in _av_meta_matched_categories(am)
+    if amode == "only":
+        if want == "午夜剧场":
+            return True
+        if want in ("movie", "电影"):
+            return w.media_type == "movie"
+        if want in ("tv", "电视剧"):
+            return w.media_type == "tv"
+        mreg = midnight_subcategory(
+            w.origin_country or [],
+            w.original_title or "",
+            str((w.meta_json or {}).get("official_rating") or ""),
+            work=w,
+        )
+        return mreg == want
+    _sg_to_top = {
+        "movie": "电影", "tv": "电视剧", "anime": "动漫",
+        "variety": "综艺", "doc": "纪录片", "kids": "儿童片", "concert": "演唱会",
+    }
+    norm = _sg_to_top.get(want, want)
+    if norm in TOP_GROUP_TO_CATEGORIES:
+        return (w.primary_category or "") in TOP_GROUP_TO_CATEGORIES[norm]
+    if norm in ("电影", "电视剧", "动漫", "综艺", "纪录片", "儿童片", "演唱会"):
+        return category_top_group(w.primary_category or "", w.media_type) == norm
+    return (w.primary_category or "") == norm
+
+
+# V3.5.67 非标准番号 AV 二级类（不进入 AV 首页默认列表与顶部推荐大海报，保留在各自侧栏与分区 Tab；国产传媒保留在 AV 首页）
+_AV_NON_STANDARD_CATS = frozenset({
+    "成人短剧", "探花约拍", "网红博主", "国产剧情", "私拍自拍",
+    "中文主播", "韩国 BJ", "欧美主播",
+    "其他精选",
+})
+_AV_SERIES_IGNORE = frozenset({
+    "", "散片", "未归组", "未知", "默认", "合集", "待归档",
+    "03-国内成人", "04-三级写真", "05-主播精选", "06-探花精选", "07-韩国主播",
+    "成人短剧", "网红博主", "国产剧情", "私拍自拍", "其他精选",
+})
+
+
+def _extract_av_series_name(w: Work, am: Optional[Any] = None) -> str:
+    """从作品 meta_json.raw_tags 或 AvWorkMeta.av_tags 提取有效 AV 系列名（系列:{名}）。
+    v3.5.71 门禁：仅对 9 个非番号分类（_AV_NON_STANDARD_CATS）启用系列折叠；
+    日系 AV / 欧美成人 / 国产传媒 / 里番动漫 / VR / 院线三级等正规出版物绝不折叠为合集。"""
+    meta = w.meta_json if isinstance(w.meta_json, dict) else {}
+    raw_tags = list(meta.get("raw_tags") or [])
+    pcat = ""
+    if am is not None:
+        raw_tags.extend(list(getattr(am, "av_tags", None) or []))
+        pcat = str(getattr(am, "primary_av_category", "") or "").strip()
+    if not pcat:
+        for t in raw_tags:
+            ts = str(t or "").strip()
+            if ts.startswith("VL分类:"):
+                pcat = ts.split("VL分类:", 1)[1].strip()
+                break
+    if pcat not in _AV_NON_STANDARD_CATS:
+        return ""
+    for t in raw_tags:
+        s = str(t or "").strip()
+        if s.startswith("系列:"):
+            nm = s.split("系列:", 1)[1].strip()
+            if nm and nm not in _AV_SERIES_IGNORE and len(nm) <= 24:
+                return nm
+    return ""
+
+
+def _av_episode_sort_key(w: Work) -> tuple:
+    """AV 系列内按自然集号/标题顺序排序（第01部/01/p2 等自然递增）。"""
+    import re as _re_ep
+    title = str(w.canonical_title or w.sort_title or "")
+    m = _re_ep.search(r"(?:第\s*0*(\d+)\s*[集部话期]|[-_\s]0*(\d+)(?:\s|$)|[pP]0*(\d+)(?:\s|$))", title)
+    ep_num = 999999
+    if m:
+        for g in m.groups():
+            if g is not None:
+                ep_num = int(g)
+                break
+    parts = [int(p) if p.isdigit() else p.lower() for p in _re_ep.split(r"(\d+)", title)]
+    return (ep_num, parts, str(w.work_id))
+
+
 @router.get("/works", dependencies=[Depends(require_api_auth)])
 def list_works(
     q: str = Query(default=""),
     media_type: str = Query(default=""),
     category: str = Query(default=""),
     sub_group: str = Query(default=""),
+    cat_filter: str = Query(default=""),
     region: str = Query(default=""),
     decade: str = Query(default=""),
     year: Optional[int] = Query(default=None),
@@ -1793,6 +2030,8 @@ def list_works(
     person_name: str = Query(default=""),
     stale_only: bool = Query(default=False),
     hide_adult: bool = Query(default=False),
+    standard_av_only: bool = Query(default=False),
+    group_series: bool = Query(default=False),
     sort_by: str = Query(default="recent"),
     sort_order: str = Query(default="desc"),
     page: int = Query(default=1, ge=1),
@@ -1802,6 +2041,7 @@ def list_works(
     只失效 works: 键）；搜索/随机排序现算。缓存键含全部筛选参数，
     用户维度由响应缓存前缀隔离。"""
     _kw = dict(q=q, media_type=media_type, category=category, sub_group=sub_group,
+               cat_filter=cat_filter,
                region=region, decade=decade, year=year, midnight_tier=midnight_tier,
                midnight_region=midnight_region, only_4k=only_4k,
                only_zh_sub=only_zh_sub,
@@ -1812,7 +2052,9 @@ def list_works(
                min_personal_rating=min_personal_rating, min_rewatch=min_rewatch,
                favorite_only=favorite_only, played_filter=played_filter,
                collection_id=collection_id, person_name=person_name,
-               stale_only=stale_only, hide_adult=hide_adult, sort_by=sort_by,
+               stale_only=stale_only, hide_adult=hide_adult,
+               standard_av_only=standard_av_only, group_series=group_series,
+               sort_by=sort_by,
                sort_order=sort_order, page=page, page_size=page_size)
     if q.strip() or sort_by == "random":
         return _list_works_uncached(**_kw)
@@ -1825,6 +2067,7 @@ def _list_works_uncached(
     media_type: str = Query(default=""),
     category: str = Query(default=""),
     sub_group: str = Query(default=""),
+    cat_filter: str = Query(default=""),
     region: str = Query(default=""),
     decade: str = Query(default=""),
     year: Optional[int] = Query(default=None),
@@ -1848,6 +2091,8 @@ def _list_works_uncached(
     person_name: str = Query(default=""),
     stale_only: bool = Query(default=False),
     hide_adult: bool = Query(default=False),
+    standard_av_only: bool = Query(default=False),
+    group_series: bool = Query(default=False),
     sort_by: str = Query(default="recent"),
     sort_order: str = Query(default="desc"),
     page: int = Query(default=1, ge=1),
@@ -2177,22 +2422,34 @@ def _list_works_uncached(
         def _in_sub_group(w, sg_key):
             if w.primary_category in _SUB_GROUP_MAP.get(sg_key, set()):
                 return True
-            # 百看不厌全库/午夜档：午夜作品 primary_category 恒为午夜剧场，
-            # 形态筛选按 media_type 归电影/剧集，否则点「电影」午夜全消失
-            return (
-                category == "百看不厌"
-                and w.primary_category == "午夜剧场"
-                and ((sg_key == "movie" and w.media_type == "movie")
-                     or (sg_key == "tv" and w.media_type == "tv"))
-            )
+            # V3.5.60 午夜空间/百看不厌全放开：午夜作品 primary_category 恒为午夜剧场，
+            # 选电影/电视剧按 media_type 精确匹配，不再仅限百看不厌。
+            if w.primary_category == "午夜剧场" or getattr(w, "classification_state", "") == "midnight":
+                return (
+                    (sg_key == "movie" and w.media_type == "movie")
+                    or (sg_key == "tv" and w.media_type == "tv")
+                )
+            return False
         _sg_rows = all_rows
         if sub_group in _SUB_GROUP_MAP:
             _sg_rows = [w for w in all_rows if _in_sub_group(w, sub_group)]
+        _cat_av_meta: Dict[uuid.UUID, Any] = {}
+        if cat_filter.strip() and adult_mode == "av" and _sg_rows:
+            from ...models.schema import AvWorkMeta as _AvM_cf
+            _cat_av_meta = {
+                r.work_id: r
+                for r in s.scalars(select(_AvM_cf).where(_AvM_cf.work_id.in_([w.work_id for w in _sg_rows]))).all()
+            }
+        _cf_rows = (
+            [w for w in _sg_rows if _work_matches_cat_filter(w, cat_filter, adult_mode, _cat_av_meta)]
+            if cat_filter.strip()
+            else _sg_rows
+        )
         # v2.5.63：facets 单遍计数（旧实现 7 状态+多分组各扫全量约 15 遍）
-        status_counts = {"all": len(_sg_rows), "fav": 0, "played": 0,
+        status_counts = {"all": len(_cf_rows), "fav": 0, "played": 0,
                          "unplayed": 0, "watching": 0, "unrated_played": 0,
                          "no_source": 0, "stale": 0}
-        for w in _sg_rows:
+        for w in _cf_rows:
             if is_loved_favorite(w):
                 status_counts["fav"] += 1
             if w.is_played:
@@ -2213,7 +2470,8 @@ def _list_works_uncached(
             for k in sub_group_counts:
                 if _in_sub_group(w, k):
                     sub_group_counts[k] += 1
-        all_rows = [w for w in _sg_rows if all(_status_match(w, _k) for _k in _active_status)]
+        category_counts = _count_work_categories(s, _st_rows, adult_mode)
+        all_rows = [w for w in _cf_rows if all(_status_match(w, _k) for _k in _active_status)]
 
         is_asc = str(sort_order or "").lower() == "asc"
         use_pin = bool(category)
@@ -2249,14 +2507,66 @@ def _list_works_uncached(
         elif sp_rule_active is None:
             all_rows.sort(key=lambda w: (_pin_k(w), _dt_k(_added_dt(w), is_asc), _dt_k(w.created_at, is_asc)))
 
+        # V3.5.67 / v3.5.71：PG 走 id_in (=ANY) 替代千级 IN 绑定参数，避免计划器耗时
+        _pre_av_meta_map: Dict[uuid.UUID, Any] = {}
+        if adult_mode == "av" and (standard_av_only or group_series) and all_rows:
+            from ...models.schema import AvWorkMeta as _AvM_flt
+            _all_av_ids = [w.work_id for w in all_rows]
+            for _am_f in s.scalars(select(_AvM_flt).where(id_in(_AvM_flt.work_id, _all_av_ids, s))).all():
+                _pre_av_meta_map[_am_f.work_id] = _am_f
+            if standard_av_only:
+                def _is_std_av(w_obj: Work) -> bool:
+                    am_f = _pre_av_meta_map.get(w_obj.work_id)
+                    if am_f is None:
+                        return True
+                    cat_d = display_av_category(am_f.primary_av_category or "")
+                    return cat_d not in _AV_NON_STANDARD_CATS
+                all_rows = [w for w in all_rows if _is_std_av(w)]
+
+        # V3.5.67 方案 C：同系列折叠为剧集卡（成员 >= 2 折叠，按折叠后精确分页零残行）
+        series_group_info: Dict[uuid.UUID, Dict[str, Any]] = {}
+        if adult_mode == "av" and group_series and all_rows:
+            _ser_buckets: Dict[str, List[Work]] = {}
+            _row_ser_key: Dict[uuid.UUID, str] = {}
+            for w_obj in all_rows:
+                sn = _extract_av_series_name(w_obj, _pre_av_meta_map.get(w_obj.work_id))
+                if sn:
+                    _row_ser_key[w_obj.work_id] = sn
+                    _ser_buckets.setdefault(sn, []).append(w_obj)
+            folded_rows: List[Work] = []
+            seen_ser: set[str] = set()
+            for w_obj in all_rows:
+                sn = _row_ser_key.get(w_obj.work_id, "")
+                if sn and len(_ser_buckets.get(sn, [])) >= 2:
+                    if sn in seen_ser:
+                        continue
+                    seen_ser.add(sn)
+                    members = _ser_buckets[sn]
+                    ordered_m = sorted(members, key=_av_episode_sort_key)
+                    rep = w_obj
+                    series_group_info[rep.work_id] = {
+                        "name": sn,
+                        "count": len(members),
+                        "played_count": sum(1 for m in members if m.is_played),
+                        "work_ids": [str(m.work_id) for m in ordered_m],
+                    }
+                    folded_rows.append(rep)
+                else:
+                    folded_rows.append(w_obj)
+            all_rows = folded_rows
+
         total = len(all_rows)
         rows = all_rows[(page - 1) * page_size : page * page_size]
         av_meta_map: Dict[uuid.UUID, Any] = {}
         av_row_ids = [w.work_id for w in rows if getattr(w, "classification_state", "") == "av" or w.primary_category == "AV"]
         if av_row_ids:
-            from ...models.schema import AvWorkMeta
-            for am in s.scalars(select(AvWorkMeta).where(AvWorkMeta.work_id.in_(av_row_ids))).all():
-                av_meta_map[am.work_id] = am
+            if _pre_av_meta_map:
+                av_meta_map = {wid: _pre_av_meta_map[wid] for wid in av_row_ids if wid in _pre_av_meta_map}
+            missing_am_ids = [wid for wid in av_row_ids if wid not in av_meta_map]
+            if missing_am_ids:
+                from ...models.schema import AvWorkMeta
+                for am in s.scalars(select(AvWorkMeta).where(AvWorkMeta.work_id.in_(missing_am_ids))).all():
+                    av_meta_map[am.work_id] = am
         # 批量加载当前页订阅态（#2：海报卡片刷新后也能回显已订阅绿勾并支持点击取消）
         row_wids = [w.work_id for w in rows]
         mp_sub_wids: set = set()
@@ -2295,8 +2605,8 @@ def _list_works_uncached(
                 {
                     "canonical_code": am.canonical_code or "",
                     "identity_track": am.identity_track or "strict_code",
-                    "primary_av_category": am.primary_av_category or "有码",
-                    "version_categories": list(am.version_categories or []),
+                    "primary_av_category": display_av_category(am.primary_av_category or "日本有码"),
+                    "version_categories": [display_av_category(c) for c in (am.version_categories or [])],
                     "av_tags": list(am.av_tags or []),
                     "has_zh_sub": bool(am.has_zh_sub),
                     "is_playable": bool(am.is_playable),
@@ -2330,9 +2640,14 @@ def _list_works_uncached(
                     "is_subscribed": _is_sub_row,
                     "asset_status": w.asset_status,
                     "in_library": w.asset_status == "owned",
+                    "provider_playable": bool(work_provider_playable_info(w)[0]),
+                    "provider_line_count": int(work_provider_playable_info(w)[1]),
+                    "provider_sources": list(work_provider_playable_info(w)[2]),
                     "source_label": work_source_label(w),
                     "provider_availability": str(meta.get("provider_availability") or ""),
-                    "provider_line_count": int(meta.get("provider_line_count") or 0),
+                    "provider_line_count": int(work_provider_playable_info(w)[1]),
+                    "provider_playable": bool(work_provider_playable_info(w)[0]),
+                    "provider_sources": list(work_provider_playable_info(w)[2]),
                     "provider_best_quality": str(meta.get("provider_best_quality") or ""),
                     "best_quality": w.best_quality or str(meta.get("provider_best_quality") or ""),
                     "top_group": category_top_group(w.primary_category or "", w.media_type),
@@ -2355,9 +2670,21 @@ def _list_works_uncached(
                     "backdrop_url": f"{_img_pref}/emby/Items/{w.work_id.hex}/Images/Backdrop?raw=1",
                     "watch": wq_all.get(w.work_id),
                     "av_meta": av_payload,
+                    "av_series_name": (series_group_info.get(w.work_id) or {}).get("name") or _extract_av_series_name(w, am),
+                    "av_series_count": int((series_group_info.get(w.work_id) or {}).get("count") or 0),
+                    "av_series_played": int((series_group_info.get(w.work_id) or {}).get("played_count") or 0),
+                    "av_series_work_ids": list((series_group_info.get(w.work_id) or {}).get("work_ids") or []),
                 }
             )
-    return {"items": items, "total": int(total), "page": page, "page_size": page_size, "sub_group_counts": sub_group_counts, "status_counts": status_counts}
+    return {
+        "items": items,
+        "total": int(total),
+        "page": page,
+        "page_size": page_size,
+        "sub_group_counts": sub_group_counts,
+        "category_counts": category_counts,
+        "status_counts": status_counts,
+    }
 
 
 @router.get("/works/{work_id}", dependencies=[Depends(require_api_auth)])
@@ -2478,8 +2805,8 @@ def get_work(work_id: str):
             {
                 "canonical_code": am.canonical_code or "",
                 "identity_track": am.identity_track or "strict_code",
-                "primary_av_category": am.primary_av_category or "有码",
-                "version_categories": list(am.version_categories or []),
+                "primary_av_category": display_av_category(am.primary_av_category or "日本有码"),
+                "version_categories": [display_av_category(c) for c in (am.version_categories or [])],
                 "av_tags": list(am.av_tags or []),
                 "has_zh_sub": bool(am.has_zh_sub),
                 "is_playable": bool(am.is_playable),
@@ -2493,18 +2820,64 @@ def get_work(work_id: str):
             else None
         )
         _avdb_base_url = ""
+        _av_series_payload = None
         if _is_av_w:
             try:
                 from ...services.avdb_sync import get_avdb_public_config as _get_avdb_pub_w
                 _avdb_base_url = str((_get_avdb_pub_w(s) or {}).get("base_url") or "")
             except Exception:
                 _avdb_base_url = ""
+            # V3.5.68 方案 C：同系列作品（>=2部）以选集形态随详情一并返回（补全批量加载 AvWorkMeta 防止漏匹配）
+            _ser_name = _extract_av_series_name(w, am)
+            if _ser_name:
+                _alive_det, _, _ = get_alive_works_snapshot()
+                _av_alive_det = [
+                    mw for mw in _alive_det
+                    if (getattr(mw, "classification_state", "") == "av" or mw.primary_category == "AV")
+                ]
+                _all_ser_am = {
+                    x.work_id: x
+                    for x in s.scalars(select(AvWorkMeta).where(AvWorkMeta.work_id.in_([m.work_id for m in _av_alive_det]))).all()
+                } if _av_alive_det else {}
+                _ser_members = [
+                    mw for mw in _av_alive_det
+                    if _extract_av_series_name(mw, _all_ser_am.get(mw.work_id)) == _ser_name
+                ]
+                if len(_ser_members) >= 2:
+                    _ser_members = _users.personalize_works(s, _ser_members)
+                    _ser_members.sort(key=_av_episode_sort_key)
+                    _ser_am_map = _all_ser_am
+                    _ser_eps = []
+                    for _eidx, _mw in enumerate(_ser_members, 1):
+                        _mmeta = _mw.meta_json if isinstance(_mw.meta_json, dict) else {}
+                        _mrt = int(_mmeta.get("runtime_ticks") or 0)
+                        _mpos = int(_mw.playback_position_ticks or 0)
+                        _mpct = round(min(99.0, _mpos * 100.0 / _mrt), 1) if (_mrt > 0 and _mpos > 0 and not _mw.is_played) else (100.0 if _mw.is_played else 0.0)
+                        _mam = _ser_am_map.get(_mw.work_id)
+                        _ser_eps.append({
+                            "work_id": str(_mw.work_id),
+                            "episode_num": _eidx,
+                            "title": _mw.canonical_title,
+                            "poster_url": f"/AV/emby/Items/{_mw.work_id.hex}/Images/Primary?raw=1",
+                            "is_played": bool(_mw.is_played),
+                            "is_favorite": bool(_mw.is_favorite),
+                            "progress_pct": _mpct,
+                            "duration_seconds": int(getattr(_mam, "duration_seconds", 0) or 0),
+                            "is_current": _mw.work_id == w.work_id,
+                        })
+                    _av_series_payload = {
+                        "name": _ser_name,
+                        "total": len(_ser_eps),
+                        "played_count": sum(1 for x in _ser_eps if x["is_played"]),
+                        "episodes": _ser_eps,
+                    }
         _det_img_pref = "/AV" if _is_av_w else ("/midnight" if w.primary_category == "午夜剧场" else "/regular")
     return {
         "work_id": str(w.work_id),
         "emby_id": w.work_id.hex,
         "classification_state": getattr(w, "classification_state", "normal") or "normal",
         "av_meta": av_payload,
+        "av_series": _av_series_payload,
         "media_type": w.media_type,
         "title": w.canonical_title,
         "original_title": w.original_title,
@@ -2535,6 +2908,9 @@ _curated_erotic_wids_route(s),
         "in_library": w.asset_status == "owned",
         "source_label": work_source_label(w),
         "provider_availability": str((w.meta_json or {}).get("provider_availability") or "") if isinstance(w.meta_json, dict) else "",
+        "provider_playable": bool(work_provider_playable_info(w)[0]),
+        "provider_line_count": int(work_provider_playable_info(w)[1]),
+        "provider_sources": list(work_provider_playable_info(w)[2]),
         "best_quality": w.best_quality,
         "is_favorite": w.is_favorite, "favorite_intent": favorite_intent_of(w),
         "is_played": w.is_played,
@@ -2723,7 +3099,7 @@ def _list_smart_playlists_uncached(amode: str):
                 "is_midnight": is_mid,
                 "samples": [w.canonical_title for w in matched[:4]],
                 "member_titles": [w.canonical_title for w in matched],
-                "covers": [f"/emby/Items/{w.work_id.hex}/Images/Primary?raw=1" for w in matched[:4]],
+                "covers": [work_image_url(w) for w in matched[:4]],
                 "created_at": sp.get("created_at"),
             })
         return out
@@ -2769,7 +3145,7 @@ def _list_smart_templates_uncached(amode: str):
                 "rule": rule,
                 "count": len(matched),
                 "samples": [w.canonical_title for w in matched[:4]],
-                "covers": [f"/emby/Items/{w.work_id.hex}/Images/Primary?raw=1" for w in matched[:4]],
+                "covers": [work_image_url(w) for w in matched[:4]],
                 "enabled": (tpl["template_key"] in enabled_keys) or (tpl["name"] in enabled_names),
             })
         return out
@@ -2796,7 +3172,7 @@ def preview_smart_playlist(body: SmartPlaylistPreviewReq):
                     "year": w.year,
                     "rating": w.rating,
                     "personal_rating": w.personal_rating,
-                    "poster_url": f"/emby/Items/{w.work_id.hex}/Images/Primary?raw=1",
+                    "poster_url": work_image_url(w),
                 }
                 for w in matched[:6]
             ],
@@ -3082,12 +3458,23 @@ def ratings_works(
         elif tier == "1_5":
             rows = [w for w in rows if 1 <= int(w.personal_rating or 0) <= 5]
 
-    if category.strip():
-        cat_want = category.strip()
-        rows = [w for w in rows if category_top_group(w.primary_category or "", w.media_type) == cat_want]
     if q.strip():
         ql = q.strip().lower()
         rows = [w for w in rows if ql in (w.canonical_title or "").lower() or ql in (w.original_title or "").lower()]
+
+    # V3.5.60 评分中心统一分组类别动态计数（不含自身 category 筛选）与三空间一级/二级精准筛选
+    with Session() as _sc:
+        category_counts = _count_work_categories(_sc, rows, adult_mode)
+        _r_av_map: Dict[uuid.UUID, Any] = {}
+        if category.strip() and adult_mode == "av" and rows:
+            from ...models.schema import AvWorkMeta as _AvM_rt
+            _r_av_map = {
+                r.work_id: r
+                for r in _sc.scalars(select(_AvM_rt).where(_AvM_rt.work_id.in_([w.work_id for w in rows]))).all()
+            }
+    if category.strip():
+        cat_want = category.strip()
+        rows = [w for w in rows if _work_matches_cat_filter(w, cat_want, adult_mode, _r_av_map)]
 
     if sort_by == "recent_played" or (mode == "unrated" and sort_by == "my_rating"):
         rows.sort(key=lambda w: (w.last_played_at or w.last_seen_at or datetime.min.replace(tzinfo=timezone.utc)), reverse=True)
@@ -3106,21 +3493,37 @@ def ratings_works(
 
     total = len(rows)
     page_rows = rows[(page - 1) * page_size : page * page_size]
+    _rt_av_meta: Dict[uuid.UUID, Any] = {}
     with Session() as s:
         _wq = compute_watch_queue(s, [w.work_id for w in page_rows], adult_mode="all")
+        if adult_mode == "av" and page_rows:
+            from ...models.schema import AvWorkMeta as _AvM_rt_pg
+            for _am in s.scalars(select(_AvM_rt_pg).where(_AvM_rt_pg.work_id.in_([w.work_id for w in page_rows]))).all():
+                _rt_av_meta[_am.work_id] = _am
     items = []
     for w in page_rows:
         pr = int(w.personal_rating or 0)
         pub = float(w.rating) if w.rating else None
         diff = round(pr - pub, 1) if (pr > 0 and pub is not None) else None
+        _am = _rt_av_meta.get(w.work_id)
         items.append({
             "work_id": str(w.work_id),
             "title": w.canonical_title,
             "original_title": w.original_title,
             "year": w.year,
             "media_type": w.media_type,
-            "category": w.primary_category,
-            "top_group": category_top_group(w.primary_category or "", w.media_type),
+            "category": (display_av_category(_am.primary_av_category) if _am is not None else w.primary_category),
+            "top_group": (display_av_category(_am.primary_av_category) if _am is not None else category_top_group(w.primary_category or "", w.media_type)),
+            "av_meta": (
+                {
+                    "canonical_code": _am.canonical_code or "",
+                    "primary_av_category": display_av_category(_am.primary_av_category or "日本有码"),
+                    "has_zh_sub": bool(_am.has_zh_sub),
+                    "studio": _am.studio or "",
+                }
+                if _am is not None
+                else None
+            ),
             "rating": pub,
             "personal_rating": pr if pr > 0 else None,
             "diff": diff,
@@ -3129,12 +3532,12 @@ def ratings_works(
             "rewatch_count": int(w.rewatch_count or 0),
             "personal_note": w.personal_note or "",
             "last_played_at": w.last_played_at.isoformat() if w.last_played_at else None,
-            "poster_url": f"/emby/Items/{w.work_id.hex}/Images/Primary?raw=1",
+            "poster_url": work_image_url(w),
             "watch_bucket": (_wq.get(w.work_id) or {}).get("bucket", ""),
             "is_played": bool(w.is_played),
             "is_finished": bool((_wq.get(w.work_id) or {}).get("is_finished")),
         })
-    return {"total": total, "page": page, "page_size": page_size, "items": items}
+    return {"total": total, "page": page, "page_size": page_size, "items": items, "category_counts": category_counts}
 
 
 @router.post("/works/{work_id}/quick-rate", dependencies=[Depends(require_api_auth)])
@@ -3557,7 +3960,7 @@ def _build_watch_history_entries() -> List[Dict[str, Any]]:
                     "personal_rating": w.personal_rating,
                     "rating": w.rating,
                     "is_favorite": bool(w.is_favorite), "favorite_intent": favorite_intent_of(w),
-                    "poster_url": f"/emby/Items/{w.work_id.hex}/Images/Primary?raw=1",
+                    "poster_url": work_image_url(w),
                 },
             )
 
@@ -3617,7 +4020,7 @@ def _build_watch_history_entries() -> List[Dict[str, Any]]:
                     "personal_rating": w.personal_rating,
                     "rating": w.rating,
                     "is_favorite": bool(w.is_favorite), "favorite_intent": favorite_intent_of(w),
-                    "poster_url": f"/emby/Items/{w.work_id.hex}/Images/Primary?raw=1",
+                    "poster_url": work_image_url(w),
                 },
             )
 
@@ -3661,11 +4064,40 @@ def _build_watch_history_entries() -> List[Dict[str, Any]]:
                     "personal_rating": w.personal_rating,
                     "rating": w.rating,
                     "is_favorite": bool(w.is_favorite), "favorite_intent": favorite_intent_of(w),
-                    "poster_url": f"/emby/Items/{w.work_id.hex}/Images/Primary?raw=1",
+                    "poster_url": work_image_url(w),
                 },
             )
     entries = list(merged_by_key.values())
+    # V3.5.60 为观看历史条目补充 AV 细分类集合与午夜地区，供历史页统一分组下拉筛选与动态计数
+    _av_hist_wids = [
+        uuid.UUID(e["work_id"])
+        for e in entries
+        if e.get("category") == "AV" and e.get("work_id")
+    ]
+    _av_hist_cats: Dict[str, List[str]] = {}
+    _av_hist_primary: Dict[str, str] = {}
+    if _av_hist_wids:
+        from ...models.schema import AvWorkMeta as _AvM_hist
+        with Session() as _sh:
+            for _am in _sh.scalars(select(_AvM_hist).where(_AvM_hist.work_id.in_(list(set(_av_hist_wids))))).all():
+                _av_hist_cats[str(_am.work_id)] = sorted(_av_meta_matched_categories(_am))
+                _av_hist_primary[str(_am.work_id)] = display_av_category(_am.primary_av_category)
     for _e in entries:
+        if _e.get("category") == "AV":
+            _e["av_categories"] = _av_hist_cats.get(str(_e.get("work_id") or ""), [])
+            _e["av_primary_category"] = _av_hist_primary.get(str(_e.get("work_id") or ""), "")
+        elif _e.get("category") == "午夜剧场":
+            _w_m = by_id.get(uuid.UUID(_e["work_id"])) if _e.get("work_id") else None
+            _e["midnight_region"] = (
+                midnight_subcategory(
+                    _w_m.origin_country or [],
+                    _w_m.original_title or "",
+                    str((_w_m.meta_json or {}).get("official_rating") or ""),
+                    work=_w_m,
+                )
+                if _w_m is not None
+                else "其他"
+            )
         # v2.5.77：无任何来源证据才显式「来源未知」（关同步仍显服名），
         # 历史卡不再空白，也绝不冒充基本盘。
         if not str(_e.get("source") or "").strip():
@@ -3752,8 +4184,33 @@ def list_watch_history(
         if use_type:
             if media_type in ("movie", "tv") and it["media_type"] != media_type:
                 return False
-            if cat_want and it["category"] != cat_want:
-                return False
+            if cat_want:
+                if adult_mode == "av":
+                    if cat_want != "AV" and cat_want not in (it.get("av_categories") or []):
+                        return False
+                elif adult_mode == "only":
+                    if cat_want in ("movie", "电影"):
+                        if it["media_type"] != "movie":
+                            return False
+                    elif cat_want in ("tv", "电视剧"):
+                        if it["media_type"] != "tv":
+                            return False
+                    elif cat_want != "午夜剧场" and it.get("midnight_region") != cat_want:
+                        return False
+                else:
+                    _sg_map = {
+                        "movie": "电影", "tv": "电视剧", "anime": "动漫",
+                        "variety": "综艺", "doc": "纪录片", "kids": "儿童片", "concert": "演唱会",
+                    }
+                    _norm_cat = _sg_map.get(cat_want, cat_want)
+                    if _norm_cat in TOP_GROUP_TO_CATEGORIES:
+                        if it["category"] not in TOP_GROUP_TO_CATEGORIES[_norm_cat]:
+                            return False
+                    elif _norm_cat in ("电影", "电视剧", "动漫", "综艺", "纪录片", "儿童片", "演唱会"):
+                        if category_top_group(it["category"] or "", it["media_type"]) != _norm_cat:
+                            return False
+                    elif it["category"] != _norm_cat:
+                        return False
             if genre_want and genre_want not in [g.lower() for g in (it.get("genres") or [])]:
                 return False
         return True
@@ -3762,9 +4219,26 @@ def list_watch_history(
     # 筛选项计数：以「除类型三维外其余筛选已生效」的集合为基数，单选某项时计数=结果总数
     facet_base = [it for it in entries if _match(it, use_type=False)]
     _cat_counts: Dict[str, int] = {}
+    _cat_group_counts: Dict[str, int] = {}
     _genre_counts: Dict[str, int] = {}
     for it in facet_base:
         _cat_counts[it["category"]] = _cat_counts.get(it["category"], 0) + 1
+        if adult_mode == "av":
+            for _ac in (it.get("av_categories") or []):
+                _cat_group_counts[_ac] = _cat_group_counts.get(_ac, 0) + 1
+        elif adult_mode == "only":
+            _cat_group_counts["午夜剧场"] = _cat_group_counts.get("午夜剧场", 0) + 1
+            if it.get("media_type") in ("movie", "tv"):
+                _cat_group_counts[it["media_type"]] = _cat_group_counts.get(it["media_type"], 0) + 1
+            _mr = str(it.get("midnight_region") or "其他")
+            _cat_group_counts[_mr] = _cat_group_counts.get(_mr, 0) + 1
+        else:
+            _pc = str(it.get("category") or "")
+            if _pc:
+                _cat_group_counts[_pc] = _cat_group_counts.get(_pc, 0) + 1
+            _tg = category_top_group(_pc, it.get("media_type") or "movie")
+            if _tg:
+                _cat_group_counts[_tg] = _cat_group_counts.get(_tg, 0) + 1
         for g in it.get("genres") or []:
             _genre_counts[g] = _genre_counts.get(g, 0) + 1
     # 来源筛选项：Trakt / Vidora·本地在前，Emby 逐服写具体服名，
@@ -3861,6 +4335,7 @@ def list_watch_history(
                 if c not in STANDARD_CATEGORIES
             ]
         ),
+        "category_counts": _cat_group_counts,
         "genres": [
             {"name": g, "count": n}
             for g, n in sorted(_genre_counts.items(), key=lambda kv: (-kv[1], kv[0]))
@@ -4100,7 +4575,7 @@ def _list_collections_uncached(adult_mode: str = ""):
                     "count": int(cnt),
                     "cover_url": f"/api/v1/collections/{c.collection_id}/cover?v={sig_w}",
                     "poster_url": f"/api/v1/collections/{c.collection_id}/cover?variant=poster&v={sig_p}",
-                    "covers": [f"/emby/Items/{wid.hex}/Images/Primary" for wid in cov_wids],
+                    "covers": [f"/{'AV' if adult_mode == 'av' else ('midnight' if _is_midnight_col(c) else 'regular')}/emby/Items/{wid.hex}/Images/Primary" for wid in cov_wids],
                     "member_titles": list(member_titles),
                     "created_at": c.created_at.isoformat(),
                     # v2.5.19：午夜片单无显式归属时默认午夜剧场，下拉不再误显仅我的片单
@@ -4665,8 +5140,13 @@ def get_watch_queue(
     amode = (adult_mode or "exclude").strip().lower()
     enforce_web_space_access(amode)
     _alive, by_id, _dead = get_alive_works_snapshot()
+    _wq_av_meta: Dict[uuid.UUID, Any] = {}
     with Session() as s:
         infos = compute_watch_queue(s, adult_mode=amode)
+        if amode == "av" and infos:
+            from ...models.schema import AvWorkMeta as _AvM_wq
+            for _am in s.scalars(select(_AvM_wq).where(_AvM_wq.work_id.in_(list(infos.keys())))).all():
+                _wq_av_meta[_am.work_id] = _am
     counts = queue_counts(infos)
     ids = bucket_ids(infos, bucket)
     items = []
@@ -4683,19 +5163,41 @@ def get_watch_queue(
         if ql and ql not in (w.canonical_title or "").lower():
             continue
         meta = w.meta_json if isinstance(w.meta_json, dict) else {}
+        _wq_pp_ok, _wq_pp_cnt, _wq_pp_srcs = work_provider_playable_info(w)
+        _am = _wq_av_meta.get(w.work_id)
+        _av_payload = (
+            {
+                "canonical_code": _am.canonical_code or "",
+                "identity_track": _am.identity_track or "strict_code",
+                "primary_av_category": display_av_category(_am.primary_av_category or "日本有码"),
+                "version_categories": [display_av_category(c) for c in (_am.version_categories or [])],
+                "av_tags": list(_am.av_tags or []),
+                "has_zh_sub": bool(_am.has_zh_sub),
+                "is_playable": bool(_am.is_playable),
+                "actresses": list(_am.actresses or []),
+                "studio": _am.studio or "",
+                "release_date": _am.release_date or "",
+            }
+            if _am is not None
+            else None
+        )
         items.append({
             "work_id": str(w.work_id), "emby_id": w.work_id.hex,
             "media_type": w.media_type, "title": w.canonical_title,
             "overview": (w.overview or "")[:140],
-            "year": w.year, "rating": w.rating, "category": w.primary_category,
-            "asset_status": w.asset_status, "best_quality": w.best_quality,
+            "year": w.year, "rating": w.rating,
+            "category": (display_av_category(_am.primary_av_category) if _am is not None else w.primary_category),
+            "av_meta": _av_payload,
+            "asset_status": w.asset_status, "in_library": w.asset_status == "owned",
+            "provider_playable": _wq_pp_ok, "provider_line_count": _wq_pp_cnt, "provider_sources": _wq_pp_srcs,
+            "best_quality": w.best_quality,
             "season_count": w.season_count, "episode_count": w.episode_count,
             "tmdb_id": w.tmdb_id, "is_favorite": w.is_favorite, "favorite_intent": favorite_intent_of(w), "is_played": w.is_played, "is_finished": False,
             "personal_rating": w.personal_rating, "rewatch_worthy": bool(w.rewatch_worthy),
             "rewatch_count": int(w.rewatch_count or 0),
             "release_date": str(meta.get("premiere_date") or "")[:10], "genres": list(w.genres or []),
-            "poster_url": f"/emby/Items/{w.work_id.hex}/Images/Primary?raw=1",
-            "backdrop_url": f"/emby/Items/{w.work_id.hex}/Images/Backdrop",
+            "poster_url": work_image_url(w, fallback_mode=amode),
+            "backdrop_url": work_image_url(w, kind="Backdrop", raw=False, fallback_mode=amode),
             "watch": info,
         })
     items = sort_queue_items(items, bucket)
@@ -4956,6 +5458,46 @@ def run_progress_sync_now():
             "running": True,
             "enabled_sources": names,
             "message": "已启动立即同步" if state == "started" else "同步正在运行，已排队补跑"}
+
+
+@router.post("/sources/{source_id}/progress-sync/run", dependencies=[Depends(require_admin)])
+def run_single_source_progress_sync(source_id: str):
+    """V3.5.58 单服独立进度同步（C27）：支持基本盘与供源池、常规/午夜/AV，
+    且不受播片线路停用影响（C10）；已有轮次在跑自动排队补跑不丢弃。"""
+    try:
+        sid = uuid.UUID(source_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="bad source_id")
+    from ...services.progress_sync import EMBY_KINDS, trigger_progress_sync_async
+
+    with Session() as s:
+        src = s.get(Source, sid)
+        if not src:
+            raise HTTPException(status_code=404, detail="source not found")
+        if src.kind not in EMBY_KINDS:
+            raise HTTPException(status_code=400, detail="仅 Emby 媒体源支持进度同步")
+        sname = display_source_name(src)
+        sync_on = progress_sync_enabled(src)
+    if not sync_on:
+        return {
+            "ok": True,
+            "started": False,
+            "queued": False,
+            "running": False,
+            "source_id": str(sid),
+            "source_name": sname,
+            "message": f"「{sname}」进度同步开关未开启，请先点击「进度:关」开启",
+        }
+    state = trigger_progress_sync_async(trigger="manual-source", only_source_id=str(sid))
+    return {
+        "ok": True,
+        "started": state == "started",
+        "queued": state == "queued",
+        "running": True,
+        "source_id": str(sid),
+        "source_name": sname,
+        "message": f"已启动「{sname}」单独进度同步" if state == "started" else f"同步正在运行，「{sname}」已加入排队补跑",
+    }
 
 
 @router.post("/sources/{source_id}/progress-sync", dependencies=[Depends(require_admin)])
@@ -5484,14 +6026,17 @@ def _missing_center_uncached(amode: str):
                     "original_title": w.original_title,
                     "year": w.year,
                     "rating": w.rating,
-                    "category": (_am.primary_av_category if _am else w.primary_category),
-                    "top_group": (_am.primary_av_category if _am else category_top_group(w.primary_category or "", w.media_type)),
+                    "category": (display_av_category(_am.primary_av_category) if _am else w.primary_category),
+                    "top_group": (display_av_category(_am.primary_av_category) if _am else category_top_group(w.primary_category or "", w.media_type)),
                     "media_type": w.media_type,
                     "tmdb_id": "" if amode == "av" else w.tmdb_id,
                     "imdb_id": "" if amode == "av" else w.imdb_id,
                     "canonical_code": (_am.canonical_code if _am else ""),
                     "asset_status": w.asset_status,
                     "in_library": w.asset_status == "owned",
+                    "provider_playable": bool(work_provider_playable_info(w)[0]),
+                    "provider_line_count": int(work_provider_playable_info(w)[1]),
+                    "provider_sources": list(work_provider_playable_info(w)[2]),
                     "source_label": work_source_label(w),
                     "identity_status": w.identity_status,
                     "issue_types": _issues,
@@ -5512,11 +6057,18 @@ def _missing_center_uncached(amode: str):
         items = _pack(missing_works)
         unmatched_items = _pack(unmatched_works)
         stale_items = _pack(stale_works)
+        provider_playable_works = [
+            w for w in works
+            if w.asset_status != "owned" and work_provider_playable_info(w)[0]
+        ]
+        provider_playable_items = _pack(provider_playable_works)
         all_works_map = {w.work_id: w for w in missing_works + unmatched_works + stale_works}
         all_items = _pack(list(all_works_map.values()))
         return {
             "total_count": len(all_items),
             "missing_count": len(items),
+            "provider_playable_count": len(provider_playable_items),
+            "provider_playable_items": provider_playable_items,
             "unmatched_count": len(unmatched_items),
             "stale_count": len(stale_items),
             "mp_configured": bool(config.MP_BASE_URL and config.MP_API_TOKEN),
@@ -5650,7 +6202,7 @@ def tmdb_match_candidates(work_id: str, q: str = Query(default=""), year: int = 
             local.append({"work_id": str(cw.work_id), "title": cw.canonical_title, "year": cw.year,
                           "tmdb_id": cw.tmdb_id, "imdb_id": cw.imdb_id, "reasons": reasons,
                           "local_resource_count": int(rcnt),
-                          "poster_url": f"/emby/Items/{cw.work_id.hex}/Images/Primary?raw=1"})
+                          "poster_url": work_image_url(cw)})
         local.sort(key=lambda x: (-len(x["reasons"]), x["title"]))
         return {"ok": True, "query": query, "year": title_year or None,
                 "candidates": out[:12], "local_candidates": local[:8]}
@@ -5894,6 +6446,55 @@ def cancel_work_mp_subscribe_route(work_id: str):
             return cancel_work_mp_subscribe(s, w, actor="manual")
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"取消 MoviePilot 订阅失败：{e}")
+
+
+class BatchProviderProbeReq(BaseModel):
+    work_ids: List[str] = []
+    force_refresh: bool = False
+
+
+@router.post("/works/probe-providers-batch", dependencies=[Depends(require_api_auth)])
+def probe_works_providers_batch(body: BatchProviderProbeReq):
+    """C25 按需限速探测当前页未入库作品的外部供源可用线路（单次最多 24 部，逐部短事务写回缓存）。"""
+    results: Dict[str, Dict[str, Any]] = {}
+    targets = [str(x).strip() for x in (body.work_ids or []) if str(x).strip()][:24]
+    updated_any = False
+    for raw_id in targets:
+        try:
+            wid = uuid.UUID(raw_id)
+        except ValueError:
+            continue
+        with Session() as s:
+            w = s.get(Work, wid)
+            if not w or w.merged_into_work_id:
+                continue
+            res = resolve_streams_for_work(
+                s, w, episode=None, force_refresh=bool(body.force_refresh), on_demand=True,
+            )
+            streams = [st for st in (res.get("streams") or []) if isinstance(st, dict)]
+            # 排除基本盘自身后，只要有任意可用供源线路即记外服可播
+            srcs: List[str] = []
+            for st in streams:
+                nm = str(st.get("source_name") or st.get("display_name") or "").strip()
+                if nm and nm not in srcs:
+                    srcs.append(nm)
+            playable = len(streams) > 0
+            meta = dict(w.meta_json or {})
+            meta["provider_availability"] = "available" if playable else "missing"
+            meta["provider_line_count"] = len(streams)
+            meta["provider_sources"] = srcs[:6]
+            meta["provider_checked_at"] = utcnow().isoformat()
+            w.meta_json = meta
+            s.commit()
+            updated_any = True
+            results[raw_id] = {
+                "provider_playable": playable,
+                "provider_line_count": len(streams),
+                "provider_sources": srcs[:6],
+            }
+    if updated_any:
+        invalidate_response_keys("works:", "missing-center:", "dashboard:")
+    return {"ok": True, "probed": len(results), "results": results}
 
 
 @router.get("/works/{work_id}/streams", dependencies=[Depends(require_api_auth)])
@@ -6368,6 +6969,8 @@ def run_tmdb_enrich():
 
 # Trakt 路由已拆至 trakt_routes.py（阶段3），原位置挂载保顺序
 router.include_router(trakt_router)
+# Gemini AI 影视助手路由（仅常规/午夜影视域，独立子路由）
+router.include_router(ai_router)
 
 
 @router.post("/works/{work_id}/favorite", dependencies=[Depends(require_api_auth)])
@@ -6734,22 +7337,108 @@ def _read_emby_views_uncached(adult_mode: str = ""):
         if amode not in ("all", "exclude", "only", "av"):
             amode = "only" if mm == "midnight_only" else ("exclude" if mm == "living_room" else "all")
         if amode == "av":
-            # v3.5.6 AV 映射完全参考常规：默认只有一级主映射（6 大类），
-            # 二级分类收在一级合集内，可拖序/显隐/改名/平铺-合集/升主。
-            # v3.5.56：改用一次 count_av_categories 批量扫描替代 30+ 次循环查库
+            # v3.5.76 AV 主映射完整对齐常规：追看 / 我的 / 订阅中心（AVDB 已入库可播）/ 自定义片单 + 6 大分类，
+            # 均支持拖序/显隐/改名/平铺-合集/子片单升主。
             from ...domain.av.classifier import AV_CATEGORY_TREE, AV_VIRTUAL_LIBRARIES
-            from ...db.session import mapping_display_name as _mdn_av
+            from ...db.session import mapping_display_name as _mdn_av, reset_emby_mode_override, set_emby_mode_override
             from ...infra.av_store import count_av_categories, get_av_display_settings, get_av_kpi_summary
+            from ...emby_server.router import (
+                _av_sub_work_ids, _promoted_disp_name, _rated_work_ids, _root_boxsets_all_for_container,
+            )
             kpi = get_av_kpi_summary(s)
             _av_hide = bool(get_av_display_settings(s).get("hide_censored_after_cracked"))
             _all_av_names = [g for g, _ in AV_CATEGORY_TREE] + [k for _, kids in AV_CATEGORY_TREE for k in kids]
             _av_counts = count_av_categories(
-                s, _all_av_names, hide_censored_after_cracked=_av_hide, zh_sub_group="日系 AV")
+                s, _all_av_names, hide_censored_after_cracked=_av_hide, zh_sub_group="日系 AV", fold_series=True)
             dmodes_av = dict(vcfg.get("display_modes") or {})
             hidden_av = set(vcfg.get("hidden") or [])
             order_av = {n: i for i, n in enumerate(vcfg.get("order") or [])}
             promoted_av = list(vcfg.get("promoted_boxsets") or [])
+            _sid_av = get_server_id(s)
+            _tok_av = set_emby_mode_override("av_only")
+            try:
+                _wq_av = compute_watch_queue(s, adult_mode="av")
+                _tr_sub_cnt = len(_root_boxsets(s, _sid_av, dead, TRACK_ROOT_ID) or [])
+                _mi_sub_cnt = len(_root_boxsets(s, _sid_av, dead, MINE_ROOT_ID) or [])
+                _co_sub_cnt = len(_root_boxsets(s, _sid_av, dead, COL_ROOT_ID) or [])
+                _tr_work_cnt = len(
+                    set(bucket_ids(_wq_av, "queued"))
+                    | set(bucket_ids(_wq_av, "watching"))
+                    | set(_history_work_ids(s, dead, adult_mode="av"))
+                )
+                _mi_work_cnt = len(
+                    {w.work_id for w in _dyn_works(s, dead, "favorites", adult_mode="av")}
+                    | {w.work_id for w in _dyn_works(s, dead, "rewatch", adult_mode="av")}
+                    | set(_rated_work_ids(s, dead, adult_mode="av"))
+                )
+                _sub_work_cnt = len(_av_sub_work_ids(s, dead))
+                _non_cat_prom_map = {}
+                for _ckey, _pname in (("track", "追看"), ("mine", "我的"), ("my", "自定义片单")):
+                    for _bs in _root_boxsets_all_for_container(s, _sid_av, dead, _ckey) or []:
+                        _bid = str(_bs.get("Id") or "")
+                        if _bid in promoted_av and _bid not in _non_cat_prom_map:
+                            _bcopy = dict(_bs)
+                            _bcopy["_promoted_parent"] = _pname
+                            _non_cat_prom_map[_bid] = _bcopy
+            finally:
+                reset_emby_mode_override(_tok_av)
+
             av_items = []
+            _tr_dm = dmodes_av.get("追看", "boxsets")
+            av_items.append({
+                "id": TRACK_ROOT_ID, "name": "追看", "original_name": "追看",
+                "rename_key": "追看", "display_name": _mdn_av(vcfg, "追看", "追看"),
+                "is_renamed": _mdn_av(vcfg, "追看", "追看") != "追看",
+                "group": "追看", "kind": "片单合集" if _tr_dm == "boxsets" else "一级主库",
+                "count": int(_tr_work_cnt), "work_count": int(_tr_work_cnt),
+                "sub_count": int(_tr_sub_cnt),
+                "display_mode": _tr_dm, "supports_dual_mode": True,
+                "sublist_key": "track", "is_promoted": False, "promoted_id": "",
+                "visible": "追看" not in hidden_av and TRACK_ROOT_ID not in hidden_av,
+                "desc": "一级菜单 · 合集内含观看中 / 待观看 / 观看历史，可平铺或任一二级升为主映射",
+                "_rank": order_av.get("追看", 1),
+            })
+            _mi_dm = dmodes_av.get("我的", "boxsets")
+            av_items.append({
+                "id": MINE_ROOT_ID, "name": "我的", "original_name": "我的",
+                "rename_key": "我的", "display_name": _mdn_av(vcfg, "我的", "我的"),
+                "is_renamed": _mdn_av(vcfg, "我的", "我的") != "我的",
+                "group": "我的", "kind": "片单合集" if _mi_dm == "boxsets" else "一级主库",
+                "count": int(_mi_work_cnt), "work_count": int(_mi_work_cnt),
+                "sub_count": int(_mi_sub_cnt),
+                "display_mode": _mi_dm, "supports_dual_mode": True,
+                "sublist_key": "mine", "is_promoted": False, "promoted_id": "",
+                "visible": "我的" not in hidden_av and MINE_ROOT_ID not in hidden_av,
+                "desc": "一级菜单 · 合集内含作品收藏 / 百看不厌 / 评分中心，可平铺或升主",
+                "_rank": order_av.get("我的", 2),
+            })
+            av_items.append({
+                "id": SUB_ROOT_ID, "name": "订阅中心", "original_name": "订阅中心",
+                "rename_key": "订阅中心", "display_name": _mdn_av(vcfg, "订阅中心", "订阅中心"),
+                "is_renamed": _mdn_av(vcfg, "订阅中心", "订阅中心") != "订阅中心",
+                "group": "订阅中心", "kind": "一级主库",
+                "count": int(_sub_work_cnt), "work_count": int(_sub_work_cnt),
+                "sub_count": 0,
+                "display_mode": "flat", "supports_dual_mode": False,
+                "sublist_key": "", "is_promoted": False, "promoted_id": "",
+                "visible": "订阅中心" not in hidden_av and SUB_ROOT_ID not in hidden_av,
+                "desc": "AVDB 订阅已入库可播作品平铺直出（0 部自动隐藏）",
+                "_rank": order_av.get("订阅中心", 3),
+            })
+            _co_dm = dmodes_av.get("自定义片单", "boxsets")
+            av_items.append({
+                "id": COL_ROOT_ID, "name": "自定义片单", "original_name": "自定义片单",
+                "rename_key": "自定义片单", "display_name": _mdn_av(vcfg, "自定义片单", "自定义片单"),
+                "is_renamed": _mdn_av(vcfg, "自定义片单", "自定义片单") != "自定义片单",
+                "group": "自定义片单", "kind": "片单合集" if _co_dm == "boxsets" else "一级主库",
+                "count": int(_co_sub_cnt), "work_count": int(_co_sub_cnt),
+                "sub_count": int(_co_sub_cnt),
+                "display_mode": _co_dm, "supports_dual_mode": True,
+                "sublist_key": "my", "is_promoted": False, "promoted_id": "",
+                "visible": "自定义片单" not in hidden_av and COL_ROOT_ID not in hidden_av,
+                "desc": "一级菜单 · 存放 AV 自定义/智能片单（0 个自动在播放器隐藏）",
+                "_rank": order_av.get("自定义片单", 4),
+            })
             for idx, (gname, kids) in enumerate(AV_CATEGORY_TREE):
                 cnt = int(_av_counts.get(gname) or 0)
                 if cnt <= 0:
@@ -6772,29 +7461,49 @@ def _read_emby_views_uncached(adult_mode: str = ""):
                     "desc": "一级菜单 · 合集内含二级分类，可平铺或任一二级升为主映射",
                     "_rank": order_av.get(gname, 20 + idx),
                 })
+            _seen_av_disp = {it["name"] for it in av_items}
             for pid in promoted_av:
-                if not str(pid).startswith("av_cat_"):
-                    continue
-                try:
-                    cidx = int(str(pid)[len("av_cat_"):])
-                    cname = AV_VIRTUAL_LIBRARIES[cidx]
-                except Exception:
-                    continue
-                parent = next((g for g, kids in AV_CATEGORY_TREE if cname in kids), "AV")
-                cnt = int(_av_counts.get(cname) or 0)
-                av_items.append({
-                    "id": f"av_cat_{cidx:02d}", "name": cname, "original_name": cname,
-                    "rename_key": f"av_cat_{cidx:02d}",
-                    "display_name": _mdn_av(vcfg, f"av_cat_{cidx:02d}", cname),
-                    "is_renamed": _mdn_av(vcfg, f"av_cat_{cidx:02d}", cname) != cname,
-                    "group": "已升主映射", "kind": "二级升主", "count": cnt, "work_count": cnt,
-                    "sub_count": 0, "display_mode": "flat", "supports_dual_mode": False,
-                    "sublist_key": "", "is_promoted": True, "promoted_id": f"av_cat_{cidx:02d}",
-                    "promoted_parent": parent,
-                    "visible": f"av_cat_{cidx:02d}" not in hidden_av,
-                    "desc": f"由「{parent}」二级分类升为主映射（随时可撤回）",
-                    "_rank": order_av.get(f"av_cat_{cidx:02d}", order_av.get(parent, 20) + 0.5),
-                })
+                pid_s = str(pid)
+                if pid_s.startswith("av_cat_"):
+                    try:
+                        cidx = int(pid_s[len("av_cat_"):])
+                        cname = AV_VIRTUAL_LIBRARIES[cidx]
+                    except Exception:
+                        continue
+                    parent = next((g for g, kids in AV_CATEGORY_TREE if cname in kids), "AV")
+                    cnt = int(_av_counts.get("日系 AV|zh" if cname == "中文字幕" else cname) or 0)
+                    av_items.append({
+                        "id": f"av_cat_{cidx:02d}", "name": cname, "original_name": cname,
+                        "rename_key": f"av_cat_{cidx:02d}",
+                        "display_name": _mdn_av(vcfg, f"av_cat_{cidx:02d}", cname),
+                        "is_renamed": _mdn_av(vcfg, f"av_cat_{cidx:02d}", cname) != cname,
+                        "group": "已升主映射", "kind": "二级升主", "count": cnt, "work_count": cnt,
+                        "sub_count": 0, "display_mode": "flat", "supports_dual_mode": False,
+                        "sublist_key": "", "is_promoted": True, "promoted_id": f"av_cat_{cidx:02d}",
+                        "promoted_parent": parent,
+                        "visible": f"av_cat_{cidx:02d}" not in hidden_av,
+                        "desc": f"由「{parent}」二级分类升为主映射（随时可撤回）",
+                        "_rank": order_av.get(f"av_cat_{cidx:02d}", order_av.get(parent, 20) + 0.5),
+                    })
+                elif pid_s in _non_cat_prom_map:
+                    _bs = _non_cat_prom_map[pid_s]
+                    _par = str(_bs.get("_promoted_parent") or "")
+                    _bname = str(_bs.get("Name") or "")
+                    _disp, _ = _promoted_disp_name(_par, _bname, _seen_av_disp)
+                    _seen_av_disp.add(_disp)
+                    _bcnt = int(_bs.get("ChildCount") or 0)
+                    av_items.append({
+                        "id": pid_s, "name": _disp, "original_name": _disp,
+                        "rename_key": pid_s, "display_name": _mdn_av(vcfg, pid_s, _disp),
+                        "is_renamed": _mdn_av(vcfg, pid_s, _disp) != _disp,
+                        "group": "已升主映射", "kind": "二级升主", "count": _bcnt, "work_count": _bcnt,
+                        "sub_count": 0, "display_mode": "flat", "supports_dual_mode": False,
+                        "sublist_key": "", "is_promoted": True, "promoted_id": pid_s,
+                        "promoted_parent": _par,
+                        "visible": pid_s not in hidden_av and _bname not in hidden_av,
+                        "desc": f"由「{_par}」合集升为主映射（随时可撤回）",
+                        "_rank": order_av.get(pid_s, order_av.get(_bname, order_av.get(_par, 10) + 0.5)),
+                    })
             av_items.sort(key=lambda x: x.pop("_rank"))
             for i, it in enumerate(av_items):
                 it["position"] = i + 1
@@ -7150,13 +7859,44 @@ def _get_all_mapping_sublists_uncached(adult_mode: str = ""):
         if amode == "av":
             from ...domain.av.classifier import AV_CATEGORY_TREE, AV_VIRTUAL_LIBRARIES
             from ...infra.av_store import count_av_categories, get_av_display_settings
+            from ...db.session import reset_emby_mode_override, set_emby_mode_override
             _av_hide = bool(get_av_display_settings(s).get("hide_censored_after_cracked"))
             _all_av_names = [g for g, _ in AV_CATEGORY_TREE] + [k for _, kids in AV_CATEGORY_TREE for k in kids]
             _av_counts = count_av_categories(
-                s, _all_av_names, hide_censored_after_cracked=_av_hide, zh_sub_group="日系 AV")
+                s, _all_av_names, hide_censored_after_cracked=_av_hide, zh_sub_group="日系 AV", fold_series=True)
             promoted_av = set(vcfg.get("promoted_boxsets") or [])
             ss_av = vcfg.get("sublist_settings") or {}
             containers_av = []
+            # 1. 追看 / 我的 / 自定义片单子片单容器（与常规同口径，支持显隐/排序/二级升主）
+            _tok_sub_av = set_emby_mode_override("av_only")
+            try:
+                for _ckey, _cname, _cdesc in (
+                    ("track", "追看", "追看合集内子片单编排（观看中 / 待观看 / 观看历史）"),
+                    ("mine", "我的", "我的合集内子片单编排（作品收藏 / 百看不厌 / 评分中心）"),
+                    ("my", "自定义片单", "AV 自定义/智能片单编排"),
+                ):
+                    _raw_bs = _root_boxsets_all_for_container(s, sid, dead, _ckey) or []
+                    _cfg_c = ss_av.get(_ckey) or {}
+                    _hset_c = set(_cfg_c.get("hidden") or [])
+                    _items_c = []
+                    for _bs in _raw_bs:
+                        _bid = str(_bs.get("Id") or "")
+                        _items_c.append({
+                            "id": _bid, "name": str(_bs.get("Name") or ""),
+                            "kind": "custom" if _ckey == "my" else "sublist",
+                            "count": int(_bs.get("ChildCount") or 0),
+                            "visible": _bid not in _hset_c and _bid not in promoted_av,
+                            "deletable": False, "can_promote": True,
+                            "promoted": _bid in promoted_av,
+                        })
+                    containers_av.append({
+                        "key": _ckey, "name": _cname, "active": True, "visible": True,
+                        "desc": _cdesc, "count": len(_items_c),
+                        "items": _items_c,
+                    })
+            finally:
+                reset_emby_mode_override(_tok_sub_av)
+            # 2. AV 6 大分类子列表容器
             for idx, (gname, kids) in enumerate(AV_CATEGORY_TREE):
                 ckey = f"av_grp_{idx:02d}"
                 if int(_av_counts.get(gname) or 0) <= 0:
@@ -7965,7 +8705,10 @@ class AvdbPushActorSubIn(BaseModel):
 
 
 class AvDisplaySettingsIn(BaseModel):
-    hide_censored_after_cracked: bool = False
+    hide_censored_after_cracked: Optional[bool] = None
+    poster_layout_mode: Optional[str] = None
+    landscape_ratio: Optional[str] = None
+    category_overrides: Optional[Dict[str, str]] = None
 
 
 @router.get("/settings/av-display", dependencies=[Depends(require_api_auth)])
@@ -7979,7 +8722,13 @@ def get_av_display_cfg():
 def update_av_display_cfg(body: AvDisplaySettingsIn):
     from ...infra.av_store import save_av_display_settings
     with Session() as s:
-        res = save_av_display_settings(s, hide_censored_after_cracked=bool(body.hide_censored_after_cracked))
+        res = save_av_display_settings(
+            s,
+            hide_censored_after_cracked=body.hide_censored_after_cracked,
+            poster_layout_mode=body.poster_layout_mode,
+            landscape_ratio=body.landscape_ratio,
+            category_overrides=body.category_overrides,
+        )
         s.commit()
     invalidate_all_read_caches()
     return {"ok": True, **res}

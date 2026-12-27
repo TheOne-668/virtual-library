@@ -45,24 +45,36 @@ AV_VIRTUAL_LIBRARIES: tuple[str, ...] = (
     "AV院线三级",
     "AV未分类（待复核）",
     "成人短剧",
+    # V3.5.64 新增分类严格追加在末尾，保持既有 av_cat_XX 下标零漂移
+    "国产剧情",
+    "R18综艺",
+    "其他精选",
+    # V3.5.66 统一展示名（与飞牛 Emby 1:1 对齐，保持既有 av_cat_00..31 下标零漂移）
+    "日本有码",
+    "院线三级",
 )
 
-# V3.5 AV 侧边栏 6 一级 → 细化二级手风琴分类树
+# V3.5.66 AV 侧边栏 6 一级 → 24 二级手风琴分类树（唯一权威标准）
 AV_CATEGORY_TREE: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("日系 AV", ("有码", "中文字幕", "无码流出", "无码破解", "原生无码", "日系素人", "FC2")),
-    ("国产成人", ("国产传媒", "网红博主", "探花约拍", "私拍自拍", "成人短剧")),
+    ("日系 AV", ("日本有码", "中文字幕", "无码流出", "无码破解", "原生无码", "日系素人", "FC2")),
+    ("国产成人", ("国产传媒", "成人短剧", "探花约拍", "网红博主", "国产剧情", "私拍自拍")),
     ("主播直播", ("中文主播", "韩国 BJ", "欧美主播")),
     ("欧美成人", ("欧美厂牌", "欧美素人")),
     ("里番动漫", ("2D 里番", "3D 动漫")),
-    ("特色专区", ("VR专区", "AV院线三级")),
+    ("特色专区", ("VR专区", "R18综艺", "院线三级", "其他精选")),
 )
 
 # 新旧分类别名映射（兼容存量数据与 M3/V3.1 历史名称，零破坏）
 AV_CATEGORY_ALIASES: dict[str, tuple[str, ...]] = {
+    "日本有码": ("日本有码", "有码"),
+    "有码": ("日本有码", "有码"),
+    "院线三级": ("院线三级", "AV院线三级"),
+    "AV院线三级": ("院线三级", "AV院线三级"),
     "国产传媒": ("国产传媒", "国产"),
     "国产": ("国产传媒", "国产"),
     "成人短剧": ("成人短剧", "AI短剧", "AI 短剧", "微短剧"),
     "AI短剧": ("成人短剧", "AI短剧", "AI 短剧", "微短剧"),
+    "国产剧情": ("国产剧情",),
     "网红博主": ("网红博主",),
     "探花约拍": ("探花约拍", "探花素人"),
     "探花素人": ("探花约拍", "探花素人"),
@@ -76,7 +88,20 @@ AV_CATEGORY_ALIASES: dict[str, tuple[str, ...]] = {
     "里番": ("里番动漫", "里番", "2D 里番", "3D 动漫"),
     "2D 里番": ("2D 里番", "里番"),
     "3D 动漫": ("3D 动漫",),
+    "R18综艺": ("R18综艺", "R18 综艺"),
+    "其他精选": ("其他精选",),
 }
+
+_DISPLAY_AV_CAT_MAP: dict[str, str] = {
+    "有码": "日本有码",
+    "AV院线三级": "院线三级",
+}
+
+
+def display_av_category(cat: str | None) -> str:
+    """V3.5.66 统一 AV 二级分类对外展示名（有码 -> 日本有码、AV院线三级 -> 院线三级）。"""
+    c = str(cat or "").strip()
+    return _DISPLAY_AV_CAT_MAP.get(c, c)
 
 # 日系素人（MGS / Prestige / S-CUTE 等）典型番号前缀（对外导出兼容）
 JP_AMATEUR_PREFIXES: tuple[str, ...] = tuple(
@@ -201,13 +226,21 @@ def classify_av_work(
         tags.append("无码破解")
     if has_leaked:
         tags.append("无码流出")
+    # V3.5.64 透传受控主题/系列标签（主题:xxx / 系列:xxx），仅作展示筛选不抢主类
+    for th in getattr(identity, "theme_tags", ()) or ():
+        if th:
+            tags.append(th)
 
     lib = str(library_hint or "")
     allow_jp_commercial_versions = False
+    explicit_cat = str(getattr(identity, "explicit_vl_category", "") or "").strip()
 
+    # === 最高优先 Step 0：上游 AI/NFO 显式「VL分类:{二级名}」结构化标签（置信度 0.95 直接过审） ===
+    if explicit_cat:
+        cats.append(explicit_cat)
     # === 八步强确定性主归属漏斗 ===
     # Step 1: 里番 / 3D 动漫（严禁串入有码）
-    if identity.identity_track == "episodic" or identity.is_episodic:
+    elif identity.identity_track == "episodic" or identity.is_episodic:
         cats.append("3D 动漫" if identity.is_3d_anime else "2D 里番")
     # Step 2a: FC2 独立归类
     elif identity.is_fc2:
@@ -227,10 +260,14 @@ def classify_av_work(
     # Step 3: 欧美成人（欧美厂牌 / 欧美素人，严禁串入有码或日系原生无码）
     elif identity.is_western or identity.identity_track == "western_scene" or "欧美" in lib:
         cats.append("欧美素人" if identity.is_western_amateur else "欧美厂牌")
-    # Step 4: AV 院线三级
+    # Step 4: R18 综艺 / AV 院线三级 / 其他精选
+    elif "r18综艺" in lib.lower() or "综艺" in lib:
+        cats.append("R18综艺")
     elif "三级" in lib or "伦理" in lib:
         cats.append("AV院线三级")
-    # Step 5: 主播直播录屏（按地区细分）
+    elif "其他精选" in lib:
+        cats.append("其他精选")
+    # Step 5: 主播直播录屏（按地区细分；V3.5.64 不再附带串台「私拍合集」）
     elif identity.streamer_region or "主播" in lib:
         if identity.streamer_region == "kr" or "韩国" in lib or "bj" in lib.lower():
             cats.append("韩国 BJ")
@@ -238,19 +275,21 @@ def classify_av_work(
             cats.append("欧美主播")
         else:
             cats.append("中文主播")
-        if identity.creator_group:
-            cats.append("私拍合集")
-    # Step 6: 国产无番号细分（网红博主 / 探花约拍 / 私拍自拍）
-    elif identity.is_cn_influencer or "网红" in lib:
+    # Step 6: 国产无番号细分（国产剧情 / 网红博主 / 探花约拍 / 私拍自拍）
+    # V3.5.60 硬门禁：含日文假名绝不进入任何国产成人子类；V3.5.64 探花不再串台「私拍合集」
+    elif not getattr(identity, "has_jp_kana", False) and ("国产剧情" in lib):
+        cats.append("国产剧情")
+    elif not getattr(identity, "has_jp_kana", False) and (identity.is_cn_influencer or "网红" in lib):
         cats.append("网红博主")
-    elif identity.is_tanhua_streamer or "探花" in lib:
+    elif not getattr(identity, "has_jp_kana", False) and (identity.is_tanhua_streamer or "探花" in lib):
         cats.append("探花约拍")
-        if identity.creator_group:
-            cats.append("私拍合集")
     elif identity.identity_track == "uncoded_fingerprint":
-        if identity.creator_group:
-            cats.append("私拍合集")
-        elif "国产" in lib or "自拍" in lib or "私拍" in lib:
+        if not getattr(identity, "has_jp_kana", False) and (
+            getattr(identity, "has_cn_private_hint", False)
+            or "国产" in lib
+            or "自拍" in lib
+            or "私拍" in lib
+        ):
             cats.append("私拍自拍")
         else:
             cats.append("AV未分类（待复核）")

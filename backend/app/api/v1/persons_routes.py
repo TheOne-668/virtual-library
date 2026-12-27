@@ -19,7 +19,12 @@ from ...models.schema import Work, utcnow
 from ...services.perf_cache import expire_response_keys, get_alive_works_snapshot, invalidate_response_keys
 from ...services.tmdb_enricher import get_tmdb_api_key
 from ...services.watch_queue import favorite_intent_of
-from ._works_query import _alive_works_list, _filter_works_adult_mode
+from ._works_query import (
+    _alive_works_list,
+    _filter_works_adult_mode,
+    work_image_url,
+    work_provider_playable_info,
+)
 
 router = APIRouter()
 
@@ -152,7 +157,7 @@ def search_persons(q: str = Query(default=""), adult_mode: str = Query(default="
                 "original_name": "",
                 "role": role_lbl,
                 "avatar_path": "",
-                "avatar_url": f"/emby/Items/{wlist[0].work_id.hex}/Images/Primary?raw=1" if wlist else "",
+                "avatar_url": work_image_url(wlist[0]) if wlist else "",
                 "known_for": [w.canonical_title for w in wlist[:4]],
                 "local_work_count": len(wlist),
                 "local_samples": [w.canonical_title for w in wlist[:4]],
@@ -220,7 +225,7 @@ def search_persons(q: str = Query(default=""), adult_mode: str = Query(default="
             "original_name": "",
             "role": "演员",
             "avatar_path": "",
-            "avatar_url": f"/emby/Items/{wlist[0].work_id.hex}/Images/Primary?raw=1" if wlist else "",
+            "avatar_url": work_image_url(wlist[0]) if wlist else "",
             "known_for": [f"{w.canonical_title}({w.year})" if w.year else w.canonical_title for w in wlist[:4]],
             "local_work_count": len(wlist),
             "local_samples": [w.canonical_title for w in wlist[:4]],
@@ -422,8 +427,9 @@ def _resolve_fav_person(session, name: str, adult_mode: str):
 
 
 def _pw_badge_fields(work, wq):
-    """人物墙角标字段与全局 PosterCard 同口径。"""
+    """人物墙角标字段与全局 PosterCard 同口径（含 C25 外服可播状态）。"""
     info = (wq or {}).get(work.work_id) or {}
+    pp_ok, pp_cnt, pp_srcs = work_provider_playable_info(work)
     return {
         "favorite_intent": favorite_intent_of(work),
         "personal_rating": work.personal_rating,
@@ -432,6 +438,9 @@ def _pw_badge_fields(work, wq):
         "is_pinned": bool(work.is_pinned),
         "progress_pct": info.get("progress_pct"),
         "in_library": work.asset_status == "owned",
+        "provider_playable": pp_ok,
+        "provider_line_count": pp_cnt,
+        "provider_sources": pp_srcs,
     }
 
 @router.get("/persons/works", dependencies=[Depends(require_api_auth)])
@@ -544,7 +553,7 @@ def person_all_works(name: str = Query(default=""),
                 "is_played": bool(work.is_played), "is_finished": bool((_wq.get(work.work_id) or {}).get("is_finished")),
                 "rating": work.rating, "adult": adult_flag,
                 "roles": [r[0] for r in e["roles"]],
-                "poster_url": f"/emby/Items/{work.work_id.hex}/Images/Primary?raw=1",
+                "poster_url": work_image_url(work),
                 "poster_path": poster,
                 "overview": (work.overview or str(item.get("overview") or ""))[:140],
                 **_pw_badge_fields(work, _wq),
@@ -580,7 +589,7 @@ def person_all_works(name: str = Query(default=""),
             "adult": adult_flag, "roles": [],
             "overview": (w.overview or "")[:140],
             **_pw_badge_fields(w, _wq),
-            "poster_url": f"/emby/Items/{w.work_id.hex}/Images/Primary?raw=1",
+            "poster_url": work_image_url(w),
             "poster_path": "",
         })
     items.sort(key=lambda x: (-(x["year"] or 0), -(x["rating"] or 0),
