@@ -56,6 +56,7 @@ def sweep_plaintext_secrets(session) -> int:
         "runtime_config": ("mp_api_token", "emby_new_apikey", "emby_password"),
         "tmdb_settings": ("api_key",),
         "trakt_settings": ("client_secret", "access_token", "refresh_token"),
+        "gemini_settings": ("api_key",),
     }
     for key, fields in plans.items():
         row = session.get(AppState, key)

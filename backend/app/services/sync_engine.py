@@ -77,6 +77,47 @@ from .classifier import (
 )
 
 
+_AV_TOP_SERIES_FLAT_ROOTS = ("05-主播精选", "06-探花精选", "07-韩国主播")
+_AV_TOP_SERIES_CN_ROOT = "03-国内成人"
+_AV_TOP_SERIES_IGNORE_DIRS = frozenset({"", "00-散片", "00-待归档", "散片", "待归档", "未归组", "国产传媒"})
+
+
+def _extract_top_series_from_av_path(raw_path: str) -> str:
+    """v3.5.77 顶层系列文件夹最高归属铁律：
+    无论某主播/系列目录下套了多少层不同艺名或不同命名的子文件夹，只要归纳到同一个顶层系列文件夹下，
+    一律以该顶层文件夹名作为唯一权威系列归属（00-散片 / 00-待归档 / 国产传媒除外）。
+    """
+    p = str(raw_path or "").replace("\\", "/").strip()
+    if not p:
+        return ""
+    parts = [seg.strip() for seg in p.split("/") if seg.strip()]
+    if len(parts) < 3:
+        return ""
+    dir_parts = parts[:-1]
+    for i, seg in enumerate(dir_parts):
+        if seg in _AV_TOP_SERIES_FLAT_ROOTS:
+            if i + 1 < len(dir_parts):
+                cand = dir_parts[i + 1]
+                if cand and not cand.startswith("00-") and cand not in _AV_TOP_SERIES_IGNORE_DIRS:
+                    return cand
+            return ""
+        if seg == _AV_TOP_SERIES_CN_ROOT:
+            if i + 2 < len(dir_parts):
+                sub_cat = dir_parts[i + 1]
+                cand = dir_parts[i + 2]
+                if (
+                    sub_cat
+                    and not sub_cat.startswith("00-")
+                    and sub_cat != "国产传媒"
+                    and cand
+                    and not cand.startswith("00-")
+                    and cand not in _AV_TOP_SERIES_IGNORE_DIRS
+                ):
+                    return cand
+            return ""
+    return ""
+
+
 def _norm_provider_id(pids: Dict[str, Any], key: str) -> str:
     if not isinstance(pids, dict):
         return ""
@@ -585,18 +626,15 @@ def _apply_emby_userdata(session, work: Work, ud: Dict[str, Any]) -> None:
             # v3.5.28 远程在看中（Played=False+断点）清存量已看标记，
             # 此前只增不减致虚拟服 Resume 过滤掉真在看的作品
             work.is_played = False
-        if ticks > 0 and ticks > int(work.playback_position_ticks or 0):
-            work.playback_position_ticks = ticks
-            # 无 LastPlayedDate 绝不拿同步时刻冒充观看时间（v2.5.70 全历史扫修）：
-            # 有真实日期且更新才写 last_played_at，无日期保留原值/未知。
+            # V3.5.60 即使断点相同，只要上游带有真实 LastPlayedDate 也交由
+            # record_last_played 按出处权重升级（可覆盖 sync 伪时间、绝不编造）
             lp = _parse_iso_dt(ud.get("LastPlayedDate"))
             if _is_blocked_fake_last(work, lp):
                 lp = None
-            _vl = work.last_played_at
-            if _vl is not None and _vl.tzinfo is None:
-                _vl = _vl.replace(tzinfo=timezone.utc)
             if lp:
                 record_last_played(work, lp, "emby")
+        if ticks > 0 and ticks > int(work.playback_position_ticks or 0):
+            work.playback_position_ticks = ticks
             session.merge(WatchState(work_id=work.work_id, status="watching", progress_seconds=ticks // 10_000_000))
 
 
@@ -792,6 +830,7 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
                 conn.close()
                 return {"status": "skipped", "reason": f"source role/scan disallowed ({source.role})"}
             source_default_domain = str(getattr(source, "default_sync_domain", "film") or "film")
+            source_role = str(getattr(source, "role", "") or "")
             run = SyncRun(source_id=source.source_id, trigger=trigger, dry_run=False, status=SyncRunStatus.RUNNING.value)
             s.add(run)
             s.commit()
@@ -822,6 +861,7 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
     error = ""
     all_complete = True
     seen_resource_ids: set = set()
+    seen_av_emby_item_ids: set = set()
     complete_library_ids: set = set()  # SYNC-03：仅完整扫描的启用库可推进 stale
     touched_tv_works: set = set()
 
@@ -885,7 +925,7 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
                     av_items, _, ok_av = conn.iter_library_items(
                         lib_id,
                         "Movie,Video",
-                        fields="ProviderIds,MediaSources,Path,Tags,Studios,People,PremiereDate,RunTimeTicks,OriginalTitle,Overview,DateCreated,CommunityRating,ImageTags",
+                        fields="ProviderIds,MediaSources,Path,Tags,TagItems,Genres,GenreItems,Studios,People,PremiereDate,RunTimeTicks,OriginalTitle,Overview,DateCreated,CommunityRating,ImageTags",
                         user_id=emby_uid,
                     )
                     lib_ok = bool(ok_av)
@@ -956,6 +996,26 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
                         except Exception:
                             pass
 
+                        _raw_item_tags = list(
+                            dict.fromkeys(
+                                str(t).strip()
+                                for t in [
+                                    *(item.get("Tags") or []),
+                                    *(x.get("Name") for x in (item.get("TagItems") or []) if isinstance(x, dict) and x.get("Name")),
+                                    *(item.get("Genres") or []),
+                                    *(x.get("Name") for x in (item.get("GenreItems") or []) if isinstance(x, dict) and x.get("Name")),
+                                ]
+                                if str(t or "").strip()
+                            )
+                        )
+                        _top_path_series = _extract_top_series_from_av_path(raw_path)
+                        if _top_path_series:
+                            # v3.5.77：顶层系列文件夹最高归属铁律，剔除任何残留旧艺名系列标签，强制归为顶层目录名
+                            _raw_item_tags = [
+                                t for t in _raw_item_tags if not t.startswith("系列:")
+                            ]
+                            _raw_item_tags.append(f"系列:{_top_path_series}")
+
                         w_av, _ = ingest_av_item(
                             s,
                             AvIngestPayload(
@@ -974,14 +1034,26 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
                                 raw_people=raw_people,
                                 studio=studio_name,
                                 release_date=str(item.get("PremiereDate") or "")[:10],
-                                tags=tuple(str(t) for t in (item.get("Tags") or []) if t),
+                                tags=tuple(_raw_item_tags),
                                 emby_subtitle_langs=sub_langs,
                                 provider_ids=item.get("ProviderIds") if isinstance(item.get("ProviderIds"), dict) else None,
                                 image_tags=item.get("ImageTags") if isinstance(item.get("ImageTags"), dict) else None,
                             ),
                             hide_censored_after_cracked=_av_hide_cens,
                         )
-                        # v3.4.8 补回 AV 基本盘简介、评分与 UserData（收藏 / 已看 / 在看进度 / 最近观看时间）
+                        _av_emby_iid = str(item.get("Id") or "").strip()
+                        if _av_emby_iid:
+                            seen_av_emby_item_ids.add(_av_emby_iid)
+                            _av_rvs_seen = s.scalars(
+                                select(ResourceVersion).where(
+                                    ResourceVersion.source_id == source_id,
+                                    ResourceVersion.emby_item_id == _av_emby_iid,
+                                )
+                            ).all()
+                            for _arv in _av_rvs_seen:
+                                _arv.source_library_id = slib.id
+                                seen_resource_ids.add(_arv.resource_id)
+                        # v3.4.8 / v3.5.68 补回 AV 基本盘简介、评分、年份、TMDB/IMDb ID 与 UserData
                         _ov = str(item.get("Overview") or "").strip()
                         if _ov and not (w_av.overview or "").strip():
                             w_av.overview = _ov
@@ -990,6 +1062,37 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
                                 w_av.rating = float(item["CommunityRating"])
                             except Exception:
                                 pass
+                        _py = item.get("ProductionYear")
+                        if not _py and item.get("PremiereDate"):
+                            _pd = str(item.get("PremiereDate") or "")[:4]
+                            if _pd.isdigit():
+                                _py = int(_pd)
+                        if _py and not w_av.year:
+                            try:
+                                w_av.year = int(_py)
+                            except Exception:
+                                pass
+                        _pids = item.get("ProviderIds") if isinstance(item.get("ProviderIds"), dict) else {}
+                        _tmdbid = str(_pids.get("Tmdb") or _pids.get("tmdb") or "").strip()
+                        if _tmdbid and not (w_av.tmdb_id or "").strip():
+                            # v3.5.69：避免 AV 院线三级与常规/午夜库重复片触发 uq_works_tmdb_type 唯一约束中断同步
+                            _tmdb_owner = s.execute(
+                                select(Work.work_id).where(
+                                    Work.tmdb_id == _tmdbid,
+                                    Work.media_type == w_av.media_type,
+                                    Work.work_id != w_av.work_id,
+                                ).limit(1)
+                            ).scalar_one_or_none()
+                            if _tmdb_owner is None:
+                                w_av.tmdb_id = _tmdbid
+                            else:
+                                _mj_av = dict(w_av.meta_json or {})
+                                if _mj_av.get("av_tmdb_id") != _tmdbid:
+                                    _mj_av["av_tmdb_id"] = _tmdbid
+                                    w_av.meta_json = _mj_av
+                        _imdbid = str(_pids.get("Imdb") or _pids.get("imdb") or "").strip()
+                        if _imdbid and not (w_av.imdb_id or "").strip():
+                            w_av.imdb_id = _imdbid
                         ud_av = item.get("UserData") or {}
                         if ud_av.get("IsFavorite"):
                             stats["favorites_synced"] += 1
@@ -1324,16 +1427,46 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
                 w.season_count = int(s_cnt)
             s.commit()
 
-            # 仅当全部媒体库完整扫描时，才对未见资源推进 stale 状态机（永不删除！）
+            # 仅当全部媒体库完整扫描时，才对未见资源推进 stale 状态机
+            # v3.5.77：自有 AV 库（owned_media）挪目录/合并后，若旧 emby_item_id 已在 Emby 消失且
+            # 同文件名已被新路径接管，当场标 long_missing 并退休旧孤儿幽灵卡（迁移收藏/进度至新卡），
+            # 根治「大二学妹 27 集」与旧「我不是学妹 7 集」并存重复的问题。
             if all_complete and complete_library_ids:  # SYNC-03 空库完整扫描也推进
                 existing_rvs = s.scalars(select(ResourceVersion).where(ResourceVersion.source_id == source_id)).all()
+                seen_av_by_fname: Dict[str, uuid.UUID] = {}
+                if source_role == "owned_media":
+                    for _srv in existing_rvs:
+                        if _srv.resource_id in seen_resource_ids and _srv.availability == "current" and (_srv.file_name or "").strip():
+                            seen_av_by_fname[_srv.file_name.strip().lower()] = _srv.work_id
+                moved_av_pairs: List[tuple] = []
                 for rv in existing_rvs:
                     if rv.resource_id in seen_resource_ids:
                         continue
-                    # SYNC-03（v2.5.21）：禁用库/未出现库/未完整库的资源
-                    # 不推进 stale，避免误标缺源。
-                    if rv.source_library_id not in complete_library_ids:
+                    if seen_av_emby_item_ids and (rv.emby_item_id or "") in seen_av_emby_item_ids:
                         continue
+                    # SYNC-03（v2.5.21）：禁用库/未出现库/未完整库的资源不推进 stale；
+                    # 例外：v3.5.77 自有 AV 全量完整扫描时，历史遗留 source_library_id=None 的旧路径幽灵条目
+                    # 若已被新路径同文件名接管，允许直接退役清理。
+                    _is_legacy_av_orphan = (
+                        source_role == "owned_media"
+                        and bool(seen_av_emby_item_ids)
+                        and rv.source_library_id is None
+                    )
+                    if rv.source_library_id not in complete_library_ids and not _is_legacy_av_orphan:
+                        continue
+                    _fn_low = (rv.file_name or "").strip().lower()
+                    _target_wid = seen_av_by_fname.get(_fn_low) if (_fn_low and source_role == "owned_media") else None
+                    if _target_wid is not None and _target_wid != rv.work_id:
+                        _old_w_chk = s.get(Work, rv.work_id)
+                        if _old_w_chk is not None and (
+                            getattr(_old_w_chk, "classification_state", "") == "av"
+                            or (_old_w_chk.primary_category or "") == "AV"
+                        ):
+                            rv.availability = "long_missing"
+                            rv.missing_streak = max(int(rv.missing_streak or 0), 3)
+                            stats["stale_marked"] += 1
+                            moved_av_pairs.append((rv.work_id, _target_wid))
+                            continue
                     new_avail, new_streak = stale_transition(
                         rv.availability, rv.missing_streak, rv.last_seen_at, now, seen=False, complete_scan=True
                     )
@@ -1342,6 +1475,80 @@ def _sync_emby_source_inner(source_name: str = config.SOURCE_NAME, trigger: str 
                         rv.missing_streak = new_streak
                         if new_avail in ("suspected_missing", "long_missing"):
                             stats["stale_marked"] += 1
+                s.flush()
+                if moved_av_pairs:
+                    from ..models.schema import (
+                        AvWorkIdentifier,
+                        AvWorkMeta,
+                        ClassificationDecision,
+                        CollectionItem,
+                        ExternalId,
+                        FileFingerprint,
+                        PosterCache,
+                        UserWorkProjection,
+                        UserWorkState,
+                        WatchState,
+                        WorkSourceMembership,
+                    )
+                    retired_cnt = 0
+                    handled_old: set = set()
+                    for _old_wid, _new_wid in moved_av_pairs:
+                        if _old_wid in handled_old or _old_wid == _new_wid:
+                            continue
+                        handled_old.add(_old_wid)
+                        _rem_cur = s.scalar(
+                            select(func.count(ResourceVersion.resource_id)).where(
+                                ResourceVersion.work_id == _old_wid,
+                                ResourceVersion.availability == "current",
+                            )
+                        ) or 0
+                        if _rem_cur > 0:
+                            continue
+                        _ow = s.get(Work, _old_wid)
+                        _nw = s.get(Work, _new_wid)
+                        if _ow is None or _nw is None:
+                            continue
+                        if _ow.is_favorite and not _nw.is_favorite:
+                            _nw.is_favorite = True
+                        if _ow.is_played and not _nw.is_played:
+                            _nw.is_played = True
+                        if _ow.rewatch_worthy and not _nw.rewatch_worthy:
+                            _nw.rewatch_worthy = True
+                        if _ow.personal_rating is not None and _nw.personal_rating is None:
+                            _nw.personal_rating = _ow.personal_rating
+                        if (_ow.personal_note or "").strip() and not (_nw.personal_note or "").strip():
+                            _nw.personal_note = _ow.personal_note
+                        if int(_ow.playback_position_ticks or 0) > int(_nw.playback_position_ticks or 0):
+                            _nw.playback_position_ticks = _ow.playback_position_ticks
+                        for _ci in s.scalars(select(CollectionItem).where(CollectionItem.work_id == _old_wid)).all():
+                            _dup_ci = s.scalar(
+                                select(CollectionItem).where(
+                                    CollectionItem.collection_id == _ci.collection_id,
+                                    CollectionItem.work_id == _new_wid,
+                                )
+                            )
+                            if _dup_ci is None:
+                                _ci.work_id = _new_wid
+                            else:
+                                s.delete(_ci)
+                        for _tbl in (
+                            AvWorkIdentifier,
+                            FileFingerprint,
+                            ClassificationDecision,
+                            WorkSourceMembership,
+                            ExternalId,
+                            UserWorkProjection,
+                            UserWorkState,
+                            WatchState,
+                            PosterCache,
+                            AvWorkMeta,
+                            ResourceVersion,
+                        ):
+                            for _rec in s.scalars(select(_tbl).where(_tbl.work_id == _old_wid)).all():
+                                s.delete(_rec)
+                        s.delete(_ow)
+                        retired_cnt += 1
+                    stats["ghosts_retired"] = retired_cnt
                 s.commit()
     except Exception as exc:  # noqa: BLE001
         error = f"{type(exc).__name__}: {exc}"

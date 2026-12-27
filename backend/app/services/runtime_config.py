@@ -19,7 +19,7 @@ from ..models.schema import AppState
 
 STATE_KEY = "runtime_config"
 DEFAULT_NO_PROXY = (
-    "localhost,127.0.0.1,host.docker.internal,192.168.1.10,100.64.0.10,"
+    "localhost,127.0.0.1,host.docker.internal,192.168.1.100,100.64.0.10,"
     "192.168.0.0/16,10.0.0.0/8,172.16.0.0/12,100.64.0.0/10"
 )
 
@@ -148,7 +148,7 @@ def _validate(key: str, raw: Any) -> Any:
     if kind == "host" and val:
         import re as _re
         if not _re.fullmatch(r"[A-Za-z0-9.\-]+(:\d{1,5})?", val):
-            raise ValueError(f"{key} 须是主机:端口格式（如 192.168.1.10:18097），不要带 http:// 或路径")
+            raise ValueError(f"{key} 须是主机:端口格式（如 192.168.1.100:18097），不要带 http:// 或路径")
         if ":" in val and not (1 <= int(val.rsplit(":", 1)[1]) <= 65535):
             raise ValueError(f"{key} 端口须在 1–65535 之间")
     return val
@@ -333,7 +333,7 @@ def public_runtime_config() -> Dict[str, Any]:
         {"title": "Vidora 挂载（虚拟服对外身份）", "items": [
             _item(overrides, "emby_server_name", "服务器名称", "Vidora 里显示的服名"),
             _item(overrides, "emby_username", "登录用户名", "Vidora 添加服务器时填的用户名，改后播放器侧也要同步改"),
-            _item(overrides, "mount_lan_host", "挂载地址 · 局域网主机", "挂载指南六个地址的数据源：改这里，指南三模式局域网地址全更新（主机:端口）", "192.168.1.10:18097"),
+            _item(overrides, "mount_lan_host", "挂载地址 · 局域网主机", "挂载指南六个地址的数据源：改这里，指南三模式局域网地址全更新（主机:端口）", "192.168.1.100:18097"),
             _item(overrides, "mount_tailscale_host", "挂载地址 · Tailscale 主机", "改这里，指南三模式 Tailscale 地址全更新；留空则指南不显示 Tailscale 行", "100.64.0.10:18097"),
             _item(overrides, "emby_password", "登录密码", "留空不改；当前内网免密时可不设"),
             {"key": "virtual_media_source", "label": "虚拟播放源", "secret": False,
@@ -343,8 +343,8 @@ def public_runtime_config() -> Dict[str, Any]:
             _readonly("supported_players", "目前支持的播放器", "Vidora · SenPlayer · Infuse", "老板真机测试均可挂载播放；标准 Emby 协议播放器亦可尝试"),
         ]},
         {"title": "网络代理（出站请求）", "items": [
-            _item(overrides, "http_proxy", "HTTP 代理", "Trakt / TMDB / 海报走此代理；外部 Emby 按每条线路规则（默认直连，线路设为走代理/优先时才用此地址）", "http://192.168.1.10:7890"),
-            _item(overrides, "https_proxy", "HTTPS 代理", "通常与 HTTP 代理填同一个", "http://192.168.1.10:7890"),
+            _item(overrides, "http_proxy", "HTTP 代理", "Trakt / TMDB / 海报走此代理；外部 Emby 按每条线路规则（默认直连，线路设为走代理/优先时才用此地址）", "http://192.168.1.66:7899"),
+            _item(overrides, "https_proxy", "HTTPS 代理", "通常与 HTTP 代理填同一个", "http://192.168.1.66:7899"),
             _item(overrides, "no_proxy", "不走代理（NO_PROXY）", "填了代理而此项留空时，自动绕过本机/局域网/Tailscale 地址"),
         ]},
         {"title": "部署级（改需动 compose 并重启容器）", "items": [

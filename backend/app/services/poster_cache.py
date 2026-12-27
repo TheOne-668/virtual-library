@@ -446,3 +446,163 @@ def start_poster_hd_upgrade_async(
     t = threading.Thread(target=_run, name="poster-hd-upgrade", daemon=True)
     t.start()
     return {"started": True, **get_poster_hd_upgrade_status()}
+
+
+# ---------------- C26 AV 容器画幅无损适配与异形图高斯模糊合成 ----------------
+
+_ASPECT_DIMS: Dict[str, Tuple[int, int]] = {
+    "avl169": (960, 540),
+    "avl32": (960, 640),
+    "avp23": (600, 900),
+}
+
+
+def aspect_tag_for(target_aspect: str, landscape_ratio: str = "16:9") -> str:
+    if str(target_aspect or "").strip().lower() == "portrait":
+        return "avp23"
+    return "avl32" if str(landscape_ratio or "").strip() == "3:2" else "avl169"
+
+
+def parse_aspect_from_params(aspect: str = "", ratio: str = "", tag: str = "") -> Optional[str]:
+    """从查询参数或 ImageTag 中解析目标画幅档位：avl169 | avl32 | avp23 | None。"""
+    a = str(aspect or "").strip().lower()
+    r = str(ratio or "").strip()
+    if a in ("avl169", "avl32", "avp23"):
+        return a
+    if a in ("landscape", "wide"):
+        return "avl32" if r == "3:2" else "avl169"
+    if a in ("portrait", "tall"):
+        return "avp23"
+    t = str(tag or "").strip().lower()
+    for code in ("avl169", "avl32", "avp23"):
+        if code in t:
+            return code
+    return None
+
+
+def _image_dimensions(content: bytes) -> Optional[Tuple[int, int]]:
+    try:
+        import io
+        from PIL import Image
+
+        with Image.open(io.BytesIO(content)) as im:
+            return int(im.width), int(im.height)
+    except Exception:
+        return None
+
+
+def adapt_poster_to_aspect(
+    content: bytes,
+    *,
+    aspect_code: str,
+) -> Tuple[bytes, str]:
+    """C26 异形图无损适配：
+    - 源图与目标容器比例相近（差异 <= 16%）时温和等比铺满，不留黑边；
+    - 异形源图（如竖图进横版菜单，或横图进竖版菜单）采用「高斯模糊压暗底图 + 完整居中叠放原图」，
+      确保网格 100% 统一比例、主体人物 100% 不切脸不变形。
+    """
+    dims = _ASPECT_DIMS.get(aspect_code)
+    if not dims or not content:
+        return content, "image/jpeg"
+    tw, th = dims
+    target_ratio = tw / th
+    try:
+        import io
+        from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+
+        with Image.open(io.BytesIO(content)) as src_im:
+            im = ImageOps.exif_transpose(src_im).convert("RGB")
+            sw, sh = im.size
+            if sw <= 0 or sh <= 0:
+                return content, "image/jpeg"
+            src_ratio = sw / sh
+            ratio_diff = abs(src_ratio - target_ratio) / target_ratio
+
+            if ratio_diff <= 0.16:
+                out = ImageOps.fit(im, (tw, th), method=Image.Resampling.LANCZOS, centering=(0.5, 0.35))
+            else:
+                # 1. 高斯模糊压暗铺满底图
+                bg = ImageOps.fit(im, (tw, th), method=Image.Resampling.BILINEAR, centering=(0.5, 0.5))
+                bg = bg.filter(ImageFilter.GaussianBlur(radius=22))
+                bg = ImageEnhance.Brightness(bg).enhance(0.52)
+
+                # 2. 居中完整缩放原图（绝不裁切人脸与标题）
+                scale = min(tw / sw, th / sh)
+                nw = max(1, int(round(sw * scale)))
+                nh = max(1, int(round(sh * scale)))
+                fg = im.resize((nw, nh), Image.Resampling.LANCZOS)
+
+                ox = (tw - nw) // 2
+                oy = (th - nh) // 2
+                bg.paste(fg, (ox, oy))
+                out = bg
+
+            buf = io.BytesIO()
+            out.save(buf, format="JPEG", quality=90, optimize=True)
+            return buf.getvalue(), "image/jpeg"
+    except Exception:
+        return content, "image/jpeg"
+
+
+def get_or_fetch_adapted_av_poster(
+    session,
+    work: Work,
+    *,
+    aspect_code: str,
+) -> Optional[Tuple[bytes, str]]:
+    """按目标容器画幅获取（并缓存）AV 作品适配封面：
+    1. 优先命中磁盘已适配缓存；
+    2. 横版优先择优取宽图（Backdrop 优先，若宽>高用之，否则 Primary）；竖版优先取竖图；
+    3. 调用 adapt_poster_to_aspect 原子落盘缓存，后续 0ms 读盘。
+    """
+    if aspect_code not in _ASPECT_DIMS:
+        return get_or_fetch_poster(session, work, img_type="Primary")
+
+    wid = str(work.work_id)
+    cache_fp = config.POSTER_DIR / "av" / f"{wid}_primary_{aspect_code}.jpg"
+    try:
+        if cache_fp.is_file() and cache_fp.stat().st_size > 200:
+            return cache_fp.read_bytes(), "image/jpeg"
+    except OSError:
+        pass
+
+    want_landscape = aspect_code in ("avl169", "avl32")
+    chosen: Optional[Tuple[bytes, str]] = None
+
+    if want_landscape:
+        bd = get_or_fetch_poster(session, work, img_type="Backdrop")
+        if bd:
+            d = _image_dimensions(bd[0])
+            if d and d[0] > d[1]:
+                chosen = bd
+        if chosen is None:
+            pri = get_or_fetch_poster(session, work, img_type="Primary")
+            if pri:
+                chosen = pri
+            elif bd:
+                chosen = bd
+    else:
+        pri = get_or_fetch_poster(session, work, img_type="Primary")
+        if pri:
+            chosen = pri
+        else:
+            bd = get_or_fetch_poster(session, work, img_type="Backdrop")
+            if bd:
+                chosen = bd
+
+    if not chosen:
+        return None
+
+    with path_lock(cache_fp):
+        try:
+            if cache_fp.is_file() and cache_fp.stat().st_size > 200:
+                return cache_fp.read_bytes(), "image/jpeg"
+        except OSError:
+            pass
+        adapted_bytes, ctype = adapt_poster_to_aspect(chosen[0], aspect_code=aspect_code)
+        try:
+            atomic_write_bytes(cache_fp, adapted_bytes)
+        except OSError:
+            pass
+        return adapted_bytes, ctype
+
