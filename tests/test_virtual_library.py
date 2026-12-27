@@ -543,24 +543,28 @@ class VirtualLibraryTest(unittest.TestCase):
         tok = self.client.post("/emby/Users/AuthenticateByName", json={"Username": "TheOne", "Pw": ""}).json()["AccessToken"]
         ehdrs = {"X-Emby-Token": tok}
 
-        # 1. 收紧准入：9 分未标重刷 -> 不进入「百看不厌」；午夜剧场打 10 分 -> 不串入普通「百看不厌」
+        # 1. 方案 C 准入：9 分及以上自动进「百看不厌」；8 分未标重刷 -> 不进；午夜剧场打 10 分 -> 不串入常规「百看不厌」
         batch_intake_items(
             [
-                {"media_type": "movie", "title": "沉重九分神作", "year": 2019, "tmdb_id": "556601", "origin_country": ["US"]},
+                {"media_type": "movie", "title": "九分佳作", "year": 2019, "tmdb_id": "556601", "origin_country": ["US"]},
+                {"media_type": "movie", "title": "八分好片", "year": 2020, "tmdb_id": "556603", "origin_country": ["US"]},
                 {"media_type": "movie", "title": "午夜十分片", "year": 2021, "tmdb_id": "556602", "genres": ["情色"]},
             ],
             intake_kind="manual",
         )
         all_w = self.client.get("/api/v1/works?page_size=100&adult_mode=all", headers=hdrs).json()["items"]
         w9 = next(w for w in all_w if w["tmdb_id"] == "556601")
+        w8 = next(w for w in all_w if w["tmdb_id"] == "556603")
         w_ad = next(w for w in all_w if w["tmdb_id"] == "556602")
         self.client.patch(f"/api/v1/works/{w9['work_id']}/review", json={"personal_rating": 9, "rewatch_worthy": False}, headers=hdrs)
+        self.client.patch(f"/api/v1/works/{w8['work_id']}/review", json={"personal_rating": 8, "rewatch_worthy": False}, headers=hdrs)
         self.client.patch(f"/api/v1/works/{w_ad['work_id']}/review", json={"personal_rating": 10, "rewatch_worthy": True}, headers=hdrs)
 
         rw_list = self.client.get("/api/v1/works?category=百看不厌", headers=hdrs).json()["items"]
         rw_tmdbs = {w["tmdb_id"] for w in rw_list}
         self.assertIn("335984", rw_tmdbs)      # 10分欧美电影
-        self.assertNotIn("556601", rw_tmdbs)   # 9分未标重刷不入
+        self.assertIn("556601", rw_tmdbs)      # 9分自动进百看不厌（方案 C）
+        self.assertNotIn("556603", rw_tmdbs)   # 8分未标重刷不入
         self.assertNotIn("556602", rw_tmdbs)   # 午夜剧场彻底隔离
 
         # 2. 内部双维切片（电影 + 音画试机 / 10分殿堂）与久违重温排序

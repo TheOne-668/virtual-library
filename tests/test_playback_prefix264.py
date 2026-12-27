@@ -35,12 +35,12 @@ def test_prefix_no_mode_unchanged():
 
 class _FakeUrl:
     scheme = "http"
-    netloc = "192.168.1.10:18097"
+    netloc = "192.168.1.100:18097"
 
 
 class _FakeRequest:
     def __init__(self, mode):
-        self.headers = {"host": "192.168.1.10:18097"}
+        self.headers = {"host": "192.168.1.100:18097"}
         self.url = _FakeUrl()
         self.scope = {"vl_emby_mode": mode}
 
@@ -49,9 +49,9 @@ def test_absolutize_three_modes():
     for mode, slug in MODES:
         req = _FakeRequest(mode)
         assert _absolutize(req, "/emby/Videos/x/stream.mkv") == \
-            f"http://192.168.1.10:18097/{slug}/emby/Videos/x/stream.mkv"
+            f"http://192.168.1.100:18097/{slug}/emby/Videos/x/stream.mkv"
         assert _absolutize(req, f"/{slug}/emby/StreamProxy/k/master.m3u8") == \
-            f"http://192.168.1.10:18097/{slug}/emby/StreamProxy/k/master.m3u8"
+            f"http://192.168.1.100:18097/{slug}/emby/StreamProxy/k/master.m3u8"
 
 
 def test_media_sources_and_subtitle_prefixed():

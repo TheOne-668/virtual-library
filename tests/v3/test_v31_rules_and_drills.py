@@ -123,7 +123,7 @@ def test_v31_source_calibrator_mp_integration_and_porn_disabled_resilience(tmp_p
             for n in ("守候（直连）", "HDSky", "影视服（直连）", "TheOne（影视）", "MDL（直连）", "UHD")
         ]
         s_porn1 = Source(kind="emby_provider", name="Porn服（直连）", base_url="https://p.pornemby.org", role="owned_media", default_sync_domain="film", enabled=True)
-        s_porn2 = Source(kind="emby_provider", name="🔞Porn", base_url="http://192.168.31.24:19880", role="owned_media", default_sync_domain="film", enabled=True)
+        s_porn2 = Source(kind="emby_provider", name="🔞Porn", base_url="http://192.168.1.24:19880", role="owned_media", default_sync_domain="film", enabled=True)
         s_mp = Source(kind="mp", name="MoviePilot订阅中心", role="owned_media", default_sync_domain="film", enabled=True)
         s.add_all([s_main, *providers, s_porn1, s_porn2, s_mp])
         s.flush()

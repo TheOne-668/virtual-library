@@ -16,9 +16,9 @@ def test_filter_modes():
     assert len(filter_favorite_persons(ITEMS))==3
 
 def test_mount_host_validate():
-    assert _validate("mount_lan_host","192.168.1.10:18097")=="192.168.1.10:18097"
+    assert _validate("mount_lan_host","192.168.1.100:18097")=="192.168.1.100:18097"
     assert _validate("mount_tailscale_host","")==""
     with pytest.raises(ValueError):
-        _validate("mount_lan_host","http://192.168.1.10:18097")
+        _validate("mount_lan_host","http://192.168.1.100:18097")
     with pytest.raises(ValueError):
-        _validate("mount_lan_host","192.168.1.10:99999")
+        _validate("mount_lan_host","192.168.1.100:99999")

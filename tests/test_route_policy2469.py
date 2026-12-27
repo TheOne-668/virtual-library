@@ -108,7 +108,7 @@ def test_post_502_does_not_switch_but_transport_does():
 
 
 def test_private_forced_direct_even_proxy_mode():
-    for url in ("http://192.168.1.10:8096/emby", "http://host.docker.internal:8096/emby",
+    for url in ("http://192.168.1.100:8096/emby", "http://host.docker.internal:8096/emby",
                 "http://100.64.0.10:8096/emby", "http://localhost:8096/emby",
                 "http://10.0.0.5:8096/emby", "http://172.16.1.2:8096/emby"):
         assert rp.is_forced_direct(url), url

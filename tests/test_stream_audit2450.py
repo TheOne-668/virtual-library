@@ -96,7 +96,7 @@ class _FakeClient:
 
 def _fake_request(method="GET"):
     return SimpleNamespace(method=method, headers={},
-                           url=SimpleNamespace(hostname="192.168.1.10"))
+                           url=SimpleNamespace(hostname="192.168.1.100"))
 
 
 def test_proxy_401_403_switches_candidate(monkeypatch):

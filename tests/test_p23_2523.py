@@ -57,8 +57,8 @@ def test_runtime_config_cas_conflict_and_rev():
 
 
 def test_outbound_user_service_url_guard():
-    assert validate_user_service_url("http://192.168.1.10:8096/") == \
-        "http://192.168.1.10:8096"
+    assert validate_user_service_url("http://192.168.1.100:8096/") == \
+        "http://192.168.1.100:8096"
     assert validate_user_service_url("http://100.64.0.10:3001")
     for bad in ("http://169.254.169.254/latest/meta-data",
                 "http://metadata.google.internal/",
