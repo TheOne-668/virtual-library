@@ -3,25 +3,15 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { vlApi } from '../../api/client'
 import { useBtnFeedback } from '../../composables/useBtnFeedback'
 import { useAppStore } from '../../stores/app'
-import { spaceLabel, spaceToAdultMode, type Space } from '../../types/vl'
-
-// 按空间分桶的客户端 SWR 缓存（跨路由切回与切模式 0ms 秒显，后台静默刷新）
-interface SpaceMappingCacheEntry {
-  vRes?: any
-  sRes?: any
-}
-const mappingSpaceCache: Partial<Record<Space, SpaceMappingCacheEntry>> = {}
-let mappingPrefetchedFor = ''
+import { spaceLabel, spaceToAdultMode } from '../../types/vl'
 
 const store = useAppStore()
 const fb = useBtnFeedback()
 const loading = ref(false)
-const loadingSub = ref(false)
 const saving = ref(false)
 const savingSub = ref(false)
 const mainDirty = ref(false)
 const subDirty = ref(false)
-let loadSeq = 0
 
 interface MainViewItem {
   name: string
@@ -99,107 +89,32 @@ function subKindLabel(kind?: string): string {
   return '智能情景合集'
 }
 
-function applyViewsData(vRes: any) {
-  granularity.value = vRes?.granularity === 'coarse' ? 'coarse' : 'fine'
-  displayModes.value = { ...(vRes?.display_modes || {}) }
-  mainItems.value = (vRes?.items || []).map((x: any) => ({
-    ...x,
-    rename_key: x.rename_key || x.promoted_id || x.name,
-    display_name: x.display_name || x.name,
-    visible: x.visible !== false,
-  }))
-  mainDirty.value = false
-  renamingKey.value = null
-}
-
-function applySublistsData(sRes: any) {
-  containers.value = sRes?.containers || []
-  if (containers.value.length > 0 && !containers.value.some((c) => c.key === activeSubKey.value)) {
-    activeSubKey.value = containers.value[0].key
-  }
-  subDirty.value = false
-}
-
-function prefetchOtherSpaces(currentSp: Space) {
-  const key = `${currentSp}:${store.allowedSpaces.join(',')}`
-  if (mappingPrefetchedFor === key) return
-  mappingPrefetchedFor = key
-  const others = store.allowedSpaces.filter((sp) => sp !== currentSp)
-  if (!others.length) return
-  window.setTimeout(() => {
-    for (const sp of others) {
-      if (mappingSpaceCache[sp]?.vRes && mappingSpaceCache[sp]?.sRes) continue
-      void vlApi
-        .getEmbyViews(sp)
-        .then((vRes) => {
-          mappingSpaceCache[sp] = { ...(mappingSpaceCache[sp] || {}), vRes }
-          return vlApi.getMappingSublists(sp).catch(() => null)
-        })
-        .then((sRes) => {
-          if (sRes) mappingSpaceCache[sp] = { ...(mappingSpaceCache[sp] || {}), sRes }
-        })
-        .catch(() => {})
+async function loadAll() {
+  loading.value = true
+  try {
+    const [vRes, sRes] = await Promise.all([
+      vlApi.getEmbyViews(store.currentSpace),
+      vlApi.getMappingSublists(store.currentSpace).catch(() => ({ containers: [] })),
+    ])
+    granularity.value = vRes?.granularity === 'coarse' ? 'coarse' : 'fine'
+    displayModes.value = { ...(vRes?.display_modes || {}) }
+    mainItems.value = (vRes?.items || []).map((x: any) => ({
+      ...x,
+      rename_key: x.rename_key || x.promoted_id || x.name,
+      display_name: x.display_name || x.name,
+      visible: x.visible !== false,
+    }))
+    containers.value = sRes?.containers || []
+    if (containers.value.length > 0 && !containers.value.some((c) => c.key === activeSubKey.value)) {
+      activeSubKey.value = containers.value[0].key
     }
-  }, 450)
-}
-
-async function loadAll(forceFresh = false) {
-  const sp = store.currentSpace
-  const seq = ++loadSeq
-  const cached = !forceFresh ? mappingSpaceCache[sp] : undefined
-
-  // SWR 瞬切：有缓存立即渲染，不清空不白屏
-  if (cached?.vRes) {
-    applyViewsData(cached.vRes)
+    mainDirty.value = false
+    subDirty.value = false
+    renamingKey.value = null
+  } catch (err: any) {
+    store.toast(err?.message || '读取映射设置失败', 'error')
+  } finally {
     loading.value = false
-  } else {
-    loading.value = true
-  }
-  if (cached?.sRes) {
-    applySublistsData(cached.sRes)
-    loadingSub.value = false
-  } else {
-    loadingSub.value = true
-  }
-
-  // 主映射与子片单解耦并行：主映射先返回先渲染，不再被子片单阻塞
-  const pViews = vlApi
-    .getEmbyViews(sp)
-    .then((vRes) => {
-      mappingSpaceCache[sp] = { ...(mappingSpaceCache[sp] || {}), vRes }
-      if (seq === loadSeq && store.currentSpace === sp && !mainDirty.value) {
-        applyViewsData(vRes)
-      }
-    })
-    .catch((err: any) => {
-      if (seq === loadSeq && store.currentSpace === sp && !cached?.vRes) {
-        store.toast(err?.message || '读取映射设置失败', 'error')
-      }
-    })
-    .finally(() => {
-      if (seq === loadSeq) loading.value = false
-    })
-
-  const pSubs = vlApi
-    .getMappingSublists(sp)
-    .then((sRes) => {
-      mappingSpaceCache[sp] = { ...(mappingSpaceCache[sp] || {}), sRes }
-      if (seq === loadSeq && store.currentSpace === sp && !subDirty.value) {
-        applySublistsData(sRes)
-      }
-    })
-    .catch(() => {
-      if (seq === loadSeq && store.currentSpace === sp && !cached?.sRes) {
-        applySublistsData({ containers: [] })
-      }
-    })
-    .finally(() => {
-      if (seq === loadSeq) loadingSub.value = false
-    })
-
-  await Promise.all([pViews, pSubs])
-  if (seq === loadSeq && store.currentSpace === sp) {
-    prefetchOtherSpaces(sp)
   }
 }
 
@@ -324,8 +239,7 @@ async function onSaveMain(reset = false) {
       { loadingLabel: reset ? '重置中…' : '保存中…', okLabel: reset ? '✓ 已恢复默认' : '✓ 已保存' },
     )
     store.toast(reset ? '已恢复默认映射配置' : `已保存「${spaceLabel(store.currentSpace)}」主映射设置`)
-    delete mappingSpaceCache[store.currentSpace]
-    await loadAll(true)
+    await loadAll()
   } catch (err: any) {
     store.toast(err?.message || '保存映射设置失败', 'error')
   } finally {
@@ -345,8 +259,7 @@ async function onSaveSublist() {
       okLabel: '✓ 已保存顺序',
     })
     store.toast(`已保存「${c.name}」子片单顺序与显隐`)
-    delete mappingSpaceCache[store.currentSpace]
-    await loadAll(true)
+    await loadAll()
   } catch (err: any) {
     store.toast(err?.message || '保存子列表失败', 'error')
   } finally {
@@ -361,8 +274,7 @@ async function onTogglePromote(boxsetId: string, promoted: boolean, label: strin
       okLabel: promoted ? '✓ 已升主' : '✓ 已撤回',
     })
     store.toast(promoted ? `已将「${label}」升为主映射` : `已将「${label}」撤回至原合集内`)
-    delete mappingSpaceCache[store.currentSpace]
-    await loadAll(true)
+    await loadAll()
   } catch (err: any) {
     store.toast(err?.message || '切换升主状态失败', 'error')
   }
@@ -529,12 +441,9 @@ onMounted(loadAll)
     </div>
 
     <!-- 二、片单合集 · 内部子片单编排（整行拖拽 + 显隐 + 一键升为主映射） -->
-    <div v-if="containers.length > 0 || loadingSub" id="sublistCard" class="card">
+    <div v-if="containers.length > 0" id="sublistCard" class="card">
       <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px">
-        <h2 class="card-title" style="margin:0">
-          片单合集 · 内部子片单编排（按住拖拽调序 / 显隐 / 升为主映射）
-          <span v-if="loadingSub" class="note" style="font-weight:400;margin-left:8px">同步中…</span>
-        </h2>
+        <h2 class="card-title" style="margin:0">片单合集 · 内部子片单编排（按住拖拽调序 / 显隐 / 升为主映射）</h2>
         <div style="display:flex;align-items:center;gap:8px">
           <span v-if="subDirty" class="pill amber">有未保存改动</span>
           <button

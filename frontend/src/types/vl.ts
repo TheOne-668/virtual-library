@@ -260,33 +260,11 @@ export interface SmartPlaylistSummary {
 export interface TombstoneItem {
   tombstone_id: string
   scope: string
-  is_purged_fingerprint?: boolean
-  space?: string
   work_id: string | null
   title: string
   year: number | null
-  media_type?: string
-  primary_category?: string
-  primary_av_category?: string
-  canonical_code?: string
-  category_label?: string
-  reason_kind?: string
-  reason_label?: string
-  poster_url?: string
   reason: string
-  identity_fingerprint?: string
   created_at: string
-}
-
-export interface TombstonesEnrichedResponse {
-  items: TombstoneItem[]
-  total: number
-  total_in_space: number
-  purged_fingerprints: number
-  facets: {
-    by_reason: Record<string, number>
-    by_category: Record<string, number>
-  }
 }
 
 export interface AvdbConfig {

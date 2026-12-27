@@ -16,7 +16,6 @@ const loading = ref(false)
 const loadedOnce = ref(false)
 const data = ref<WatchQueueResponse | null>(null)
 const closedGroups = ref<Record<string, boolean>>({})
-const queueSpaceCache: Record<string, WatchQueueResponse> = {}
 let reqSeq = 0
 
 const isAv = computed(() => store.currentSpace === 'av')
@@ -94,27 +93,15 @@ const filteredGroups = computed(() => {
 })
 
 async function loadQueue(silent = false) {
-  const sp = store.currentSpace
-  const bk = bucket.value
-  const kw = q.value.trim()
-  const ck = `${sp}:${bk}`
   const seq = ++reqSeq
-  const cached = !kw ? queueSpaceCache[ck] : undefined
-  if (cached) {
-    data.value = cached
-    loadedOnce.value = true
-    loading.value = false
-  } else if (!silent && !loadedOnce.value) {
-    loading.value = true
-  }
+  if (!silent && !loadedOnce.value) loading.value = true
   try {
-    const res = await vlApi.getWatchQueue(sp, bk, kw)
-    if (!kw) queueSpaceCache[ck] = res
-    if (seq !== reqSeq || store.currentSpace !== sp) return
+    const res = await vlApi.getWatchQueue(store.currentSpace, bucket.value, q.value.trim())
+    if (seq !== reqSeq) return
     data.value = res
     loadedOnce.value = true
   } catch (err: any) {
-    if (seq === reqSeq && !cached) store.toast(err?.message || '读取追看队列失败', 'error')
+    if (seq === reqSeq) store.toast(err?.message || '读取追看队列失败', 'error')
   } finally {
     if (seq === reqSeq) loading.value = false
   }

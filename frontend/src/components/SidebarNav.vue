@@ -180,10 +180,8 @@ async function onSwitchSpace(sp: Space) {
   if (hasCrossSpaceQuery && (route.path === '/library' || route.path === '/')) {
     await router.replace('/')
   }
-  if (currentNavGroup() !== 'settings') {
+  if (!route.path.startsWith('/settings')) {
     focusSidebar('watchmy')
-  } else {
-    openGroups.settings = true
   }
 }
 

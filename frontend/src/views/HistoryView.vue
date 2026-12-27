@@ -106,26 +106,13 @@ const groupedByDay = computed(() => {
   return list
 })
 
-const historySpaceCache: Record<string, { items: any[]; total: number; stats: any }> = {}
-
 async function loadHistory(silent = false) {
-  const sp = store.currentSpace
-  const isClean = !f.q.trim() && !f.media_type && !f.category && !f.genre && !f.status && !f.source && !f.year && page.value === 1
   const seq = ++reqSeq
-  const cached = isClean ? historySpaceCache[sp] : undefined
-  if (cached) {
-    items.value = cached.items
-    total.value = cached.total
-    stats.value = cached.stats
-    loadedOnce.value = true
-    loading.value = false
-  } else if (!silent && !loadedOnce.value) {
-    loading.value = true
-  }
+  if (!silent && !loadedOnce.value) loading.value = true
   try {
-    const res = await vlApi.listHistory(sp, {
+    const res = await vlApi.listHistory(store.currentSpace, {
       q: f.q.trim() || undefined,
-      media_type: sp === 'av' ? undefined : f.media_type || undefined,
+      media_type: isAv.value ? undefined : f.media_type || undefined,
       category: f.category || undefined,
       genre: f.genre || undefined,
       status: f.status || undefined,
@@ -134,16 +121,13 @@ async function loadHistory(silent = false) {
       page: page.value,
       page_size: pageSize,
     })
-    if (isClean) {
-      historySpaceCache[sp] = { items: res.items || [], total: res.total || 0, stats: res.stats || null }
-    }
-    if (seq !== reqSeq || store.currentSpace !== sp) return
+    if (seq !== reqSeq) return
     items.value = res.items || []
     total.value = res.total || 0
     stats.value = res.stats || null
     loadedOnce.value = true
   } catch (err: any) {
-    if (seq === reqSeq && !cached) store.toast(err?.message || '读取观看历史失败', 'error')
+    if (seq === reqSeq) store.toast(err?.message || '读取观看历史失败', 'error')
   } finally {
     if (seq === reqSeq) loading.value = false
   }
@@ -162,18 +146,10 @@ function resetFilters() {
 }
 
 watch(
-  () => store.currentSpace,
+  () => [store.currentSpace, store.workMutatedTick],
   () => {
     page.value = 1
     if (store.currentSpace === 'av') f.media_type = ''
-    loadHistory(true)
-  },
-)
-
-watch(
-  () => store.workMutatedTick,
-  () => {
-    // C18：详情内操作后停留在当前页码，不强行跳回第 1 页
     loadHistory(true)
   },
 )

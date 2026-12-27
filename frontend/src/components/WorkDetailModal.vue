@@ -68,7 +68,7 @@ const FILM_CATEGORIES = ['电影', '电视剧', '动漫', '国漫', '日漫', '�
 const REGION_CATS = ['', '大陆', '港台', '日本', '韩国', '欧美', '其他']
 const AV_SUB_CATS = [
   '有码', '无码流出', '无码破解', '原生无码', '日系素人', 'FC2',
-  '国产传媒', '网红博主', '探花约拍', '私拍自拍', '成人短剧',
+  '国产传媒', '网红博主', '探花约拍', '私拍自拍',
   '中文主播', '韩国 BJ', '欧美主播',
   '欧美厂牌', '欧美素人', '2D 里番', '3D 动漫', 'VR专区', 'AV院线三级',
 ]
@@ -863,8 +863,8 @@ function fmtSize(bytes?: number) {
                   <span v-else-if="(detail as any).provider_availability === 'missing'" class="sbadge warn">源池全无资源</span>
                   <span v-else-if="detail.asset_status !== 'owned'" class="sbadge">源池未探测</span>
                   <span v-if="detail.best_quality" class="sbadge">{{ detail.best_quality }}</span>
-                  <span v-if="detail.watch?.bucket" class="sbadge purple">
-                    {{ isAv ? '状态' : '追看' }} <b>{{ detail.watch.bucket === 'watching' ? '观看中' : detail.watch.bucket === 'queued' ? '待观看' : detail.watch.bucket === 'caught_up' ? '已追平' : detail.watch.bucket === 'snoozed' ? '已搁置' : '已看完' }}</b>
+                  <span v-if="!isAv && detail.watch?.bucket" class="sbadge purple">
+                    追看 <b>{{ detail.watch.bucket === 'watching' ? '观看中' : detail.watch.bucket === 'queued' ? '待观看' : detail.watch.bucket === 'caught_up' ? '已追平' : detail.watch.bucket === 'snoozed' ? '已搁置' : '已看完' }}</b>
                   </span>
                   <span v-if="detail.watch?.bucket === 'watching' && detail.media_type !== 'movie'" class="sbadge">
                     已看 {{ detail.watch.ep_played || 0 }}/{{ detail.watch.ep_aired || 0 }} · 还差 {{ detail.watch.ep_remaining || 0 }} 集

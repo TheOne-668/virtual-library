@@ -8,7 +8,7 @@ routes = (root/"backend/app/api/v1/routes.py").read_text()
 def test_ssrf_guard_rejects():
     from app.services.http_guard import validate_public_https_url
     for bad in ("http://www.douban.com/x", "https://127.0.0.1/x",
-                "https://192.168.1.10:18097/x", "https://169.254.169.254/latest",
+                "https://192.168.1.100:18097/x", "https://169.254.169.254/latest",
                 "https://evil.example.com/x", "https://www.douban.com:8443/x"):
         with pytest.raises(ValueError):
             validate_public_https_url(bad, allowed_hosts=("douban.com", "imdb.com", "trakt.tv"))

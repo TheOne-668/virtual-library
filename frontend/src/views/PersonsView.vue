@@ -39,28 +39,14 @@ function toggleExpand(pid: string) {
   expandedCards[pid] = !expandedCards[pid]
 }
 
-const personsSpaceCache: Record<string, FavoritePerson[]> = {}
-let personsSeq = 0
-
 async function loadPersons() {
-  const sp = store.currentSpace
-  const seq = ++personsSeq
-  const cached = personsSpaceCache[sp]
-  if (cached) {
-    persons.value = cached
-    loading.value = false
-  } else {
-    loading.value = true
-  }
+  loading.value = true
   try {
-    const list = await vlApi.listFavoritePersons(sp)
-    personsSpaceCache[sp] = list
-    if (seq !== personsSeq || store.currentSpace !== sp) return
-    persons.value = list
+    persons.value = await vlApi.listFavoritePersons(store.currentSpace)
   } catch (err: any) {
-    if (seq === personsSeq && !cached) store.toast(err?.message || '读取人物收藏失败', 'error')
+    store.toast(err?.message || '读取人物收藏失败', 'error')
   } finally {
-    if (seq === personsSeq) loading.value = false
+    loading.value = false
   }
 }
 
@@ -84,7 +70,7 @@ async function onAdd(c: PersonSearchCandidate) {
   try {
     await vlApi.addFavoritePerson({
       name: c.name,
-      role: c.role || (store.currentSpace === 'av' ? '女优' : '演员'),
+      role: c.role || '演员',
       note: searchNote.value.trim(),
       tmdb_person_id: c.tmdb_person_id,
       avatar_path: c.avatar_path,
@@ -199,11 +185,11 @@ onMounted(loadPersons)
           </div>
         </div>
         <div class="sample-box" :class="{ empty: !p.sample_titles?.length }">
-          <div v-if="p.sample_titles?.length" class="sample-head clickable" @click="toggleExpand(p.person_id)">
+          <div v-if="p.sample_titles?.length" class="sample-head">
             <span class="note">库内代表作（{{ p.sample_titles.length }}）</span>
-            <span class="expand-link">
+            <button type="button" class="expand-link" @click="toggleExpand(p.person_id)">
               {{ expandedCards[p.person_id] ? '收起简介 ▴' : '展开简介 ▾' }}
-            </span>
+            </button>
           </div>
           <div v-if="p.sample_titles?.length && !expandedCards[p.person_id]" class="sample-collapsed">
             <template v-if="store.currentSpace === 'av'">

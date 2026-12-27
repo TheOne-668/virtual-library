@@ -15,7 +15,7 @@ const counts = ref({ pending_total: 0, midnight_grey_total: 0, av_pending_total:
 
 const AV_SUB_CATS = [
   '有码', '无码破解', '无码流出', '原生无码', '日系素人', 'FC2',
-  '国产传媒', '网红博主', '探花约拍', '私拍自拍', '成人短剧', '中文主播', '韩国 BJ', '欧美主播',
+  '国产传媒', '探花约拍', '私拍自拍', '中文主播', '韩国 BJ', '欧美主播',
   '欧美成人', '里番动漫', 'VR专区', 'AV院线三级',
 ]
 const avCatDrafts = reactive<Record<string, string>>({})

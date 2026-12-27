@@ -2,7 +2,6 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { vlApi } from '../api/client'
 import FoldableCard from '../components/FoldableCard.vue'
-import PaginationBar from '../components/PaginationBar.vue'
 import { useBtnFeedback } from '../composables/useBtnFeedback'
 import { useAppStore } from '../stores/app'
 import { spaceLabel, type CollectionSummary } from '../types/vl'
@@ -15,13 +14,9 @@ const loading = ref(false)
 const probing = ref(false)
 const watchingNow = ref(false)
 const savingWatch = ref(false)
-const missingSpaceCache: Record<string, { res: any; cols: CollectionSummary[] }> = {}
-let loadSeq = 0
 
 const filterTab = ref<'all' | 'missing' | 'unmatched' | 'stale'>('all')
 const q = ref('')
-const page = ref(1)
-const pageSize = 40
 const rawData = ref<any>(null)
 const collections = ref<CollectionSummary[]>([])
 const reprobingId = ref('')
@@ -75,16 +70,6 @@ const shownItems = computed(() => {
   return base.filter((it: any) => String(it.title || it.canonical_title || '').toLowerCase().includes(kw))
 })
 
-const totalPages = computed(() => Math.max(1, Math.ceil(shownItems.value.length / pageSize)))
-const pagedItems = computed(() => {
-  const start = (page.value - 1) * pageSize
-  return shownItems.value.slice(start, start + pageSize)
-})
-
-watch([filterTab, q, () => store.currentSpace], () => {
-  page.value = 1
-})
-
 const watchIntervalLabel = computed(() => {
   if (!watchCfg.watch_enabled || !watchCfg.watch_interval_hours) return '已关闭'
   if (watchCfg.watch_interval_hours >= 24) return `每 ${Math.round(watchCfg.watch_interval_hours / 24)} 天`
@@ -125,48 +110,31 @@ function fmtShortTime(raw?: string): string {
   return dt.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
 }
 
-function applyMissingPayload(res: any, cols: CollectionSummary[]) {
-  rawData.value = res
-  collections.value = Array.isArray(cols) ? cols : []
-  const ws = res?.watch_settings
-  if (ws) {
-    watchCfg.watch_enabled = ws.watch_enabled !== false
-    watchCfg.watch_interval_hours = Number(ws.watch_interval_hours ?? 168)
-    watchCfg.watch_scopes = Array.isArray(ws.watch_scopes) ? [...ws.watch_scopes] : []
-    watchCfg.watch_collection_ids = Array.isArray(ws.watch_collection_ids) ? [...ws.watch_collection_ids] : []
-    watchCfg.auto_mp_subscribe = Boolean(ws.auto_mp_subscribe)
-    watchCfg.auto_mp_subscribe_include_midnight = Boolean(ws.auto_mp_subscribe_include_midnight)
-    watchCfg.auto_mp_subscribe_max_per_run = Number(ws.auto_mp_subscribe_max_per_run || 3)
-    watchCfg.last_watch_probe_at = String(ws.last_watch_probe_at || '')
-    watchCfg.last_watch_summary = ws.last_watch_summary || {}
-  }
-}
-
 async function loadMissing() {
-  const sp = store.currentSpace
-  const seq = ++loadSeq
-  const cached = missingSpaceCache[sp]
-  if (cached) {
-    applyMissingPayload(cached.res, cached.cols)
-    loading.value = false
-  } else {
-    loading.value = true
-  }
+  loading.value = true
   try {
     const [res, cols] = await Promise.all([
-      vlApi.getMissingCenter(sp),
-      vlApi.listCollections(sp).catch(() => []),
+      vlApi.getMissingCenter(store.currentSpace),
+      vlApi.listCollections(store.currentSpace).catch(() => []),
     ])
-    const cleanCols = Array.isArray(cols) ? cols : []
-    missingSpaceCache[sp] = { res, cols: cleanCols }
-    if (seq !== loadSeq || store.currentSpace !== sp) return
-    applyMissingPayload(res, cleanCols)
-  } catch (err: any) {
-    if (seq === loadSeq && store.currentSpace === sp && !cached) {
-      store.toast(err?.message || '读取缺源中心失败', 'error')
+    rawData.value = res
+    collections.value = Array.isArray(cols) ? cols : []
+    const ws = res?.watch_settings
+    if (ws) {
+      watchCfg.watch_enabled = ws.watch_enabled !== false
+      watchCfg.watch_interval_hours = Number(ws.watch_interval_hours ?? 168)
+      watchCfg.watch_scopes = Array.isArray(ws.watch_scopes) ? [...ws.watch_scopes] : []
+      watchCfg.watch_collection_ids = Array.isArray(ws.watch_collection_ids) ? [...ws.watch_collection_ids] : []
+      watchCfg.auto_mp_subscribe = Boolean(ws.auto_mp_subscribe)
+      watchCfg.auto_mp_subscribe_include_midnight = Boolean(ws.auto_mp_subscribe_include_midnight)
+      watchCfg.auto_mp_subscribe_max_per_run = Number(ws.auto_mp_subscribe_max_per_run || 3)
+      watchCfg.last_watch_probe_at = String(ws.last_watch_probe_at || '')
+      watchCfg.last_watch_summary = ws.last_watch_summary || {}
     }
+  } catch (err: any) {
+    store.toast(err?.message || '读取缺源中心失败', 'error')
   } finally {
-    if (seq === loadSeq) loading.value = false
+    loading.value = false
   }
 }
 
@@ -561,9 +529,8 @@ onMounted(loadMissing)
       <div v-else-if="shownItems.length === 0" class="note">
         {{ isAv ? '当前 AV 空间暂无缺源或疑似断源作品。' : '太棒了！当前视角下暂无缺源或待匹配作品。' }}
       </div>
-      <template v-else>
-      <div class="mc-grid">
-        <div v-for="it in pagedItems" :key="`${it.work_id}-${itemIssues(it).join(',')}`" class="mc-card">
+      <div v-else class="mc-grid">
+        <div v-for="it in shownItems.slice(0, 150)" :key="`${it.work_id}-${itemIssues(it).join(',')}`" class="mc-card">
           <div class="mc-card-top" @click="store.openWork(it.work_id)">
             <div class="thumb-wrap">
               <img v-if="it.poster_url" :src="thumbUrl(it.poster_url, 240)" class="mc-thumb" loading="lazy" decoding="async" />
@@ -634,14 +601,6 @@ onMounted(loadMissing)
           </div>
         </div>
       </div>
-      <PaginationBar
-        :page="page"
-        :total-pages="totalPages"
-        :total="shownItems.length"
-        unit="部"
-        @change="(p) => { page = p }"
-      />
-      </template>
     </div>
   </div>
 </template>

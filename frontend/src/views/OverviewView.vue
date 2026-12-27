@@ -121,12 +121,6 @@ const trendChart = computed(() => {
 function yearTypeLine(x: any): string {
   const parts: string[] = []
   if (x.year) parts.push(String(x.year))
-  if (isAv.value) {
-    if (x.primary_av_category || x.category) {
-      parts.push(String(x.primary_av_category || x.category))
-    }
-    return parts.join(' · ')
-  }
   if (x.media_type === 'tv') {
     parts.push(x.episode_count ? `剧集 · ${x.episode_count} 集` : '剧集')
   } else if (x.media_type === 'movie') {
@@ -175,15 +169,14 @@ async function onQuickSub(x: any) {
   const currentlySub = isCardSub(x)
   try {
     if (isAv.value) {
-      const avCode = String(x.canonical_code || x.number || '').trim() || (String(x.title || '').match(/\b([A-Za-z]{2,6}-\d{2,5}|FC2-PPV-\d{5,8})\b/i)?.[1] || String(x.title || '')).toUpperCase()
       if (currentlySub) {
-        await vlApi.cancelAvdbSubscription(avCode)
+        await vlApi.cancelAvdbSubscription(x.title)
         subDoneIds[x.work_id] = false
-        store.toast(`已取消 AVDB 订阅：${avCode}`)
+        store.toast(`已取消 AVDB 订阅：${x.title}`)
       } else {
-        await vlApi.pushAvdbSubscription({ number: avCode, title: x.title, require_cnsub: true })
+        await vlApi.pushAvdbSubscription({ number: x.title, title: x.title, require_cnsub: true })
         subDoneIds[x.work_id] = true
-        store.toast(`已推送 AVDB 订阅：${avCode}`)
+        store.toast(`已推送 AVDB 订阅：${x.title}`)
       }
     } else {
       if (currentlySub) {

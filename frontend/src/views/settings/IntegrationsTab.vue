@@ -538,7 +538,7 @@ onMounted(loadAll)
               <span>启用 AVDB 联动</span>
             </label>
           </div>
-          <input v-model="avdbForm.base_url" class="input" placeholder="AVDB 服务地址（如 http://192.168.1.100:8020）" />
+          <input v-model="avdbForm.base_url" class="input" placeholder="AVDB 服务地址（如 http://192.168.1.24:8020）" />
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
             <input v-model="avdbForm.username" class="input" placeholder="AVDB 账号" />
             <input

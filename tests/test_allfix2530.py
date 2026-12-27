@@ -34,7 +34,7 @@ def test_webdav_browse_parse_and_mkdir():
     <d:response><d:href>https://evil.example.com/x/</d:href><d:propstat><d:prop>
       <d:resourcetype><d:collection/></d:resourcetype>
     </d:prop></d:propstat></d:response></d:multistatus>"""
-    entries = parse_propfind(xml, "http://192.168.1.10:19798/dav/")
+    entries = parse_propfind(xml, "http://192.168.1.100:19798/dav/")
     assert [e["name"] for e in entries] == [
         "VirtualLibrary", "vl-full-20261222-112657.jsonl"]  # 目录在前、站外剔除
     assert entries[0]["is_dir"] and not entries[1]["is_dir"]
@@ -51,7 +51,7 @@ def test_webdav_browse_parse_and_mkdir():
         return httpx.Response(405)
 
     transport = httpx.MockTransport(handler)
-    out = list_webdav_dir("http://192.168.1.10:19798/dav", "u", "p",
+    out = list_webdav_dir("http://192.168.1.100:19798/dav", "u", "p",
                           transport=transport)
     assert out["url"].endswith("/dav/") and out["parent_url"].endswith(":19798/")
     made = create_webdav_dir(out["url"], "u", "p", "VL 备份", transport=transport)

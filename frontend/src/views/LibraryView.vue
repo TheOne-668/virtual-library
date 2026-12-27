@@ -65,16 +65,6 @@ const filteredPersonItems = computed(() => {
   if (personFilter.value === 'outside') return arr.filter((x) => x.state !== 'owned')
   return arr
 })
-const personPage = ref(1)
-const personPageSize = 48
-const personTotalPages = computed(() => Math.max(1, Math.ceil(filteredPersonItems.value.length / personPageSize)))
-const pagedPersonItems = computed(() => {
-  const start = (personPage.value - 1) * personPageSize
-  return filteredPersonItems.value.slice(start, start + personPageSize)
-})
-watch([personFilter, () => filters.person_name, () => store.currentSpace], () => {
-  personPage.value = 1
-})
 const personWantBusy = ref('')
 const personFailedImgs = reactive<Record<string, boolean>>({})
 const avdbPersonJumpUrl = computed(() => {
@@ -90,7 +80,7 @@ const personAvdbSubBusy = ref(false)
 // AV 待审核快捷子类确认（V3.5 细化全量二级分类，仅 AV 域使用）
 const AV_SUB_CATS = [
   '有码', '无码流出', '无码破解', '原生无码', '日系素人', 'FC2',
-  '国产传媒', '网红博主', '探花约拍', '私拍自拍', '成人短剧',
+  '国产传媒', '网红博主', '探花约拍', '私拍自拍',
   '中文主播', '韩国 BJ', '欧美主播',
   '欧美厂牌', '欧美素人', '2D 里番', '3D 动漫', 'VR专区', 'AV院线三级',
 ]
@@ -169,7 +159,7 @@ const filters = reactive({
   midnight_tier: '',
   midnight_region: '',
   only_zh_sub: false,
-  sort_by: 'recent',
+  sort_by: 'featured',
   sort_order: 'desc' as 'asc' | 'desc',
   favorite_only: false,
   min_rewatch: undefined as number | undefined,
@@ -233,7 +223,7 @@ function resetQuickFilters() {
 const AV_ONLY_CAT_NAMES = new Set([
   '日系 AV', '国产成人', '主播直播', '欧美成人', '里番动漫', '特色专区',
   '中文字幕', '有码', '无码破解', '无码流出', '原生无码', '日系素人', 'FC2',
-  '国产', '国产传媒', '网红博主', '探花素人', '探花约拍', '私拍合集', '私拍自拍', '成人短剧',
+  '国产', '国产传媒', '网红博主', '探花素人', '探花约拍', '私拍合集', '私拍自拍',
   '中文主播', '韩国 BJ', '欧美主播', '欧美厂牌', '欧美素人', '2D 里番', '3D 动漫', 'VR专区', '里番', 'AV院线三级',
 ])
 
@@ -361,8 +351,7 @@ function syncFromRoute() {
   filters.collection_id = typeof route.query.collection === 'string' ? route.query.collection : ''
   filters.smart_playlist_id = typeof route.query.smart === 'string' ? route.query.smart : ''
   filters.person_name = typeof route.query.person === 'string' ? route.query.person : ''
-  const qp = Number(route.query.page || 1)
-  filters.page = Number.isFinite(qp) && qp >= 1 ? Math.floor(qp) : 1
+  filters.page = 1
 }
 
 let worksReqSeq = 0
@@ -636,6 +625,7 @@ async function loadExternalSearch(kw: string) {
 async function onExtFilmAction(it: Record<string, any>, action: 'want' | 'mp') {
   const key = `${action}:${it.tmdb_id}`
   if (extActionBusy.value === key) return
+  extActionBusy.value = true as any
   extActionBusy.value = key
   try {
     let wid = String(it.work_id || '')
@@ -1066,13 +1056,13 @@ onUnmounted(() => {
 
         <div class="sort-group">
           <select v-model="filters.sort_by" class="select" @change="filters.page = 1; loadWorks()">
-            <option value="recent">最新入库</option>
             <option value="featured">综合精选</option>
             <option value="my_rating">我的评分</option>
             <option value="rewatch">观看频次</option>
             <option value="rating">{{ isAv ? 'JavDB 评分' : '公共评分' }}</option>
             <option value="year">{{ isAv ? '发行年份' : '上映年份' }}</option>
             <option value="played">最近观看</option>
+            <option value="recent">最新入库</option>
             <option value="title">{{ isAv ? '名称与番号排序' : '片名排序' }}</option>
             <option value="random">随机漫游</option>
           </select>
@@ -1355,10 +1345,9 @@ onUnmounted(() => {
       <div v-else-if="!filteredPersonItems.length" class="card" style="text-align:center;padding:44px">
         <div class="note">{{ isAv ? '当前筛选下暂无该女优作品。' : '暂无该人物相关作品。' }}</div>
       </div>
-      <template v-else>
-      <div class="poster-grid">
+      <div v-else class="poster-grid">
         <div
-          v-for="pw in pagedPersonItems"
+          v-for="pw in filteredPersonItems"
           :key="`${pw.media_type}-${pw.tmdb_id}-${pw.number || ''}`"
           class="person-work-card"
           :class="{ clickable: Boolean(pw.work_id) }"
@@ -1459,15 +1448,6 @@ onUnmounted(() => {
           </div>
         </div>
       </div>
-      <PaginationBar
-        v-if="filteredPersonItems.length > personPageSize"
-        :page="personPage"
-        :total-pages="personTotalPages"
-        :total="filteredPersonItems.length"
-        unit="部"
-        @change="(p) => { personPage = p }"
-      />
-      </template>
     </template>
 
     <!-- 常规/午夜/AV 海报网格（#13 静默切换/刷新零闪烁） -->

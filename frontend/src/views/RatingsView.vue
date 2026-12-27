@@ -107,31 +107,13 @@ function toggleScoreBar(sc: number) {
   loadAll()
 }
 
-const ratingsSpaceCache: Record<string, { summary: any; items: WorkListItem[]; total: number }> = {}
-
 async function loadAll(silent = false) {
-  const sp = store.currentSpace
-  const isDefault =
-    !q.value.trim() && !scoreFilter.value && !categoryFilter.value && tier.value === 'all' && page.value === 1
-  const ck = `${sp}:${mode.value}:${sortBy.value}`
   const seq = ++reqSeq
-  const cached = isDefault ? ratingsSpaceCache[ck] : undefined
-  if (cached) {
-    summary.value = cached.summary
-    items.value = cached.items
-    total.value = cached.total
-    for (const w of items.value) {
-      noteDrafts[w.work_id] = w.personal_note || ''
-    }
-    loadedOnce.value = true
-    loading.value = false
-  } else if (!silent && !loadedOnce.value) {
-    loading.value = true
-  }
+  if (!silent && !loadedOnce.value) loading.value = true
   try {
     const [sumRes, listRes] = await Promise.all([
-      vlApi.getRatingsSummary(sp),
-      vlApi.listRatingsWorks(sp, {
+      vlApi.getRatingsSummary(store.currentSpace),
+      vlApi.listRatingsWorks(store.currentSpace, {
         mode: mode.value,
         tier: tier.value,
         score: scoreFilter.value || undefined,
@@ -142,10 +124,7 @@ async function loadAll(silent = false) {
         page_size: pageSize,
       }),
     ])
-    if (isDefault) {
-      ratingsSpaceCache[ck] = { summary: sumRes, items: listRes.items || [], total: listRes.total || 0 }
-    }
-    if (seq !== reqSeq || store.currentSpace !== sp) return
+    if (seq !== reqSeq) return
     summary.value = sumRes
     items.value = listRes.items || []
     total.value = listRes.total || 0
@@ -154,7 +133,7 @@ async function loadAll(silent = false) {
     }
     loadedOnce.value = true
   } catch (err: any) {
-    if (seq === reqSeq && !cached) store.toast(err?.message || '读取评分中心失败', 'error')
+    if (seq === reqSeq) store.toast(err?.message || '读取评分中心失败', 'error')
   } finally {
     if (seq === reqSeq) loading.value = false
   }
@@ -211,17 +190,9 @@ function diffVal(w: any): number | null {
 }
 
 watch(
-  () => store.currentSpace,
+  () => [store.currentSpace, store.workMutatedTick],
   () => {
     page.value = 1
-    loadAll(true)
-  },
-)
-
-watch(
-  () => store.workMutatedTick,
-  () => {
-    // C18：详情内修改评分/收藏后刷新当前页，不强行跳回第 1 页
     loadAll(true)
   },
 )

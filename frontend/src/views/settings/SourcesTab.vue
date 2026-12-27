@@ -1099,7 +1099,7 @@ onMounted(() => loadSources(false))
         <div style="font-weight:700;margin-bottom:10px">新增外部 Emby 节点</div>
         <div class="bento-2" style="gap:10px;margin-bottom:10px">
           <input v-model="addForm.name" class="input" placeholder="显示名称（如：AV 主库 Emby / 守候直连）" />
-          <input v-model="addForm.base_url" class="input" placeholder="服务器地址（如：http://192.168.1.100:8096）" />
+          <input v-model="addForm.base_url" class="input" placeholder="服务器地址（如：http://192.168.1.24:8096）" />
           <input v-model="addForm.username" class="input" placeholder="Emby 用户名" />
           <input v-model="addForm.password" type="password" class="input" placeholder="Emby 密码（加密落库）" />
           <select v-model="addForm.role" class="select">
