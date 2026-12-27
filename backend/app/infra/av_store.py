@@ -387,6 +387,14 @@ def ingest_av_item(
             )
     any_playable = any(v.is_playable for v in ver_inputs)
     work.asset_status = "owned" if any_playable else "intent"
+    # V3.5.64 持久化源 Emby 库名与原始标签（含 VL分类: / 主题:），供 reclassify 重算回传永不打回 pending
+    if payload.library_name or payload.tags:
+        _mj_av = dict(work.meta_json or {})
+        if payload.library_name:
+            _mj_av["av_source_library_name"] = str(payload.library_name).strip()
+        if payload.tags:
+            _mj_av["av_source_tags"] = list(dict.fromkeys(str(t).strip() for t in payload.tags if str(t or "").strip()))[:60]
+        work.meta_json = _mj_av
     if not getattr(work, "category_locked", False):
         work.review_status = "pending" if cls_res.needs_review else "confirmed"
 
@@ -692,13 +700,22 @@ def reclassify_av_library(session: Session, *, clean_empty_shells: bool = True) 
                 w.emby_primary_item_id = str(r0.emby_item_id)
         w.meta_json = mj
 
-        # 重新识别与分类
+        # 重新识别与分类（V3.5.64 回传持久化的源 Emby 库名与原始标签，根治重算打回 pending）
+        saved_lib_name = str(mj.get("av_source_library_name") or "").strip()
+        saved_tags = tuple(
+            dict.fromkeys(
+                str(t).strip()
+                for t in [*(mj.get("av_source_tags") or ()), *(m.av_tags or ())]
+                if str(t or "").strip()
+            )
+        )
         ident = parse_av_identity(
             fn0 or w.canonical_title or "",
             title=w.canonical_title or "",
             original_title=w.original_title or "",
+            library_name=saved_lib_name,
             studio=m.studio or "",
-            tags=tuple(m.av_tags or ()),
+            tags=saved_tags,
             actresses=tuple(clean_acts),
             duration_seconds=int(m.duration_seconds or 0),
         )
@@ -717,7 +734,12 @@ def reclassify_av_library(session: Session, *, clean_empty_shells: bool = True) 
             )
             for r in rvs
         ]
-        cls_res = classify_av_work(ident, ver_inputs, hide_censored_after_cracked=hide_cens)
+        cls_res = classify_av_work(
+            ident,
+            ver_inputs,
+            hide_censored_after_cracked=hide_cens,
+            library_hint=saved_lib_name,
+        )
         # v3.5.46 合集子条目定类不被存量重算打回待审核
         if cls_res.needs_review and ident.identity_track == "uncoded_fingerprint":
             _bs_cat = _boxset_auto_category(w)
@@ -833,19 +855,118 @@ def swap_av_base_source(
     }
 
 
-def get_av_display_settings(session: Session) -> dict[str, Any]:
-    """读取 AV 展示配置（如：同号洗版得破解/流出后自动从「有码」隐藏）。"""
-    from app.services.app_state import read_state
-    data, _ = read_state(session, "av_display_settings")
-    raw = data if isinstance(data, dict) else {}
+# C26 / v3.5.73 客观内容形态默认横版子类（原生 16:9 横版场景/大厂横版封面）；
+# 网红博主(98.4%)/中文主播(95.7%)/私拍自拍(84.8%)/国产剧情(71.4%)/探花约拍(57.4%)/成人短剧
+# 实盘绝大多数为竖屏海报，移出横版集合默认采用 2:3 竖版，保留单分类手动覆盖。
+DEFAULT_LANDSCAPE_AV_CATEGORIES: frozenset[str] = frozenset({
+    "原生无码",
+    "FC2",
+    "国产传媒",
+    "国产",
+    "韩国 BJ",
+    "欧美主播",
+    "欧美成人",
+    "欧美",
+    "欧美厂牌",
+    "欧美素人",
+    "R18综艺",
+    "其他精选",
+})
+
+VALID_AV_POSTER_MODES = ("smart", "landscape", "portrait")
+VALID_AV_LANDSCAPE_RATIOS = ("16:9", "3:2")
+
+
+def _normalize_av_display_settings(raw: dict[str, Any] | None) -> dict[str, Any]:
+    d = raw if isinstance(raw, dict) else {}
+    mode = str(d.get("poster_layout_mode") or "smart").strip().lower()
+    if mode not in VALID_AV_POSTER_MODES:
+        mode = "smart"
+    ratio = str(d.get("landscape_ratio") or "16:9").strip()
+    if ratio not in VALID_AV_LANDSCAPE_RATIOS:
+        ratio = "16:9"
+    raw_ov = d.get("category_overrides")
+    overrides: dict[str, str] = {}
+    if isinstance(raw_ov, dict):
+        for k, v in raw_ov.items():
+            kk = str(k or "").strip()
+            vv = str(v or "").strip().lower()
+            if kk and vv in ("landscape", "portrait"):
+                overrides[kk] = vv
     return {
-        "hide_censored_after_cracked": bool(raw.get("hide_censored_after_cracked", False)),
+        "hide_censored_after_cracked": bool(d.get("hide_censored_after_cracked", False)),
+        "poster_layout_mode": mode,
+        "landscape_ratio": ratio,
+        "category_overrides": overrides,
     }
 
 
-def save_av_display_settings(session: Session, *, hide_censored_after_cracked: bool) -> dict[str, Any]:
+def resolve_av_container_aspect(
+    settings: dict[str, Any] | None,
+    category: str = "",
+) -> tuple[str, float, str]:
+    """C26 容器定画幅铁律：由当前子菜单/聚合容器决定统一画幅，同一视图内 100% 一致绝不混排。
+
+    默认（smart）按行业原生封面形态客观区分：
+    - 默认横版：原生无码、FC2、国产传媒/网红/探花/私拍、主播直播、欧美成人；
+    - 默认竖版（2:3）：日系封套类（有码/中字/无码流出/无码破解/日系素人）、VR专区、里番动漫、AV院线三级、成人短剧、以及聚合视图（空分类）。
+
+    返回 (aspect_kind, aspect_ratio_float, tag_suffix):
+    - ("landscape", 1.7777778, "avl169")
+    - ("landscape", 1.5, "avl32")
+    - ("portrait", 0.6666667, "avp23")
+    """
+    cfg = _normalize_av_display_settings(settings)
+    mode = cfg["poster_layout_mode"]
+    lratio = cfg["landscape_ratio"]
+    cat = str(category or "").strip()
+
+    if mode == "portrait":
+        aspect = "portrait"
+    elif mode == "landscape":
+        aspect = "landscape"
+    else:
+        ov = cfg["category_overrides"].get(cat)
+        if ov in ("landscape", "portrait"):
+            aspect = ov
+        elif cat in DEFAULT_LANDSCAPE_AV_CATEGORIES:
+            aspect = "landscape"
+        else:
+            aspect = "portrait"
+
+    if aspect == "portrait":
+        return "portrait", 0.6666667, "avp23"
+    if lratio == "3:2":
+        return "landscape", 1.5, "avl32"
+    return "landscape", 1.7777778, "avl169"
+
+
+def get_av_display_settings(session: Session) -> dict[str, Any]:
+    """读取 AV 展示配置（同号洗版去重 + C26 容器画幅策略）。"""
+    from app.services.app_state import read_state
+    data, _ = read_state(session, "av_display_settings")
+    return _normalize_av_display_settings(data if isinstance(data, dict) else None)
+
+
+def save_av_display_settings(
+    session: Session,
+    *,
+    hide_censored_after_cracked: bool | None = None,
+    poster_layout_mode: str | None = None,
+    landscape_ratio: str | None = None,
+    category_overrides: dict[str, str] | None = None,
+) -> dict[str, Any]:
     from app.services.app_state import merge_state
-    cfg = {"hide_censored_after_cracked": bool(hide_censored_after_cracked)}
+    cur = get_av_display_settings(session)
+    if hide_censored_after_cracked is not None:
+        cur["hide_censored_after_cracked"] = bool(hide_censored_after_cracked)
+    if poster_layout_mode is not None:
+        cur["poster_layout_mode"] = poster_layout_mode
+    if landscape_ratio is not None:
+        cur["landscape_ratio"] = landscape_ratio
+    if category_overrides is not None:
+        cur["category_overrides"] = category_overrides
+    cfg = _normalize_av_display_settings(cur)
     merge_state(session, "av_display_settings", cfg)
     session.flush()
     return cfg
@@ -875,13 +996,27 @@ def _av_ctx_matches_leaf(ctx, leaf: str, *, hide_censored_after_cracked: bool = 
 
     if leaf == "中文字幕":
         return has_zh_sub
+    _NON_JP_COMMERCIAL_PRIMARY = (
+        "国产传媒", "国产", "成人短剧", "网红博主", "探花约拍", "探花素人", "国产剧情", "私拍自拍", "私拍合集",
+        "中文主播", "韩国 BJ", "欧美主播",
+        "欧美厂牌", "欧美素人", "欧美成人", "欧美",
+        "2D 里番", "3D 动漫", "里番",
+        "R18综艺", "院线三级", "AV院线三级", "其他精选",
+        "日系素人", "FC2", "原生无码",
+    )
     if leaf == "有码":
         if hide_censored_after_cracked and bool({"无码破解", "无码流出"} & (cats | tags)):
             return False
         # 严格地区门禁：非日系主类绝不出现在「有码」
-        if primary_cat in ("国产传媒", "国产", "成人短剧", "网红博主", "探花约拍", "探花素人", "私拍自拍", "私拍合集", "欧美厂牌", "欧美素人", "欧美成人", "欧美", "2D 里番", "3D 动漫", "里番", "日系素人", "FC2", "原生无码"):
+        if primary_cat in _NON_JP_COMMERCIAL_PRIMARY:
             return False
         return "有码" in cats or "有码" in tags
+    if leaf in ("无码流出", "无码破解"):
+        # V3.5.68 严格日系商业片地区门禁：国产私拍/网红/主播/欧美/里番/特色绝不因标题含“流出/破解”串入日系无码流出/破解
+        if primary_cat in _NON_JP_COMMERCIAL_PRIMARY:
+            return False
+        aliases_u = set(AV_CATEGORY_ALIASES.get(leaf, (leaf,)))
+        return bool(aliases_u & (cats | tags))
     if leaf == "日系素人":
         if "日系素人" in cats or "日系素人" in tags:
             return True
@@ -954,24 +1089,48 @@ def _av_meta_matches_leaf(m: AvWorkMeta, leaf: str, *, hide_censored_after_crack
     return _av_ctx_matches_leaf(_av_meta_ctx(m), leaf, hide_censored_after_cracked=hide_censored_after_cracked)
 
 
+_AV_SERIES_FOLD_CATS = frozenset({
+    "成人短剧", "探花约拍", "网红博主", "国产剧情", "私拍自拍",
+    "中文主播", "韩国 BJ", "欧美主播", "其他精选",
+})
+_AV_SERIES_IGNORE_STORE = frozenset({
+    "", "散片", "未归组", "未知", "默认", "合集", "待归档", "00-散片", "00-待归档",
+    "03-国内成人", "04-三级写真", "05-主播精选", "06-探花精选", "07-韩国主播",
+    "成人短剧", "网红博主", "国产剧情", "私拍自拍", "其他精选",
+})
+
+
+def _extract_series_name_from_tags(av_tags, primary_cat: str = "") -> str:
+    """从 AvWorkMeta.av_tags 提取有效系列名（仅限 9 个非番号分类，零读取大字段 Work.meta_json）。"""
+    if str(primary_cat or "").strip() not in _AV_SERIES_FOLD_CATS:
+        return ""
+    for t in (av_tags or ()):
+        s = str(t or "").strip()
+        if s.startswith("系列:"):
+            nm = s.split("系列:", 1)[1].strip()
+            if nm and nm not in _AV_SERIES_IGNORE_STORE and len(nm) <= 24:
+                return nm
+    return ""
+
+
 def count_av_categories(
     session: Session,
     categories,
     *,
     hide_censored_after_cracked: bool | None = None,
     zh_sub_group: str = "",
+    fold_series: bool = True,
 ) -> dict[str, int]:
-    """v3.5.7：一次轻量扫描算出全部 AV 一级/二级分类计数（与
-    query_av_by_category 同口径）。只查匹配所需列（不加载 Work 全字段
-    与 meta_json 大 JSON），同 session 内结果缓存复用（看板侧边栏计数
-    与看板媒体库计数共用一次计算）。
+    """v3.5.7 / v3.5.70：一次轻量扫描算出全部 AV 一级/二级分类计数。
+    v3.5.70 口径升级：fold_series=True（默认）时，同一 <tag>系列:{名称}</tag>
+    在每个分类与大类内合并计为 1 部（与系列剧集折叠视觉一致），单部作品照常计 1 部。
     zh_sub_group 非空时额外返回 f"{zh_sub_group}|zh" = 该组中字数。"""
     from app.domain.av.classifier import AV_CATEGORY_TREE, AV_VIRTUAL_LIBRARIES
 
     if hide_censored_after_cracked is None:
         hide_censored_after_cracked = bool(get_av_display_settings(session).get("hide_censored_after_cracked"))
     wanted = list(dict.fromkeys(categories))
-    cache_key = ("av_counts_all", bool(hide_censored_after_cracked))
+    cache_key = ("av_counts_all", bool(hide_censored_after_cracked), bool(fold_series))
     cached = session.info.get(cache_key)
     if cached is not None and all(c in cached for c in wanted) and (
             not zh_sub_group or f"{zh_sub_group}|zh" in cached):
@@ -1013,6 +1172,16 @@ def count_av_categories(
     zh_groups.add("日系 AV")
     for zg in zh_groups:
         counts[f"{zg}|zh"] = 0
+    seen_series: dict[str, set[str]] = {}
+
+    def _bump(bucket: str, series_name: str) -> None:
+        if fold_series and series_name:
+            sb = seen_series.setdefault(bucket, set())
+            if series_name in sb:
+                return
+            sb.add(series_name)
+        counts[bucket] += 1
+
     for vcats, primary_cat, atags, code, studio, group, has_zh in rows:
         cats = set(vcats or [])
         if primary_cat:
@@ -1022,18 +1191,19 @@ def count_av_categories(
                primary_cat, bool(has_zh))
         matched = {leaf for leaf in leaves
                    if _av_ctx_matches_leaf(ctx, leaf, hide_censored_after_cracked=hide_censored_after_cracked)}
+        sname = _extract_series_name_from_tags(atags, primary_cat=primary_cat) if fold_series else ""
         for c in all_names:
             kids = group_children.get(c)
             if kids:
                 if any(k in matched for k in kids if k != "中文字幕"):
-                    counts[c] += 1
+                    _bump(c, sname)
             elif c in matched:
-                counts[c] += 1
+                _bump(c, sname)
         if has_zh:
             for zg in zh_groups:
                 if any(_av_ctx_matches_leaf(ctx, k, hide_censored_after_cracked=hide_censored_after_cracked)
                        for k in group_children.get(zg, []) if k != "中文字幕"):
-                    counts[f"{zg}|zh"] += 1
+                    _bump(f"{zg}|zh", sname)
     session.info[cache_key] = counts
     return {c: int(counts.get(c) or 0) for c in wanted} | (
         {f"{zh_sub_group}|zh": int(counts.get(f"{zh_sub_group}|zh") or 0)} if zh_sub_group else {})

@@ -359,6 +359,308 @@ SUB_GROUP_DEFS = (
 )
 SEASON_PREFIX = "s_"
 EP_PREFIX = "ep_"
+# v3.5.72 冻结契约：仅 9 个非番号分类且同 <tag>系列:{名称}</tag> >= 2 部在虚拟服
+# /AV/emby/ 合成虚拟电视剧（Series -> Season 1 -> Episode），115 原文件名零改动、
+# 保留完整中文文案；正规番号出版物（日系/欧美/国产传媒/里番/VR/院线三级）绝不触发。
+AV_SER_PREFIX = "avser_"
+AV_SSEA_PREFIX = "avssea_"
+AV_EP_PREFIX = "avep_"
+_AV_VSER_FOLD_CATS = frozenset({
+    "成人短剧", "探花约拍", "网红博主", "国产剧情", "私拍自拍",
+    "中文主播", "韩国 BJ", "欧美主播", "其他精选",
+})
+_AV_VSER_IGNORE = frozenset({
+    "", "散片", "未归组", "未知", "默认", "合集", "待归档", "00-散片", "00-待归档",
+    "03-国内成人", "04-三级写真", "05-主播精选", "06-探花精选", "07-韩国主播",
+    "成人短剧", "网红博主", "国产剧情", "私拍自拍", "其他精选",
+})
+
+
+def _av_vser_hash(series_name: str) -> str:
+    return hashlib.md5(f"avser:{series_name}".encode("utf-8")).hexdigest()[:12]
+
+
+def _av_ep_natural_sort_key(w: Work) -> tuple:
+    t = str(w.canonical_title or w.sort_title or "")
+    m = re.search(r"(?:第\s*0*(\d+)\s*[集部话期]|[-_\s]0*(\d+)(?:\s|$)|[pP]0*(\d+)(?:\s|$))", t)
+    ep_num = 999999
+    if m:
+        for g in m.groups():
+            if g and g.isdigit():
+                ep_num = int(g)
+                break
+    return (ep_num, t)
+
+
+def _av_virtual_series_index(session) -> Dict[str, Any]:
+    """构建非番号 AV 虚拟剧集索引（同 session 内缓存，<3ms）：
+    - by_hash: {shash: {"name": str, "category": str, "work_ids": [UUID, ...]}} (仅 >=2 部)
+    - by_work: {work_id: (shash, name, category, ep_idx_1based, total_eps)}
+    """
+    cached = session.info.get("_av_vser_index")
+    if cached is not None:
+        return cached
+    from ..models.schema import AvWorkMeta as _AvVM
+    dead = _active_tombstone_work_ids(session)
+    stmt = (
+        select(_AvVM.work_id, _AvVM.primary_av_category, _AvVM.av_tags, Work)
+        .join(Work, Work.work_id == _AvVM.work_id)
+        .where(
+            Work.classification_state == "av",
+            Work.merged_into_work_id.is_(None),
+            Work.review_status != "pending",
+            _AvVM.primary_av_category.in_(tuple(_AV_VSER_FOLD_CATS)),
+        )
+    )
+    if dead:
+        stmt = stmt.where(Work.work_id.not_in(dead))
+    buckets: Dict[str, Dict[str, Any]] = {}
+    for wid, pcat, atags, w_obj in session.execute(stmt).all():
+        sname = ""
+        for t in (atags or ()):
+            ts = str(t or "").strip()
+            if ts.startswith("系列:"):
+                cand = ts.split("系列:", 1)[1].strip()
+                if cand and cand not in _AV_VSER_IGNORE and len(cand) <= 24:
+                    sname = cand
+                    break
+        if not sname:
+            continue
+        shash = _av_vser_hash(sname)
+        b = buckets.setdefault(shash, {"name": sname, "category": str(pcat or ""), "works": []})
+        b["works"].append(w_obj)
+    by_hash: Dict[str, Dict[str, Any]] = {}
+    by_work: Dict[uuid.UUID, tuple] = {}
+    for shash, info in buckets.items():
+        ws = info["works"]
+        if len(ws) < 2:
+            continue
+        ws.sort(key=_av_ep_natural_sort_key)
+        wids = [x.work_id for x in ws]
+        by_hash[shash] = {
+            "name": info["name"],
+            "category": info["category"],
+            "work_ids": wids,
+            "works": ws,
+        }
+        tot = len(ws)
+        for idx, x in enumerate(ws, 1):
+            by_work[x.work_id] = (shash, info["name"], info["category"], idx, tot)
+    res = {"by_hash": by_hash, "by_work": by_work}
+    session.info["_av_vser_index"] = res
+    return res
+
+
+def _av_vser_resolve_entry(session, item_id: str):
+    if item_id.startswith(AV_SER_PREFIX):
+        shash = item_id[len(AV_SER_PREFIX):]
+    elif item_id.startswith(AV_SSEA_PREFIX):
+        shash = item_id[len(AV_SSEA_PREFIX):]
+    else:
+        return None, ""
+    idx = _av_virtual_series_index(session)
+    return idx["by_hash"].get(shash), shash
+
+
+def _render_av_series_badge(img_bytes: bytes, total_eps: int) -> bytes:
+    """v3.5.76：在虚拟剧集主海报右上角绘制大号纯数字紫色圆角角标（仅写数字，字号放大至 1.5 倍），
+    同时覆盖 Primary 与 Thumb；补齐 pathlib.Path 导入并输出异常日志，杜绝静默回退。"""
+    if total_eps < 2 or not img_bytes:
+        return img_bytes
+    try:
+        from io import BytesIO
+        from pathlib import Path
+        from PIL import Image, ImageDraw, ImageFont
+
+        im = Image.open(BytesIO(img_bytes)).convert("RGBA")
+        w, h = im.size
+        label = str(int(total_eps))
+        font_sz = max(32, min(72, int(min(w, h) * 0.102)))
+        font = None
+        for fp in (
+            Path(__file__).resolve().parent.parent / "static" / "fonts" / "NotoSansSC.ttf",
+            Path("/app/app/static/fonts/NotoSansSC.ttf"),
+        ):
+            if fp.is_file():
+                try:
+                    font = ImageFont.truetype(str(fp), size=font_sz)
+                    break
+                except Exception:
+                    pass
+        if font is None:
+            font = ImageFont.load_default()
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        bbox = draw.textbbox((0, 0), label, font=font)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        pad_x = max(18, int(font_sz * 0.42))
+        pad_y = max(12, int(font_sz * 0.26))
+        ph = th + pad_y * 2
+        pw = max(ph, tw + pad_x * 2)
+        margin = max(14, int(min(w, h) * 0.032))
+        # 左下角纯数字大号紫色胶囊/圆形角标（高对比 + 淡紫描边，避开播放器右上角原生角标）
+        x0 = margin
+        x1 = min(w - margin, x0 + pw)
+        y1 = h - margin
+        y0 = max(margin, y1 - ph)
+        rad = max(14, ph // 2)
+        draw.rounded_rectangle(
+            [x0, y0, x1, y1],
+            radius=rad,
+            fill=(109, 40, 217, 238),
+            outline=(216, 180, 254, 225),
+            width=max(2, font_sz // 18),
+        )
+        tx = x0 + (x1 - x0 - tw) // 2 - bbox[0]
+        ty = y0 + (y1 - y0 - th) // 2 - bbox[1]
+        draw.text((tx, ty), label, font=font, fill=(255, 255, 255, 255))
+        out_im = Image.alpha_composite(im, overlay).convert("RGB")
+        buf = BytesIO()
+        out_im.save(buf, format="JPEG", quality=90, optimize=True)
+        return buf.getvalue()
+    except Exception as exc:
+        try:
+            import logging
+            logging.getLogger(__name__).warning("_render_av_series_badge failed: %s", exc)
+        except Exception:
+            pass
+        return img_bytes
+
+
+def _av_virtual_series_dto(session, sid: str, shash: str, info: Dict[str, Any]) -> Dict[str, Any]:
+    members = _users.personalize_works(session, list(info["works"]))
+    rep = members[0]
+    sname = info["name"]
+    cat_name = info["category"]
+    tot = len(members)
+    unplayed = sum(1 for m in members if not m.is_played)
+    any_fav = any(m.is_favorite for m in members)
+    latest_dt = max((m.last_seen_at or m.created_at or utcnow() for m in members), default=utcnow())
+    from ..infra.av_store import get_av_display_settings as _get_av_disp_vs, resolve_av_container_aspect as _res_av_asp_vs
+    _vs_cfg = _get_av_disp_vs(session) if session is not None else {}
+    _vs_kind, _vs_ratio, _vs_tag = _res_av_asp_vs(_vs_cfg, cat_name)
+    dto = {
+        "Name": sname,
+        "OriginalTitle": sname,
+        "SortName": sname,
+        "ServerId": sid,
+        "Id": f"{AV_SER_PREFIX}{shash}",
+        "Etag": f"{AV_SER_PREFIX}{shash}_{tot}",
+        "Type": "Series",
+        "MediaType": "Video",
+        "IsFolder": True,
+        "ChildCount": 1,
+        "RecursiveItemCount": tot,
+        "Genres": [cat_name] if cat_name else [],
+        "Overview": f"共 {tot} 集 · {cat_name}",
+        "ProductionYear": rep.year,
+        "DateCreated": _fmt_emby_dt(latest_dt),
+        "DateLastContentAdded": _fmt_emby_dt(latest_dt),
+        "OfficialRating": "JP-18+",
+        "People": [{"Name": sname, "Id": hashlib.md5(f"person:{sname.lower()}".encode("utf-8")).hexdigest(), "Type": "Actor"}],
+        "ProviderIds": {},
+        "ImageTags": {
+            "Primary": f"{_primary_image_tag(rep)}_sern{tot}",
+            "Thumb": f"{_thumb_image_tag(rep)}_sern{tot}",
+        },
+        "BackdropImageTags": [_backdrop_image_tag(rep)],
+        "PrimaryImageAspectRatio": _vs_ratio,
+        "UserData": {
+            "UnplayedItemCount": unplayed,
+            "PlaybackPositionTicks": 0,
+            "PlayCount": tot - unplayed,
+            "IsFavorite": any_fav,
+            "Played": unplayed == 0,
+            "PlayedPercentage": round((tot - unplayed) * 100.0 / tot, 1) if tot else 0.0,
+            "Key": f"{AV_SER_PREFIX}{shash}",
+        },
+    }
+    _apply_av_aspect_to_dto(dto, _vs_ratio, _vs_tag)
+    return dto
+
+
+def _av_virtual_season_dto(session, sid: str, shash: str, info: Dict[str, Any]) -> Dict[str, Any]:
+    members = _users.personalize_works(session, list(info["works"]))
+    rep = members[0]
+    sname = info["name"]
+    cat_name = info.get("category") or ""
+    tot = len(members)
+    unplayed = sum(1 for m in members if not m.is_played)
+    from ..infra.av_store import get_av_display_settings as _get_av_disp_s, resolve_av_container_aspect as _res_av_asp_s
+    _s_cfg = _get_av_disp_s(session) if session is not None else {}
+    _s_kind, _s_ratio, _s_tag = _res_av_asp_s(_s_cfg, cat_name)
+    dto = {
+        "Name": "合集",
+        "SortName": "001",
+        "ServerId": sid,
+        "Id": f"{AV_SSEA_PREFIX}{shash}",
+        "Etag": f"{AV_SSEA_PREFIX}{shash}_{tot}",
+        "Type": "Season",
+        "IsFolder": True,
+        "IndexNumber": 1,
+        "SeriesId": f"{AV_SER_PREFIX}{shash}",
+        "SeriesName": sname,
+        "ChildCount": tot,
+        "ImageTags": {"Primary": _primary_image_tag(rep)},
+        "BackdropImageTags": [_backdrop_image_tag(rep)],
+        "ParentBackdropItemId": f"{AV_SER_PREFIX}{shash}",
+        "ParentBackdropImageTags": [_backdrop_image_tag(rep)],
+        "PrimaryImageAspectRatio": _s_ratio,
+        "UserData": {
+            "UnplayedItemCount": unplayed,
+            "PlaybackPositionTicks": 0,
+            "PlayCount": tot - unplayed,
+            "IsFavorite": any(m.is_favorite for m in members),
+            "Played": unplayed == 0,
+            "Key": f"{AV_SSEA_PREFIX}{shash}",
+        },
+    }
+    _apply_av_aspect_to_dto(dto, _s_ratio, _s_tag)
+    return dto
+
+
+def _av_virtual_episode_dto(
+    session,
+    sid: str,
+    shash: str,
+    sname: str,
+    rep: Work,
+    w: Work,
+    ep_num: int,
+    *,
+    include_virtual_ms: bool = True,
+    media_sources: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    ep_id = f"{AV_EP_PREFIX}{w.work_id.hex}"
+    ms = media_sources
+    if ms is None and include_virtual_ms:
+        ms = _local_media_sources(session, w)
+        if ms:
+            ms = [dict(m, DirectStreamUrl=str(m.get("DirectStreamUrl") or "").replace(w.work_id.hex, ep_id)) for m in ms]
+    dto = _work_dto(w, sid, include_virtual_ms=include_virtual_ms, media_sources=ms, session=session)
+    dto["Id"] = ep_id
+    dto["Type"] = "Episode"
+    dto["MediaType"] = "Video"
+    dto["IsFolder"] = False
+    dto["Name"] = str(w.canonical_title or w.sort_title or f"第 {ep_num} 集")
+    dto["IndexNumber"] = ep_num
+    dto["ParentIndexNumber"] = 1
+    dto["SeasonName"] = "合集"
+    dto["SeriesId"] = f"{AV_SER_PREFIX}{shash}"
+    dto["SeriesName"] = sname
+    dto["SeasonId"] = f"{AV_SSEA_PREFIX}{shash}"
+    dto["ParentBackdropItemId"] = f"{AV_SER_PREFIX}{shash}"
+    dto["ParentBackdropImageTags"] = [_backdrop_image_tag(rep)]
+    if isinstance(dto.get("UserData"), dict):
+        dto["UserData"]["Key"] = ep_id
+    # v3.5.74 方案 A：Emby 播放器分集列表容器固定为 16:9 横框，统一走 _avl169 高斯模糊无损适配
+    # （竖屏分集封面自动居中无损合成 960x540，一像素不截脸；横屏分集封面温和等比铺满）
+    _apply_av_aspect_to_dto(dto, 1.7777778, "avl169")
+    _ep_tags = dto.get("ImageTags")
+    if isinstance(_ep_tags, dict) and _ep_tags.get("Thumb"):
+        _tb = str(_ep_tags["Thumb"]).split("_av", 1)[0]
+        _ep_tags["Thumb"] = f"{_tb}_avl169"
+    return dto
 
 SMART_SCENE_DEFS = (
     ("ten", "10分殿堂"),
@@ -735,7 +1037,16 @@ def _assert_mode_allows_item(session, item_id: str, force: bool = False) -> None
     不再因无前缀放行跨档作品。
     """
     wid = None
-    if str(item_id).startswith(EP_PREFIX):
+    if str(item_id).startswith((AV_SER_PREFIX, AV_SSEA_PREFIX)):
+        if _effective_midnight_mode(session) != "av_only":
+            raise HTTPException(status_code=404, detail="item not found")
+        _vinfo, _ = _av_vser_resolve_entry(session, str(item_id))
+        if not _vinfo or not _vinfo.get("work_ids"):
+            raise HTTPException(status_code=404, detail="item not found")
+        wid = _vinfo["work_ids"][0]
+    elif str(item_id).startswith(AV_EP_PREFIX):
+        wid = _parse_uuid_hex(str(item_id)[len(AV_EP_PREFIX):])
+    elif str(item_id).startswith(EP_PREFIX):
         eid = _parse_uuid_hex(str(item_id)[len(EP_PREFIX):])
         ep = session.get(Episode, eid) if eid else None
         wid = ep.work_id if ep else None
@@ -1885,10 +2196,10 @@ def _request_base_url(request: Optional[Request]) -> str:
     """按播放器实际连接的 Host 动态拼服务器地址（局域网/Tailscale 都对，
     不再写死 127.0.0.1 让播放器把链接拼到自己身上）。"""
     if request is None:
-        return "http://192.168.1.10:18097"
+        return "http://192.168.1.100:18097"
     host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
     if not host or not _HOST_RE.match(host):
-        host = request.url.netloc or "192.168.1.10:18097"
+        host = request.url.netloc or "192.168.1.100:18097"
     scheme = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip().lower()
     if scheme not in ("http", "https"):
         scheme = "http"
@@ -2725,7 +3036,35 @@ def _av_enrich_dto(dto: Dict[str, Any], work: Work, am,
     return dto
 
 
-def _enrich_works_dtos(session, works, dtos) -> list:
+def _resolve_av_container_category(parent_id: str) -> str:
+    pid = str(parent_id or "").strip()
+    if not pid:
+        return ""
+    cname = _av_cat_name(pid)
+    if cname:
+        return cname
+    grp = _av_grp(pid)
+    if grp:
+        return str(grp[0] or "")
+    return ""
+
+
+def _apply_av_aspect_to_dto(dto: Dict[str, Any], ratio_float: float, tag_suffix: str) -> None:
+    """C26 容器定画幅：统一覆写 AV DTO 的 PrimaryImageAspectRatio 与带画幅版本的 ImageTags.Primary。"""
+    if not isinstance(dto, dict):
+        return
+    dto["PrimaryImageAspectRatio"] = float(ratio_float)
+    tags = dto.get("ImageTags")
+    if isinstance(tags, dict) and tags.get("Primary"):
+        base_tag = str(tags["Primary"])
+        for suf in ("_avl169", "_avl32", "_avp23"):
+            if base_tag.endswith(suf):
+                base_tag = base_tag[: -len(suf)]
+                break
+        tags["Primary"] = f"{base_tag}_{tag_suffix}"
+
+
+def _enrich_works_dtos(session, works, dtos, *, container_parent_id: str = "") -> list:
     """批量 enrich（v3.5.25）：列表/推荐/Resume/Latest 的 AV 条目
     一次查 AvWorkMeta+标识表补齐，不逐部查库。非 AV 原样返回。"""
     works = list(works or [])
@@ -2784,10 +3123,15 @@ def _enrich_works_dtos(session, works, dtos) -> list:
             idmap.setdefault(r.work_id, {})[_key[r.id_type]] = str(r.id_value)
     except Exception:
         idmap = {}
+    from ..infra.av_store import get_av_display_settings as _get_av_disp_e, resolve_av_container_aspect as _res_av_asp
+    _av_disp_cfg = _get_av_disp_e(session) if session is not None else {}
+    _cont_cat = _resolve_av_container_category(container_parent_id)
+    _asp_kind, _asp_ratio, _asp_tag = _res_av_asp(_av_disp_cfg, _cont_cat)
     for w, dto in zip(works, dtos):
         am = amap.get(w.work_id)
         if am is not None and isinstance(dto, dict):
             _av_enrich_dto(dto, w, am, idmap.get(w.work_id))
+            _apply_av_aspect_to_dto(dto, _asp_ratio, _asp_tag)
     return dtos
 
 
@@ -2812,6 +3156,10 @@ def _enrich_detail_dto(session, work: Work, dto: Dict[str, Any]) -> Dict[str, An
             except Exception:
                 pass
             _av_enrich_dto(dto, work, am, _ids)
+            from ..infra.av_store import get_av_display_settings as _get_av_disp_d, resolve_av_container_aspect as _res_av_asp_d
+            _d_cfg = _get_av_disp_d(session) if session is not None else {}
+            _dk, _dr, _dt = _res_av_asp_d(_d_cfg, str(am.primary_av_category or ""))
+            _apply_av_aspect_to_dto(dto, _dr, _dt)
     # v3.5.24 剧照多图（哥哥定）：详情 Backdrop 多张下发三空间，
     # [0] 恒原背景图，[1:] 额外剧照（TMDB/AVDB/上游 Emby 清单缓存）。
     if dto.get("Type") in ("Movie", "Series"):
@@ -2985,6 +3333,31 @@ _FIELDS_OPTIONAL = {
     "ParentThumbItemId", "ParentThumbImageTag", "ParentLogoItemId",
     "ParentLogoImageTag",
 }
+
+
+def _mark_av_hero_dtos(dtos: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """V3.5.60 / V3.5.73 AV 首页推荐大海报兼容门禁（仅限 /AV 首页 HasTmdbId=true 大海报候选请求）。
+
+    经逐字段对照 /regular/ 与 /AV/ 响应实证：Vidora 客户端对 HasTmdbId=true 返回的
+    ProviderIds.Tmdb 做纯数字解析（Int(tmdbId) > 0），非数字占位 vl-av-xxxx 会被直接丢弃。
+    此处仅在 AV 首页大海报候选响应上写入 9 位超界纯数字本地 ID（900000000~998999999，远高于
+    TMDB 真实最大 ID ~150 万，永不与任何真实影视撞号），普通浏览/详情/搜索仍保持 ProviderIds 无 Tmdb。
+    """
+    for d in dtos:
+        if not isinstance(d, dict):
+            continue
+        if str(d.get("Type") or "") not in ("Movie", "Series"):
+            continue
+        pids = dict(d.get("ProviderIds") or {})
+        if not pids.get("Tmdb"):
+            raw_id = str(d.get("Id") or "")[:8] or "1"
+            try:
+                num_seed = int(raw_id, 16)
+            except ValueError:
+                num_seed = int(hashlib.md5(raw_id.encode("utf-8")).hexdigest()[:8], 16)
+            pids["Tmdb"] = str(900_000_000 + (num_seed % 99_000_000))
+            d["ProviderIds"] = pids
+    return dtos
 
 
 def _apply_fields(items, fields: str):
@@ -3582,50 +3955,151 @@ def _av_grp(item_id: str):
         return None
 
 
+def _av_sub_work_ids(session, dead: set) -> List[uuid.UUID]:
+    """v3.5.76：AV 订阅中心成员（读取 AVDB 缓存订阅，按番号匹配本地已入库可播 AV 作品，
+    排除墓碑与待审核，按入库时间倒序），供 /AV/emby/ 订阅中心主映射与映射设置页共用。"""
+    try:
+        from ..services.avdb_sync import get_cached_avdb_subscriptions
+        from ..models.schema import AvWorkMeta as _AvSubM
+
+        sub_view = get_cached_avdb_subscriptions(session)
+        items = sub_view.get("items") or []
+        codes = {
+            str(it.get("number") or "").strip().upper()
+            for it in items
+            if str(it.get("number") or "").strip()
+        }
+        if not codes:
+            return []
+        rows = session.scalars(
+            select(Work.work_id)
+            .join(_AvSubM, _AvSubM.work_id == Work.work_id)
+            .where(
+                Work.merged_into_work_id.is_(None),
+                Work.review_status != "pending",
+                _av_work_cond(),
+                _AvSubM.is_playable.is_(True),
+                _AvSubM.canonical_code.in_(codes),
+            )
+            .order_by(desc(Work.created_at), desc(Work.work_id))
+        ).all()
+        seen: set = set()
+        out: List[uuid.UUID] = []
+        for wid in rows:
+            if wid not in dead and wid not in seen:
+                seen.add(wid)
+                out.append(wid)
+        return out
+    except Exception:
+        return []
+
+
 def _av_views_response(session, sid: str) -> Dict[str, Any]:
-    """AV 首页主映射参考常规：默认只有一级大类，二级收在一级合集内；
-    升主二级才独立出现。顺序/显隐/改名/平铺-合集跟映射设置。"""
+    """v3.5.76 AV 首页主映射与常规完全对齐：
+    追看 → 我的 → 订阅中心（AVDB 已入库可播平铺）→ 自定义片单（0 自动隐藏）→ 6 大业务分类 → 二级升主 → 待审核。
+    顺序/显隐/改名/平铺-合集全部跟 av_only 映射设置联动；删掉临时「精选番号」。"""
     from ..domain.av.classifier import AV_CATEGORY_TREE, AV_VIRTUAL_LIBRARIES
-    from ..infra.av_store import query_av_by_category
+    from ..infra.av_store import count_av_categories
     from ..db.session import get_emby_views_settings as _gevs, mapping_display_name as _mdn
     vcfg = _gevs(session, mode="av_only")
     hidden = set(vcfg.get("hidden") or [])
     order = {n: i for i, n in enumerate(vcfg.get("order") or [])}
     dmodes = dict(vcfg.get("display_modes") or {})
     _dead_av = _active_tombstone_work_ids(session)
+    _want_cats = [g for g, _ in AV_CATEGORY_TREE]
+    for pid in vcfg.get("promoted_boxsets") or []:
+        _cn = _av_cat_name(str(pid))
+        if _cn:
+            _want_cats.append(_cn)
+    _cnt_map = count_av_categories(session, _want_cats, zh_sub_group="日系 AV", fold_series=True)
     items = []
+
+    # 1. 追看 / 我的 / 订阅中心 / 自定义片单（对齐常规一级功能入口）
+    if "追看" not in hidden and TRACK_ROOT_ID not in hidden:
+        _tm = dmodes.get("追看", "boxsets")
+        _tc = len(_root_boxsets(session, sid, _dead_av, TRACK_ROOT_ID) or []) if _tm == "boxsets" else len(_parent_work_ids(session, _dead_av, TRACK_ROOT_ID) or [])
+        _tdto = _view_dto(_mdn(vcfg, "追看", "追看"), int(_tc), sid, custom_id=TRACK_ROOT_ID, ctype="boxsets" if _tm == "boxsets" else "mixed", level="primary")
+        _tdto["_rank"] = order.get("追看", 1)
+        items.append(_tdto)
+    if "我的" not in hidden and MINE_ROOT_ID not in hidden:
+        _mm = dmodes.get("我的", "boxsets")
+        _mc = len(_root_boxsets(session, sid, _dead_av, MINE_ROOT_ID) or []) if _mm == "boxsets" else len(_parent_work_ids(session, _dead_av, MINE_ROOT_ID) or [])
+        _mdto = _view_dto(_mdn(vcfg, "我的", "我的"), int(_mc), sid, custom_id=MINE_ROOT_ID, ctype="boxsets" if _mm == "boxsets" else "mixed", level="primary")
+        _mdto["_rank"] = order.get("我的", 2)
+        items.append(_mdto)
+    if "订阅中心" not in hidden and SUB_ROOT_ID not in hidden:
+        _sc = len(_av_sub_work_ids(session, _dead_av))
+        if _sc > 0:
+            _sdto = _view_dto(_mdn(vcfg, "订阅中心", "订阅中心"), int(_sc), sid, custom_id=SUB_ROOT_ID, ctype="mixed", level="primary")
+            _sdto["_rank"] = order.get("订阅中心", 3)
+            items.append(_sdto)
+    if "自定义片单" not in hidden and "我的片单" not in hidden and COL_ROOT_ID not in hidden:
+        _cm = dmodes.get("自定义片单", "boxsets")
+        _cc = len(_root_boxsets(session, sid, _dead_av, COL_ROOT_ID) or []) if _cm == "boxsets" else len(_parent_work_ids(session, _dead_av, COL_ROOT_ID) or [])
+        if _cc > 0:
+            _cdto = _view_dto(_mdn(vcfg, "自定义片单", "自定义片单"), int(_cc), sid, custom_id=COL_ROOT_ID, ctype="boxsets" if _cm == "boxsets" else "mixed", level="primary")
+            _cdto["_rank"] = order.get("自定义片单", 4)
+            items.append(_cdto)
+
+    # 2. AV 6 大业务分类
     for idx, (gname, kids) in enumerate(AV_CATEGORY_TREE):
-        cnt = len([1 for w, _m in query_av_by_category(session, gname)
-                   if w.work_id not in _dead_av
-                   and getattr(w, "review_status", "") != "pending"])
+        cnt = int(_cnt_map.get(gname) or 0)
         if cnt <= 0 or gname in hidden or f"{AV_GRP_PREFIX}{idx:02d}" in hidden:
             continue
         dm = dmodes.get(gname, "boxsets")
+        _av_ctype = ("mixed" if gname in ("日系 AV", "欧美成人") else "boxsets") if dm == "boxsets" else "movies"
         dto = _view_dto(_mdn(vcfg, gname, gname), cnt, sid,
                         custom_id=f"{AV_GRP_PREFIX}{idx:02d}",
-                        ctype="boxsets" if dm == "boxsets" else "movies",
+                        ctype=_av_ctype,
                         level="primary")
         dto["_rank"] = order.get(gname, 20 + idx)
         items.append(dto)
-    for pid in vcfg.get("promoted_boxsets") or []:
-        cname = _av_cat_name(str(pid))
-        if not cname or str(pid) in hidden:
+
+    # 3. 二级升主（支持 av_cat_* 以及追看/我的/自定义片单下的子片单升主）
+    _seen_av_names = {it["Name"] for it in items}
+    _prom_ids = list(vcfg.get("promoted_boxsets") or [])
+    _non_cat_prom = [str(p) for p in _prom_ids if str(p) and not str(p).startswith("av_cat_")]
+    _non_cat_map = {}
+    if _non_cat_prom:
+        for _ckey, _pname in (("track", "追看"), ("mine", "我的"), ("my", "自定义片单")):
+            for _bs in _root_boxsets_all_for_container(session, sid, _dead_av, _ckey) or []:
+                _bid = str(_bs.get("Id") or "")
+                if _bid in _non_cat_prom and _bid not in _non_cat_map:
+                    _bcopy = dict(_bs)
+                    _bcopy["_promoted_parent"] = _pname
+                    _non_cat_map[_bid] = _bcopy
+    for pid in _prom_ids:
+        pid_s = str(pid)
+        if pid_s in hidden:
             continue
-        cidx = AV_VIRTUAL_LIBRARIES.index(cname)
-        cnt = len([1 for w, _m in query_av_by_category(session, cname)
-                   if w.work_id not in _dead_av
-                   and getattr(w, "review_status", "") != "pending"])
-        if cnt <= 0:
-            continue
-        dto = _view_dto(_mdn(vcfg, f"av_cat_{cidx:02d}", cname), cnt, sid,
-                        custom_id=f"av_cat_{cidx:02d}", ctype="movies",
-                        level="primary")
-        parent = next((g for g, kids in AV_CATEGORY_TREE if cname in kids), "")
-        dto["_rank"] = order.get(f"av_cat_{cidx:02d}", order.get(parent, 20) + 0.5)
-        items.append(dto)
-    # v3.5.42 AV 待审核入口：成员此前只能被 Vidora 跨服聚合
-    # 摸到、点开详情/播放全 404；与午夜同口径主映射露入口，
-    # 计数=成员（排墓碑），0 隐藏，可被映射设置隐藏/排序
+        cname = _av_cat_name(pid_s)
+        if cname:
+            cidx = AV_VIRTUAL_LIBRARIES.index(cname)
+            cnt = int(_cnt_map.get("日系 AV|zh") or 0) if cname == "中文字幕" else int(_cnt_map.get(cname) or 0)
+            if cnt <= 0:
+                continue
+            dto = _view_dto(_mdn(vcfg, f"av_cat_{cidx:02d}", cname), cnt, sid,
+                            custom_id=f"av_cat_{cidx:02d}", ctype="movies",
+                            level="primary")
+            parent = next((g for g, kids in AV_CATEGORY_TREE if cname in kids), "")
+            dto["_rank"] = order.get(f"av_cat_{cidx:02d}", order.get(parent, 20) + 0.5)
+            items.append(dto)
+        elif pid_s in _non_cat_map:
+            _bs = _non_cat_map[pid_s]
+            _par = str(_bs.get("_promoted_parent") or "")
+            _bname = str(_bs.get("Name") or "")
+            if not _bname or _bname in hidden:
+                continue
+            _disp, _ = _promoted_disp_name(_par, _bname, _seen_av_names)
+            _seen_av_names.add(_disp)
+            _bcnt = int(_bs.get("ChildCount") or 0)
+            if _bcnt <= 0:
+                continue
+            dto = _view_dto(_mdn(vcfg, pid_s, _disp), _bcnt, sid, custom_id=pid_s, ctype="mixed", level="primary")
+            dto["_rank"] = order.get(pid_s, order.get(_bname, order.get(_par, 10) + 0.5))
+            items.append(dto)
+
+    # 4. AV 待审核入口（0 隐藏）
     if "待审核" not in hidden and PENDING_ID not in hidden:
         _pend_cnt = len(_parent_work_ids(session, _dead_av, PENDING_ID) or [])
         if _pend_cnt > 0:
@@ -3643,20 +4117,18 @@ def _av_group_boxsets(session, sid: str, grp_id: str):
     if not grp:
         return []
     from ..domain.av.classifier import AV_VIRTUAL_LIBRARIES
-    from ..infra.av_store import query_av_by_category
+    from ..infra.av_store import count_av_categories
     from ..db.session import get_emby_views_settings as _gevs
     vcfg = _gevs(session, mode="av_only")
     cfg = (vcfg.get("sublist_settings") or {}).get(grp_id) or {}
     hset = set(cfg.get("hidden") or [])
     rank = {x: i for i, x in enumerate(cfg.get("order") or [])}
     promoted = set(vcfg.get("promoted_boxsets") or [])
-    _dead_av = _active_tombstone_work_ids(session)
+    # v3.5.71 性能优化：单次轻量扫描算出组内全部二级计数（替代 7 次全表 ORM 扫描，提速 5-10 倍）
+    _cnt_map = count_av_categories(session, list(grp[1]), zh_sub_group=grp[0], fold_series=True)
     out = []
     for kname in grp[1]:
-        # v3.5.9：计数排除墓碑，文件夹计数与实际成员一致、全墓碑二级隐藏
-        cnt = len([1 for w, _m in query_av_by_category(session, kname)
-                   if w.work_id not in _dead_av
-                   and getattr(w, "review_status", "") != "pending"])
+        cnt = int(_cnt_map.get(f"{grp[0]}|zh") or 0) if (kname == "中文字幕" and grp[0] == "日系 AV") else int(_cnt_map.get(kname) or 0)
         cid = f"av_cat_{AV_VIRTUAL_LIBRARIES.index(kname):02d}"
         if cnt <= 0 or cid in hset or cid in promoted:
             continue
@@ -4406,8 +4878,10 @@ def _sub_groups(session=None, adult_mode: Optional[str] = None) -> Dict[str, Lis
     """
     _mode = _rewatch_adult_mode(session, adult_mode)
     if _mode == "av":
-        # v3.5.23：AV 空间无订阅中心，分组恒空（此前落 all 返回全量）
-        return {k: [] for k, _ in SUB_GROUP_DEFS}
+        groups = {k: [] for k, _ in SUB_GROUP_DEFS}
+        if session is not None and _users.is_privileged():
+            groups["all"] = [wid.hex for wid in _av_sub_work_ids(session, _active_tombstone_work_ids(session))]
+        return groups
     # v2.5.23 缓存跨用户：无权限用户不得命中管理员缓存的订阅分组
     if not _users.is_privileged():
         return {k: [] for k, _ in SUB_GROUP_DEFS}
@@ -5243,6 +5717,8 @@ def _parent_work_ids(session, dead: set, parent_id: str) -> Optional[List[uuid.U
                     out.append(wid)
         return out
     if parent_id == SUB_ROOT_ID:
+        if _effective_midnight_mode(session) == "av_only":
+            return _av_sub_work_ids(session, dead)
         # 订阅中心切为「平铺大类」模式时直接返回全部订阅作品（空间复核）
         return _filter_sub_ids_by_mode(
             session, _sub_groups(session).get("all") or [])
@@ -5924,20 +6400,23 @@ def _query_works(
         # 大海报整块不显示；AV 空间不套此过滤，常规/午夜保持原口径。
         stmt = stmt.where(Work.tmdb_id != "")
     elif has_tmdb is True:
-        # v3.5.49 AV 首页大海报严格纯净口径：
+        # v3.5.49 / v3.5.71 AV 首页大海报严格纯净口径：
         # 1) 排除 0 字节空壳与误刮 TMDB 的假电影（只认 tmdb_id == "" 且有实体的 AV）；
-        # 2) 仅从真人可播主体分类与有真实番号作品中筛选，排除 2D 里番 / 3D 动漫 / 私拍合集 / 待复核。
+        # 2) 仅从有正规番号的真人商业 AV 筛选，严格排除 9 个非番号分类 + 里番 + 院线三级 + 待复核。
         from ..models.schema import AvWorkMeta as _AvHeroM
 
+        _hero_excluded_cats = (
+            "2D 里番", "3D 动漫", "私拍合集", "AV院线三级", "院线三级", "AV未分类（待复核）",
+            "成人短剧", "探花约拍", "网红博主", "国产剧情", "私拍自拍",
+            "中文主播", "韩国 BJ", "欧美主播", "其他精选",
+        )
         _hero_av_wids = (
             select(_AvHeroM.work_id)
             .where(
                 _AvHeroM.is_playable.is_(True),
                 _AvHeroM.canonical_code != "",
                 ~_AvHeroM.canonical_code.like("EPISODIC:%"),
-                ~_AvHeroM.primary_av_category.in_(
-                    ("2D 里番", "3D 动漫", "私拍合集", "AV院线三级", "AV未分类（待复核）")
-                ),
+                ~_AvHeroM.primary_av_category.in_(_hero_excluded_cats),
             )
         )
         _real_rv_wids = select(ResourceVersion.work_id).where(
@@ -5952,10 +6431,38 @@ def _query_works(
             Work.work_id.in_(_hero_av_wids),
             Work.work_id.in_(_real_rv_wids),
         )  # 背景图由海报文件生成 BackdropImageTags，不靠 backdrop_path（AV 存量恒空）
-    elif _effective_midnight_mode(session) == "av_only" and no_pin and (not parent_id or bool(_av_grp(parent_id))):
-        # v3.5.49 / C14 AV 首页 Latest（含 av_grp_xxx）纯净门禁：排除待审核、误挂 TMDB 与 0 字节目录空壳
+    elif _effective_midnight_mode(session) == "av_only" and (
+        (no_pin and (not parent_id or bool(_av_grp(parent_id))))
+        or (
+            not parent_id
+            and not _search_q
+            and is_favorite is None
+            and is_played is None
+            and not any((genres_filter, genre_ids, studios_filter, studio_ids, tags_filter, years_filter, person_ids))
+            and (sort_by or "").split(",")[0].strip().lower() in ("datecreated", "datelastcontentadded", "premieredate")
+        )
+    ):
+        # v3.5.49 / v3.5.71 / v3.5.77 AV 首页 Latest & 最近入库纯净门禁：
+        # 根目录 Latest 及 SenPlayer/Vidora「最近入库」（无 ParentId、无搜索筛选、按入库时间倒序）
+        # 只返回有正规番号的真人 AV（杜绝中文主播/私拍抢占大海报与最近入库）；
+        # 带具体 av_grp parent_id 时排除待审核、误挂 TMDB 与 0 字节目录空壳。
         from ..models.schema import AvWorkMeta as _AvLatestM
 
+        _latest_conds = [
+            _AvLatestM.is_playable.is_(True),
+            ~_AvLatestM.primary_av_category.in_(
+                ("2D 里番", "3D 动漫", "私拍合集", "AV未分类（待复核）")
+            ),
+        ]
+        if not parent_id:
+            _latest_conds.extend([
+                _AvLatestM.canonical_code != "",
+                ~_AvLatestM.canonical_code.like("EPISODIC:%"),
+                ~_AvLatestM.primary_av_category.in_((
+                    "成人短剧", "探花约拍", "网红博主", "国产剧情", "私拍自拍",
+                    "中文主播", "韩国 BJ", "欧美主播", "其他精选", "院线三级", "AV院线三级",
+                )),
+            ])
         stmt = stmt.where(
             Work.review_status != "pending",
             Work.tmdb_id == "",
@@ -5964,12 +6471,7 @@ def _query_works(
                 ResourceVersion.availability == "current",
             )),
             Work.work_id.in_(
-                select(_AvLatestM.work_id).where(
-                    _AvLatestM.is_playable.is_(True),
-                    ~_AvLatestM.primary_av_category.in_(
-                        ("2D 里番", "3D 动漫", "私拍合集", "AV未分类（待复核）")
-                    ),
-                )
+                select(_AvLatestM.work_id).where(*_latest_conds)
             ),
         )
     if years_filter:
@@ -6375,12 +6877,15 @@ def list_items(
         with Session() as _s_dm:
             _dm = (get_emby_views_settings(_s_dm).get("display_modes") or {})
         _want_mode = _dm.get(_dual_pid_to_name[ParentId], "boxsets" if ParentId in (SUB_ROOT_ID, _cat_id("午夜剧场")) else "flat")
-        if ParentId == SUB_ROOT_ID and _strict_mode() == "midnight_only":
-            _want_mode = "flat"  # v2.5.83 午夜订阅平铺
+        if ParentId == SUB_ROOT_ID and _strict_mode() in ("midnight_only", "av_only"):
+            _want_mode = "flat"  # v2.5.83 / v3.5.76 午夜与 AV 订阅中心均平铺直出已入库作品
         if _want_mode == "boxsets":
             _root_id = ParentId
     elif inc_low in ("boxset", "playlist") and not ParentId:
         _root_id = COL_ROOT_ID
+    if _root_id and _strict_mode() == "av_only" and _root_id not in (
+            TRACK_ROOT_ID, MINE_ROOT_ID, COL_ROOT_ID):
+        return {"Items": [], "TotalRecordCount": 0, "StartIndex": 0}
     if _root_id and _strict_mode() == "midnight_only" and _root_id not in (
             TRACK_ROOT_ID, MINE_ROOT_ID, SUB_ROOT_ID, _cat_id("午夜剧场")):
         return {"Items": [], "TotalRecordCount": 0, "StartIndex": 0}
@@ -6391,43 +6896,18 @@ def list_items(
         with Session() as _s_av_gate:
             if _effective_midnight_mode(_s_av_gate) != "av_only":
                 return {"Items": [], "TotalRecordCount": 0, "StartIndex": 0}
-        with Session() as s:
-            _dm_av = (get_emby_views_settings(s, mode="av_only").get("display_modes") or {})
-            if _dm_av.get(_av_grp(ParentId)[0], "boxsets") == "boxsets":
-                items = _av_group_boxsets(s, get_server_id(s), ParentId)
-                # v3.5.40 首页行大海报兜底：Vidora 首页行请求
-                # （Limit<=20 + IncludeItemTypes 含 BoxSet/Movie +
-                # SortBy=DateLastContentAdded）此前恒只回分类
-                # BoxSet，行内无电影，HasTmdbId 又回空时大海报
-                # 候选池为空（实体 AV 服媒体库行直接回电影）。
-                # 首页行在分类卡后附本组最新字段齐全电影，
-                # 分类卡顺序/钻取不变；进库浏览（Limit>20 或
-                # 不含 BoxSet）仍只回分类，不污染定稿结构。
-                _inc_set = {x.strip().lower() for x in IncludeItemTypes.split(",") if x.strip()}
-                if (Limit <= 20 and "boxset" in _inc_set and "movie" in _inc_set
-                        and "datelastcontentadded" in (SortBy or "").lower()):
-                    _room = max(0, Limit - len(items))
-                    if _room > 0:
-                        # has_tmdb=True 在 AV 空间即首页候选口径
-                        # （字段齐全真 AV，见 _query_works），
-                        # 过滤下推 SQL，不必拉 200 部内存筛。
-                        _rows, _total = _query_works(
-                            s, parent_id=ParentId,
-                            include_types="Movie,Series",
-                            has_tmdb=True,
-                            sort_by="DateLastContentAdded",
-                            sort_order="Descending",
-                            start_index=0, limit=_room)
-                        _pick = _rows
-                        if _pick:
-                            _sid = get_server_id(s)
-                            _vms = get_virtual_media_source_enabled(s)
-                            _dtos = _enrich_works_dtos(
-                                s, _pick,
-                                [_work_dto(w, _sid, include_virtual_ms=_vms)
-                                 for w in _pick])
-                            items = items + _apply_fields(_dtos, Fields)
-                return {"Items": items, "TotalRecordCount": len(items), "StartIndex": 0}
+        _inc_set = {x.strip().lower() for x in IncludeItemTypes.split(",") if x.strip()}
+        # v3.5.70：播放器在 mixed 视图下显式只请求 Movie/Series（不含 BoxSet/Folder）时，
+        # 直落下方 _query_works 返回真 AV 电影（对齐实体 AV 服首页电影行与大海报候选）。
+        _wants_only_media = bool(_inc_set) and bool(_inc_set & {"movie", "series", "video"}) and not bool(_inc_set & {"boxset", "folder"})
+        if not _wants_only_media:
+            with Session() as s:
+                _dm_av = (get_emby_views_settings(s, mode="av_only").get("display_modes") or {})
+                if _dm_av.get(_av_grp(ParentId)[0], "boxsets") == "boxsets":
+                    # v3.5.71：删除 v3.5.40 遗留的“二级 BoxSet 后硬拼 Movie”补丁，
+                    # 确保点进任何一级主菜单 100% 只返回纯净二级分类文件夹，绝不与视频文件并列混排。
+                    items = _av_group_boxsets(s, get_server_id(s), ParentId)
+                    return {"Items": items, "TotalRecordCount": len(items), "StartIndex": 0}
     if _root_id:
         with Session() as s:
             sid = get_server_id(s)
@@ -6443,8 +6923,13 @@ def list_items(
                 it["Type"] = "Playlist"
         return {"Items": items, "TotalRecordCount": len(items), "StartIndex": 0}
 
-    # 2. 通过 ParentId=series_id 查季、ParentId=season_id 查集
+    # 2. 通过 ParentId=series_id 查季、ParentId=season_id 查集（含 v3.5.72 非番号 AV 虚拟剧集）
     if ParentId:
+        if ParentId.startswith(AV_SER_PREFIX):
+            return show_seasons(ParentId)
+        if ParentId.startswith(AV_SSEA_PREFIX):
+            _sh = ParentId[len(AV_SSEA_PREFIX):]
+            return show_episodes(f"{AV_SER_PREFIX}{_sh}", SeasonId=ParentId)
         if ParentId.startswith(SEASON_PREFIX):
             parts = ParentId[len(SEASON_PREFIX) :].rsplit("_", 1)
             if len(parts) == 2:
@@ -6453,7 +6938,8 @@ def list_items(
             CAT_PREFIX, COL_PREFIX, SMART_COL_PREFIX, DYN_PREFIX, SUB_GROUP_PREFIX,
             MID_REGION_PREFIX, MID_TIER_PREFIX, USER_SMART_PREFIX, TV_ENT_PREFIX,
             FINE_VIEW_PREFIX, CN_MOVIE_SUB_PREFIX, FOR_MOVIE_SUB_PREFIX, TOP_GROUP_PREFIX,
-            TOP_REGION_PREFIX, FAV_ROOT_ID, HISTORY_ID, REWATCH_ID,
+            TOP_REGION_PREFIX, AV_GRP_PREFIX, AV_CAT_PREFIX, AV_SER_PREFIX, AV_SSEA_PREFIX, AV_EP_PREFIX,
+            FAV_ROOT_ID, HISTORY_ID, REWATCH_ID,
             TRACK_ROOT_ID, MINE_ROOT_ID, RATING_ID, COL_ROOT_ID, SUB_ROOT_ID, CAL_ROOT_ID, SUB_TODAY_ID,
         )) and _parse_uuid_hex(ParentId):
             return show_seasons(ParentId)
@@ -6562,6 +7048,18 @@ def list_items(
         )
         _person_full = bool(eff_person_ids) and _pid_allows_outside \
             and not SearchTerm.strip() and eff_fav is None and eff_played is None
+        # v3.5.72 冻结契约：仅 9 个非番号分类目录（ParentId=av_cat_xx）在虚拟服列表页
+        # 将同 <tag>系列:{名称}</tag> >= 2 部合集动态合成为 Emby 原生 Series（电视剧），
+        # 单部作品保持 Movie；正规番号分类（日系/欧美/国产传媒/里番/VR/院线三级）零影响。
+        _av_cat_for_vser = _av_cat_name(ParentId) if ParentId else None
+        _use_av_vser_fold = (
+            _effective_midnight_mode(s) == "av_only"
+            and _av_cat_for_vser in _AV_VSER_FOLD_CATS
+            and not SearchTerm.strip()
+            and eff_fav is None
+            and eff_played is None
+            and not eff_person_ids
+        )
         rows, total = _query_works(
             s,
             parent_id=ParentId,
@@ -6580,13 +7078,54 @@ def list_items(
             any_provider_id_equals=AnyProviderIdEquals,
             sort_by=SortBy,
             sort_order=SortOrder,
-            start_index=0 if _person_full else StartIndex,
-            limit=1000 if _person_full else Limit,
+            start_index=0 if (_person_full or _use_av_vser_fold) else StartIndex,
+            limit=1000 if (_person_full or _use_av_vser_fold) else Limit,
         )
-        tv_ids = [w.work_id for w in rows if _player_is_series(w)]
-        unp_map = _unplayed_counts_map(s, tv_ids)
-        _wq = _watch_queue(s, [w.work_id for w in rows]) if rows else {}
-        items = _enrich_works_dtos(s, rows, [_work_dto(w, sid, include_virtual_ms=vms, unplayed_count=unp_map.get(w.work_id), watch_bucket=(_wq.get(w.work_id) or {}).get("bucket")) for w in rows])
+        if _use_av_vser_fold and rows:
+            _vidx = _av_virtual_series_index(s)
+            _by_w = _vidx["by_work"]
+            _by_h = _vidx["by_hash"]
+            _seen_sh: set = set()
+            _folded_entries: List[tuple] = []
+            for _rw in rows:
+                _wm = _by_w.get(_rw.work_id)
+                if _wm and _wm[0] in _by_h:
+                    _sh = _wm[0]
+                    if _sh in _seen_sh:
+                        continue
+                    _seen_sh.add(_sh)
+                    _folded_entries.append(("vser", _sh))
+                else:
+                    _folded_entries.append(("work", _rw))
+            total = len(_folded_entries)
+            _page_entries = _folded_entries[StartIndex : StartIndex + Limit]
+            _solo_works = [ent[1] for ent in _page_entries if ent[0] == "work"]
+            _wq_solo = _watch_queue(s, [w.work_id for w in _solo_works]) if _solo_works else {}
+            _solo_dtos = _enrich_works_dtos(
+                s,
+                _solo_works,
+                [_work_dto(w, sid, include_virtual_ms=vms, watch_bucket=(_wq_solo.get(w.work_id) or {}).get("bucket")) for w in _solo_works],
+                container_parent_id=ParentId,
+            )
+            _solo_map = {w.work_id: d for w, d in zip(_solo_works, _solo_dtos)}
+            items = [
+                _av_virtual_series_dto(s, sid, ent[1], _by_h[ent[1]])
+                if ent[0] == "vser" else _solo_map[ent[1].work_id]
+                for ent in _page_entries
+            ]
+        else:
+            tv_ids = [w.work_id for w in rows if _player_is_series(w)]
+            unp_map = _unplayed_counts_map(s, tv_ids)
+            _wq = _watch_queue(s, [w.work_id for w in rows]) if rows else {}
+            items = _enrich_works_dtos(
+                s,
+                rows,
+                [_work_dto(w, sid, include_virtual_ms=vms, unplayed_count=unp_map.get(w.work_id), watch_bucket=(_wq.get(w.work_id) or {}).get("bucket")) for w in rows],
+                container_parent_id=ParentId,
+            )
+        # v3.5.75 方案 1：不再往 /AV/ HasTmdbId=true 响应注入 9 位假 TMDB ID
+        # （实测假 TMDB ID 会导致 Vidora 查 TMDB 404 丢弃候选）；改为配合一级标准 movies
+        # 视图「精选番号」(av_featured) 直出真 Movie + 高清 Backdrop，与飞牛 emby-av 同构。
         if _person_full:
             _inc_types_pf = {x.strip().lower() for x in (IncludeItemTypes or "").split(",") if x.strip()}
             _outside_items: List[Dict[str, Any]] = []
@@ -7047,9 +7586,9 @@ def get_item_detail(item_id: str, user_id: str = EMBY_USER_ID):
                         _col_ok = _collection_mode_allows(_is_mid_col, s)
                 if not _col_ok:
                     raise HTTPException(status_code=404, detail="item not found")
-        if _sm == "av_only" and (item_id in (SUB_TODAY_ID, CAL_ROOT_ID, SUB_ROOT_ID)
+        if _sm == "av_only" and (item_id in (SUB_TODAY_ID, CAL_ROOT_ID)
                                  or item_id.startswith((CAL_DAY_PREFIX, SUB_GROUP_PREFIX))):
-            # v3.5.23：AV 空间无订阅中心/播出日历，直达详情 404
+            # v3.5.76：AV 开放订阅中心（AVDB 已入库可播平铺），仅拦影视播出日历与 MP 状态分组
             raise HTTPException(status_code=404, detail="item not found")
         if item_id == SUB_TODAY_ID:
             return _view_dto("今日更新", len(_calendar_work_ids(SUB_TODAY_ID, s)), sid, custom_id=SUB_TODAY_ID, ctype="mixed", level=_lvl(SUB_TODAY_ID))
@@ -7084,6 +7623,9 @@ def get_item_detail(item_id: str, user_id: str = EMBY_USER_ID):
             return _view_dto("观看历史", len(_history_work_ids(s, _active_tombstone_work_ids(s))),
                              sid, custom_id=HISTORY_ID, ctype="mixed", level=_lvl(HISTORY_ID))
         if item_id == SUB_ROOT_ID:
+            if _sm == "av_only":
+                return _rn(_view_dto("订阅中心", len(_av_sub_work_ids(s, _active_tombstone_work_ids(s))), sid,
+                                 custom_id=SUB_ROOT_ID, ctype="mixed"), "订阅中心")
             return _rn(_view_dto("订阅中心", len(_root_boxsets(s, sid, _active_tombstone_work_ids(s), SUB_ROOT_ID) or []), sid,
                              custom_id=SUB_ROOT_ID, ctype="boxsets"), "订阅中心")
         if item_id == TV_ENT_ROOT_ID:
@@ -7146,6 +7688,45 @@ def get_item_detail(item_id: str, user_id: str = EMBY_USER_ID):
                 return _view_dto(cat, len(_root_boxsets(s, sid, _active_tombstone_work_ids(s), _cat_id("午夜剧场")) or []),
                                  sid, custom_id=item_id, ctype="boxsets")
             return _view_dto(cat, 0, sid)
+        if item_id.startswith(AV_SER_PREFIX):
+            if _effective_midnight_mode(s) != "av_only":
+                raise HTTPException(status_code=404, detail="item not found")
+            _vinfo, _sh = _av_vser_resolve_entry(s, item_id)
+            if not _vinfo:
+                raise HTTPException(status_code=404, detail="series not found")
+            return _av_virtual_series_dto(s, sid, _sh, _vinfo)
+        if item_id.startswith(AV_SSEA_PREFIX):
+            if _effective_midnight_mode(s) != "av_only":
+                raise HTTPException(status_code=404, detail="item not found")
+            _vinfo, _sh = _av_vser_resolve_entry(s, item_id)
+            if not _vinfo:
+                raise HTTPException(status_code=404, detail="season not found")
+            return _av_virtual_season_dto(s, sid, _sh, _vinfo)
+        if item_id.startswith(AV_EP_PREFIX):
+            if _effective_midnight_mode(s) != "av_only":
+                raise HTTPException(status_code=404, detail="item not found")
+            _wid_ae = _parse_uuid_hex(item_id[len(AV_EP_PREFIX):])
+            _w_ae = s.get(Work, _wid_ae) if _wid_ae else None
+            if not _w_ae or not _mode_allows_work(_w_ae, s, allow_pending=True):
+                raise HTTPException(status_code=404, detail="episode not found")
+            _vidx = _av_virtual_series_index(s)
+            _wm = _vidx["by_work"].get(_w_ae.work_id)
+            _sh = _wm[0] if _wm else _av_vser_hash(_w_ae.canonical_title or "合集")
+            _sname = _wm[1] if _wm else "合集"
+            _ep_num = _wm[3] if _wm else 1
+            _rep_w = (_vidx["by_hash"].get(_sh) or {}).get("works", [_w_ae])[0]
+            _ms_ae = None
+            if vms:
+                try:
+                    _res_ae = resolve_streams_for_work(s, _w_ae, episode=None, on_demand=True).get("streams") or []
+                    _ms_ae = build_emby_media_sources(item_id, _res_ae, limit=8) if _res_ae else None
+                except Exception:
+                    _ms_ae = None
+            _pw_ae = _users.personalize_works(s, [_w_ae])[0]
+            return _av_virtual_episode_dto(
+                s, sid, _sh, _sname, _rep_w, _pw_ae, _ep_num,
+                include_virtual_ms=vms, media_sources=_ms_ae,
+            )
         if item_id.startswith(SEASON_PREFIX):
             parts = item_id[len(SEASON_PREFIX) :].rsplit("_", 1)
             wid = _parse_uuid_hex(parts[0]) if len(parts) == 2 else None
@@ -7236,6 +7817,15 @@ def get_item_detail(item_id: str, user_id: str = EMBY_USER_ID):
 @router.get("/Shows/{series_id}/Seasons", dependencies=[Depends(require_emby_auth)])
 @router.get("/emby/Shows/{series_id}/Seasons", dependencies=[Depends(require_emby_auth)])
 def show_seasons(series_id: str):
+    if series_id.startswith(AV_SER_PREFIX):
+        with Session() as s:
+            if _effective_midnight_mode(s) != "av_only":
+                raise HTTPException(status_code=404, detail="series not found")
+            _vinfo, _sh = _av_vser_resolve_entry(s, series_id)
+            if not _vinfo:
+                raise HTTPException(status_code=404, detail="series not found")
+            sea = _av_virtual_season_dto(s, get_server_id(s), _sh, _vinfo)
+            return {"Items": [sea], "TotalRecordCount": 1, "StartIndex": 0}
     wid = _parse_uuid_hex(series_id)
     if not wid:
         return {"Items": [], "TotalRecordCount": 0}
@@ -7303,6 +7893,24 @@ def show_seasons(series_id: str):
 @router.get("/Shows/{series_id}/Episodes", dependencies=[Depends(require_emby_auth)])
 @router.get("/emby/Shows/{series_id}/Episodes", dependencies=[Depends(require_emby_auth)])
 def show_episodes(series_id: str, SeasonId: str = Query(default=""), Season: Optional[int] = Query(default=None)):
+    if series_id.startswith(AV_SER_PREFIX) or SeasonId.startswith(AV_SSEA_PREFIX):
+        _key = series_id if series_id.startswith(AV_SER_PREFIX) else SeasonId
+        with Session() as s:
+            if _effective_midnight_mode(s) != "av_only":
+                raise HTTPException(status_code=404, detail="series not found")
+            _vinfo, _sh = _av_vser_resolve_entry(s, _key)
+            if not _vinfo:
+                raise HTTPException(status_code=404, detail="series not found")
+            sid = get_server_id(s)
+            vms = get_virtual_media_source_enabled(s)
+            members = _users.personalize_works(s, list(_vinfo["works"]))
+            rep = members[0]
+            sname = _vinfo["name"]
+            items = [
+                _av_virtual_episode_dto(s, sid, _sh, sname, rep, mw, idx, include_virtual_ms=vms)
+                for idx, mw in enumerate(members, 1)
+            ]
+            return {"Items": items, "TotalRecordCount": len(items), "StartIndex": 0}
     wid = _parse_uuid_hex(series_id)
     if not wid:
         return {"Items": [], "TotalRecordCount": 0}
@@ -7693,7 +8301,8 @@ def _cover_store(cache_key: str, content: bytes, content_type: str, width: int):
 
 def _get_item_image_impl(request: Request, item_id: str, image_type: str,
                          index: int = 0, raw: int = 0, level: str = "",
-                         tag: str = "", w: int = 0, max_width: int = 0):
+                         tag: str = "", w: int = 0, max_width: int = 0,
+                         aspect: str = "", ratio: str = ""):
     _tw = _thumb_width(w) or _max_width_bucket(max_width)
     # M1 强校验：若带 V3 凭据（单 scope 会话 / ApiToken / AdminToken），强制先过 authorize()
     if request.scope.get("vl_resolved_cred") is not None:
@@ -7713,11 +8322,42 @@ def _get_item_image_impl(request: Request, item_id: str, image_type: str,
             (COL_PREFIX, USER_SMART_PREFIX, SMART_COL_PREFIX, DYN_PREFIX))
         if _personal:
             raise HTTPException(status_code=404, detail="image not found")
-    # V3.5 三空间强校验：AV 图片必须走 /AV/ 空间且已授权，严禁跨空间或未授权窥探 AV 海报
+    # V3.5 / v3.5.70 三空间强校验：AV 图片必须走 /AV/ 空间且已授权，严禁跨空间或未授权窥探 AV 海报；
+    # 兼容 Emby 播放器（Vidora/Infuse/Hills 等）外网/Tailscale 图片组件不带 X-Emby-Token Header 的标准行为：
+    # 当且仅当走 /AV/ 前缀且携带服务端签发的准确作品图片 tag（无 tag 或错 tag 仍一律 404）时放行该张图。
     _req_space = str(request.scope.get("vl_space") or "").strip().lower()
-    if _req_space == "av" and not _authed:
+    _av_tag_verified = False
+    if _req_space == "av" and not _authed and str(tag or "").strip():
+        _t_clean = str(tag).strip()
+        _t_base = _t_clean.split("_av", 1)[0].split("_ser", 1)[0]
+        with Session() as _s_tag:
+            _wid_tag = None
+            if str(item_id).startswith((AV_SER_PREFIX, AV_SSEA_PREFIX)):
+                _vi_t, _ = _av_vser_resolve_entry(_s_tag, str(item_id))
+                if _vi_t and _vi_t.get("work_ids"):
+                    _wid_tag = _vi_t["work_ids"][0]
+            elif str(item_id).startswith(AV_EP_PREFIX):
+                _wid_tag = _parse_uuid_hex(str(item_id)[len(AV_EP_PREFIX):])
+            else:
+                _wid_tag = _parse_uuid_hex(str(item_id))
+            if _wid_tag:
+                from ..services.classifier import is_av_visible as _is_av_vis_tag
+                _w_tag = _s_tag.get(Work, _wid_tag)
+                if _w_tag is not None and _is_av_vis_tag(_w_tag):
+                    _valid_tags = {
+                        _primary_image_tag(_w_tag),
+                        _backdrop_image_tag(_w_tag),
+                        _thumb_image_tag(_w_tag),
+                    }
+                    for _ek in ("Logo", "Banner"):
+                        _et = _extra_image_tag(_w_tag, _ek)
+                        if _et:
+                            _valid_tags.add(_et)
+                    if _t_clean in _valid_tags or _t_base in _valid_tags:
+                        _av_tag_verified = True
+    if _req_space == "av" and not _authed and not _av_tag_verified:
         raise HTTPException(status_code=404, detail="image not found")
-    if _strict_mode() or not _authed:
+    if _strict_mode() or (not _authed and not _av_tag_verified):
         with Session() as _s_img:
             _assert_mode_allows_item(_s_img, item_id, force=not _authed)
             # v3.5.23 合集封面空间白名单：样本海报不跨空间（AV 文件夹
@@ -7730,13 +8370,13 @@ def _get_item_image_impl(request: Request, item_id: str, image_type: str,
                     or _cat_from_id(str(item_id)) == "午夜剧场"):
                 raise HTTPException(status_code=404, detail="image not found")
             if _mm_img == "av_only" and (
-                    item_id in (SUB_ROOT_ID, CAL_ROOT_ID, SUB_TODAY_ID, TV_ENT_ROOT_ID)
+                    item_id in (CAL_ROOT_ID, SUB_TODAY_ID, TV_ENT_ROOT_ID)
                     or str(item_id).startswith((SUB_GROUP_PREFIX, CAL_DAY_PREFIX,
                                                 TV_ENT_PREFIX, FINE_VIEW_PREFIX,
                                                 TOP_GROUP_PREFIX, TOP_REGION_PREFIX,
                                                 CN_MOVIE_SUB_PREFIX, FOR_MOVIE_SUB_PREFIX))):
                 raise HTTPException(status_code=404, detail="image not found")
-            if not _authed:
+            if not _authed and not _av_tag_verified:
                 # v3.5.23 未授权只允许常规作品海报：午夜/AV/待审核一律
                 # 404（此前存储模式 normal 时午夜海报未授权可取 200，
                 # AV 已拦同口径补齐午夜）
@@ -7871,7 +8511,8 @@ def _get_item_image_impl(request: Request, item_id: str, image_type: str,
         if _hit is not None:
             return _hit
     # Web 端 raw=1 静态海报/背景图三空间物理分目录零 DB 极速直出（严守空间边界，杜绝跨空间串图）
-    if raw and not raw_id.startswith(
+    # V3.5.63：带 aspect / ratio 画幅适配参数时不得短路直出原图，必须下沉走 C26 后端高斯模糊无损合成
+    if raw and not aspect and not ratio and not raw_id.startswith(
         (COL_PREFIX, SMART_COL_PREFIX, EP_PREFIX, DYN_PREFIX, SUB_GROUP_PREFIX, MID_REGION_PREFIX,
          TV_ENT_PREFIX, CAL_DAY_PREFIX, USER_SMART_PREFIX, MID_TIER_PREFIX,
          FINE_VIEW_PREFIX, CN_MOVIE_SUB_PREFIX, FOR_MOVIE_SUB_PREFIX,
@@ -7925,17 +8566,22 @@ def _get_item_image_impl(request: Request, item_id: str, image_type: str,
                 _label = {"subs_root": "订阅中心", "tv_ent_root": "电视剧与娱乐",
                           "col_root": "我的片单", "fav_root": "我的收藏",
                           "track_root": "追看", "mine_root": "我的"}[raw_id]
-                _boxsets = _root_boxsets(s, get_server_id(s), _dead, raw_id) or []
-                _count = len(_boxsets)
-                _ids = []
-                for bs in _boxsets:
-                    _ids.extend(_parent_work_ids(s, _dead, bs["Id"]) or [])
-                if raw_id == FAV_ROOT_ID:
-                    _ids = [w.work_id for w in _dyn_works(s, _dead, "favorites")]
-                # 封面部数显示作品数（追看/我的/我的片单等根库不显示子片单个数）
-                if _ids:
-                    _count = len(set(_ids))
-                _sample_ids = _ids[:8]
+                if raw_id == SUB_ROOT_ID and _effective_midnight_mode(s) == "av_only":
+                    _ids = _av_sub_work_ids(s, _dead)
+                    _count = len(_ids)
+                    _sample_ids = _ids[:8]
+                else:
+                    _boxsets = _root_boxsets(s, get_server_id(s), _dead, raw_id) or []
+                    _count = len(_boxsets)
+                    _ids = []
+                    for bs in _boxsets:
+                        _ids.extend(_parent_work_ids(s, _dead, bs["Id"]) or [])
+                    if raw_id == FAV_ROOT_ID:
+                        _ids = [w.work_id for w in _dyn_works(s, _dead, "favorites")]
+                    # 封面部数显示作品数（追看/我的/我的片单等根库不显示子片单个数）
+                    if _ids:
+                        _count = len(set(_ids))
+                    _sample_ids = _ids[:8]
             elif raw_id.startswith(FINE_VIEW_PREFIX):
                 _label = _fine_view_from_id(raw_id) or "影视库"
                 _ids = _parent_work_ids(s, _dead, raw_id) or []
@@ -8059,6 +8705,20 @@ def _get_item_image_impl(request: Request, item_id: str, image_type: str,
                 level=_lv,
             )
             return _cover_store(_cover_key, content, content_type, _tw)
+        _av_ser_ep_count = 0
+        if raw_id.startswith(AV_SER_PREFIX):
+            _vi_img, _ = _av_vser_resolve_entry(s, raw_id)
+            if _vi_img and _vi_img.get("work_ids"):
+                w = s.get(Work, _vi_img["work_ids"][0])
+                _av_ser_ep_count = len(_vi_img["work_ids"])
+            else:
+                w = None
+        elif raw_id.startswith(AV_SSEA_PREFIX):
+            _vi_img, _ = _av_vser_resolve_entry(s, raw_id)
+            w = s.get(Work, _vi_img["work_ids"][0]) if (_vi_img and _vi_img.get("work_ids")) else None
+        elif raw_id.startswith(AV_EP_PREFIX):
+            _wid_ae_img = _parse_uuid_hex(raw_id[len(AV_EP_PREFIX):])
+            w = s.get(Work, _wid_ae_img) if _wid_ae_img else None
         elif raw_id.startswith(EP_PREFIX):
             eid = _parse_uuid_hex(raw_id[len(EP_PREFIX) :])
             ep = s.get(Episode, eid) if eid else None
@@ -8084,10 +8744,11 @@ def _get_item_image_impl(request: Request, item_id: str, image_type: str,
             from ..services.classifier import is_av_visible
             if _req_space == "" and is_av_visible(w):
                 raise HTTPException(status_code=404, detail="image not found")
-            try:
-                enforce_work_space_access(w, session=s, request=request)
-            except HTTPException:
-                raise HTTPException(status_code=404, detail="image not found")
+            if not _av_tag_verified:
+                try:
+                    enforce_work_space_access(w, session=s, request=request)
+                except HTTPException:
+                    raise HTTPException(status_code=404, detail="image not found")
         if not w:
             avatar = _person_avatar_bytes(s, raw_id)
             if avatar:
@@ -8125,16 +8786,35 @@ def _get_item_image_impl(request: Request, item_id: str, image_type: str,
                                 media_type="image/jpeg",
                                 headers=_image_cache_headers())
             raise HTTPException(status_code=404, detail="image not found")
-        res = get_or_fetch_poster(s, w, img_type=image_type)
+        # C26 AV 容器画幅无损适配：带 aspect/ratio 参数或带 avl169/avl32/avp23 标签时
+        # 返回与容器严格一致的横/竖版适配图（异形图走高斯模糊居中合成，不切脸）
+        # v3.5.74 方案 A：虚拟剧集分集 avep_ 的 Primary/Thumb 默认按 avl169 适配（即使客户端省略 tag 也不截脸）
+        _is_av_w = (getattr(w, "classification_state", "") == "av" or getattr(w, "primary_category", "") == "AV")
+        _adapted_code = None
+        _img_low = image_type.lower()
+        if _is_av_w and (_img_low == "primary" or (_img_low == "thumb" and raw_id.startswith(AV_EP_PREFIX))):
+            from ..services.poster_cache import get_or_fetch_adapted_av_poster, parse_aspect_from_params
+            _adapted_code = parse_aspect_from_params(aspect=aspect, ratio=ratio, tag=tag)
+            if not _adapted_code and raw_id.startswith(AV_EP_PREFIX):
+                _adapted_code = "avl169"
+            if _adapted_code:
+                res = get_or_fetch_adapted_av_poster(s, w, aspect_code=_adapted_code)
+            else:
+                res = get_or_fetch_poster(s, w, img_type=image_type)
+        else:
+            res = get_or_fetch_poster(s, w, img_type=image_type)
         if not res:
             # 无海报作品生成标题兜底图，不再 404 弹响应错误
             _mono = _monogram_bytes(w.canonical_title or "未命名",
-                                    wide=image_type.lower() == "backdrop")
+                                    wide=(image_type.lower() == "backdrop" or _adapted_code in ("avl169", "avl32")))
             return Response(
                 content=_mono,
                 media_type="image/jpeg",
                 headers=_image_cache_headers())
     content, content_type = res
+    if _av_ser_ep_count >= 2 and image_type.lower() in ("primary", "thumb") and content_type.startswith("image/"):
+        content = _render_av_series_badge(content, _av_ser_ep_count)
+        content_type = "image/jpeg"
     if _tw and content_type.startswith("image/"):
         content = _resize_image_bytes(content, _tw)
         content_type = "image/jpeg"
@@ -8155,12 +8835,13 @@ def get_item_image(request: Request, item_id: str, image_type: str,
                    w: int = Query(default=0),
                    MaxWidth: int = Query(default=0),
                    MaxHeight: int = Query(default=0),
-                   Width: int = Query(default=0)):
-    """取图入口（v3.5.26）：MaxWidth/Width 缩放 + ETag/304。
-    此前忽略 MaxWidth 无 ETag，海报墙每次全量重下原图。"""
+                   Width: int = Query(default=0),
+                   aspect: str = Query(default=""),
+                   ratio: str = Query(default="")):
+    """取图入口（v3.5.26）：MaxWidth/Width 缩放 + ETag/304 + C26 AV 画幅适配。"""
     resp = _get_item_image_impl(
         request, item_id, image_type, index=index, raw=raw, level=level,
-        tag=tag, w=w, max_width=MaxWidth or Width)
+        tag=tag, w=w, max_width=MaxWidth or Width, aspect=aspect, ratio=ratio)
     # ETag：FileResponse 用文件指纹，Response 用内容哈希
     etag = ""
     try:
@@ -8273,7 +8954,13 @@ def delete_item_image(item_id: str, image_type: str, level: str = Query(default=
 # ---------------- 7. 收藏 / 已观看 / 播放进度实时回调 ----------------
 
 def _resolve_work_id_from_item(session, item_id: str) -> Optional[uuid.UUID]:
-    """将 Movie / Series / Season(s_) / Episode(ep_) 的 Emby ItemId 统一解析为所属 Work UUID。"""
+    """将 Movie / Series / Season(s_) / Episode(ep_) / 虚拟AV剧集(avser_/avssea_/avep_) 统一解析为所属 Work UUID。"""
+    if item_id.startswith((AV_SER_PREFIX, AV_SSEA_PREFIX)):
+        _vi, _ = _av_vser_resolve_entry(session, item_id)
+        return _vi["work_ids"][0] if (_vi and _vi.get("work_ids")) else None
+    if item_id.startswith(AV_EP_PREFIX):
+        wid = _parse_uuid_hex(item_id[len(AV_EP_PREFIX):])
+        return wid if (wid and session.get(Work, wid)) else None
     if item_id.startswith(EP_PREFIX):
         eid = _parse_uuid_hex(item_id[len(EP_PREFIX) :])
         ep = session.get(Episode, eid) if eid else None
@@ -8519,6 +9206,8 @@ def _set_played_overlay(item_id: str, played: bool) -> Dict[str, Any]:
     """普通用户已看标记走 overlay，绝不写共享 works/episodes。
     v3.5.26 重复已看/未看幂等：无状态迁移不写 WatchEvent、
     不重复 rewatch_count+1。"""
+    if item_id.startswith(AV_EP_PREFIX):
+        item_id = item_id[len(AV_EP_PREFIX):]
     now = utcnow()
     _changed = False
     with Session() as s:
@@ -8615,11 +9304,34 @@ def _mark_manual_lock(obj, played: bool, now: datetime) -> None:
 
 
 def _set_played(item_id: str, played: bool) -> Dict[str, Any]:
+    if item_id.startswith(AV_EP_PREFIX):
+        item_id = item_id[len(AV_EP_PREFIX):]
     if not _users.is_admin():
         return _set_played_overlay(item_id, played)
     now = utcnow()
     with Session() as s:
         _assert_mode_allows_item(s, item_id)
+        if item_id.startswith((AV_SER_PREFIX, AV_SSEA_PREFIX)):
+            _vi, _ = _av_vser_resolve_entry(s, item_id)
+            if not _vi or not _vi.get("works"):
+                raise HTTPException(status_code=404, detail="series not found")
+            for mw in _vi["works"]:
+                if bool(mw.is_played) != played:
+                    _mark_manual_lock(mw, played, now)
+                    s.add(WatchEvent(work_id=mw.work_id, kind="played" if played else "unplayed"))
+            s.commit()
+            for mw in _vi["works"]:
+                patch_work_snapshot(mw.work_id, {"is_played": bool(mw.is_played), "last_played_at": mw.last_played_at})
+            invalidate_light_caches(_vi["works"][0].work_id, {}, watch_queue=True, history=True)
+            return {
+                "PlaybackPositionTicks": 0,
+                "PlayCount": len(_vi["works"]) if played else 0,
+                "IsFavorite": any(bool(m.is_favorite) for m in _vi["works"]),
+                "Played": played,
+                "PlayedPercentage": 100.0 if played else 0.0,
+                "LastPlayedDate": _fmt_emby_dt(now) if played else None,
+                "Key": item_id,
+            }
         if item_id.startswith(EP_PREFIX):
             eid = _parse_uuid_hex(item_id[len(EP_PREFIX) :])
             ep = s.get(Episode, eid) if eid else None
@@ -9058,6 +9770,8 @@ async def session_playing(request: Request):
     _event = _session_event_from_path(request.url.path)
     def _playing_sync():
         item_id = str(body.get("ItemId") or body.get("itemId") or "").strip()
+        if item_id.startswith(AV_EP_PREFIX):
+            item_id = item_id[len(AV_EP_PREFIX):]
         try:
             pos = int(float(body.get("PositionTicks") or 0))
         except Exception:
@@ -9232,6 +9946,16 @@ async def session_capabilities(request: Request):
 
 
 def _resolve_work_and_ep(session, item_id: str):
+    if item_id.startswith(AV_EP_PREFIX):
+        wid = _parse_uuid_hex(item_id[len(AV_EP_PREFIX):])
+        return (session.get(Work, wid), None) if wid else (None, None)
+    if item_id.startswith((AV_SER_PREFIX, AV_SSEA_PREFIX)):
+        _vi, _ = _av_vser_resolve_entry(session, item_id)
+        if _vi and _vi.get("works"):
+            # 选首部未看集作为系列直播代表
+            pick = next((m for m in _vi["works"] if not m.is_played), _vi["works"][0])
+            return pick, None
+        return None, None
     if item_id.startswith(EP_PREFIX):
         eid = _parse_uuid_hex(item_id[len(EP_PREFIX) :])
         ep = session.get(Episode, eid) if eid else None
@@ -9504,7 +10228,7 @@ async def _proxy_upstream(
         url = upstream_url
         if "{host}" in url:
             req_host = (request.headers.get("host") or request.url.hostname or "").split(":", 1)[0].strip()
-            url = url.replace("{host}", req_host or "192.168.1.10")
+            url = url.replace("{host}", req_host or "192.168.1.100")
         # P1-1 请求侧复检：登记后存量/候选拼接进来的地址也一样拒
         # 云元数据/链路本地/内嵌账号密码，跳过该候选切下一条。
         from ..services.outbound import validate_stream_upstream_url
@@ -9717,7 +10441,7 @@ async def video_stream(request: Request, item_id: str, ext: str = "mkv",
         if not target_url:
             raise HTTPException(status_code=404, detail="stream url unavailable")
         if "{host}" in target_url:
-            target_url = target_url.replace("{host}", req_host or "192.168.1.10")
+            target_url = target_url.replace("{host}", req_host or "192.168.1.100")
         # 本地归档源服务端地址（host.docker.internal/localhost）播放器不可达：
         # 302 时换成播放器实际连接的主机（局域网/Tailscale IP），端口保留上游端口。
         _parts = urllib.parse.urlparse(target_url)
