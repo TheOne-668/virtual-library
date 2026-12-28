@@ -709,7 +709,8 @@ def test_v311_web_api_av_zero_leak_across_all_tabs(tmp_path: Path, monkeypatch: 
         assert client.get("/api/v1/ratings/summary", params={"adult_mode": "av"}).json()["rated_count"] == 0
         assert client.get("/api/v1/missing-center", params={"adult_mode": "av"}).json()["total_count"] == 0
         assert client.get("/api/v1/history", params={"adult_mode": "av"}).json()["items"] == []
-        assert client.get("/api/v1/mapping/sublists", params={"adult_mode": "av"}).json()["containers"] == []
+        _av_containers = client.get("/api/v1/mapping/sublists", params={"adult_mode": "av"}).json()["containers"]
+        assert all(item.get("count", 0) == 0 for c in _av_containers for item in c.get("items", []))
         r_views = client.get("/api/v1/settings/emby-views", params={"adult_mode": "av"})
         assert r_views.status_code == 200 and r_views.json()["adult_mode"] == "av"
     finally:

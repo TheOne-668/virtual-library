@@ -502,7 +502,7 @@ def test_v32_avdb_client_relogin_and_two_axis_enrichment(monkeypatch, tmp_path: 
     top_names = [c["name"] for c in av_dash["top_categories"]]
     assert top_names == ["日系 AV", "国产成人", "主播直播", "欧美成人", "里番动漫", "特色专区"]
     jp_subs = [ch["name"] for ch in av_dash["top_categories"][0]["children"]]
-    assert {"中文字幕", "有码", "无码破解", "日系素人", "FC2"}.issubset(set(jp_subs))
+    assert {"中文字幕", "日本有码", "无码破解", "日系素人", "FC2"}.issubset(set(jp_subs))
     streamer_subs = [ch["name"] for ch in av_dash["top_categories"][2]["children"]]
     assert streamer_subs == ["中文主播", "韩国 BJ", "欧美主播"]
 
