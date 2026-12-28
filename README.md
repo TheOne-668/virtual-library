@@ -2,6 +2,51 @@
 
 > **当前版本**：`v3.5.77` ｜ **架构基线**：见 [ARCHITECTURE.md](./ARCHITECTURE.md)（含六大冻结红线与核心业务契约 `C1 ~ C29`）
 
+## 简介：Vidora × Virtual Library
+
+打造属于自己的个人影视中心。
+
+**Virtual Library：你的影视资产账本——只记录资产，不搬运文件。文件属于服务器，资产属于你。**
+
+项目特色：
+
+- **存算分离**：不存储媒体文件，不额外占用媒体容量。
+- **多库聚合**：统一管理多个 Emby 服务器的影视资源。
+- **智能归类**：自动整理分类，让影视收藏更加有序。
+- **资产独立**：收藏与资源记录独立保存，不依赖单一 Emby。
+- **多版本管理**：同一作品的不同画质、版本和来源统一呈现。
+- **历史留存**：资源变化可追溯，保留长期资产记录。
+- **三空间独立**：`/regular` 常规、`/midnight` 午夜、`/AV` 独立空间，硬隔离，旧 `/full` 全库入口已取消。
+
+产品架构：
+
+- **Vidora**：负责个人影视体验。
+- **Virtual Library**：负责影视资源管理。
+- **Emby / MoviePilot / TTD**：负责资源接入与获取。
+
+核心理念：**文件归 Emby 管，资产归 Virtual Library 管，体验归 Vidora 管。**
+
+让影视收藏不再只是收藏，而是可以长期积累的个人数字资产。
+
+开源：GPL-3.0，全功能免费，不需要激活码，欢迎 Issue / Pull Request。安装/更新与说明书见本仓库。
+
+## MP+TTD 联动介绍
+
+MpTtdLink 是 MoviePilot 与 TgtoDrive（TTD）的联动插件：MP 负责订阅与搜索，TTD 负责 115 网盘转存与整理，插件把两边打通，实现订阅、转存、整理入库、洗版、通知全链路联动。配置只在 MP 侧填，TTD 侧只读同步显示。选片按片源、动态范围、分辨率、高码等维度择优，严格更好才洗版；积分只花在真正缺集时。
+
+配套插件：订阅助手 SubscribeAssistantPlus、Emby精准刷新增强 EmbyRefreshPlus。
+
+## 各项目仓库（分开）
+
+- Virtual Library：https://github.com/TheOne-668/virtual-library
+- MpTtdLink：https://github.com/TheOne-668/MpTtdLink
+- 插件聚合仓（MoviePilot 插件市场添加此源安装更新）：https://github.com/TheOne-668/MoviePilot-Plugins
+- Emby精准刷新增强：https://github.com/TheOne-668/MP-EmbyRefreshPlus
+
+---
+
+## 技术说明（长版）
+
 **Virtual Library（VL）** 是一套面向多 Emby 媒体源的**个人虚拟影院与永久资产总账本**：
 - **零实体视频文件搬运**：以永久 `work_id`（UUID）记录全部作品元数据、个人评分/短评、观看历史、追看队列、收藏、智能/自定义片单与离线高清海报；换盘、换服或外服失效时个人数据零丢失。
 - **标准 Emby Server 协议伪装**：原生供 **Vidora** 等 Emby 客户端挂载播放，自动聚合多供源线路并智能选线，零侵入客户端代码。
