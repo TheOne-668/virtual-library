@@ -1,0 +1,27 @@
+# 影子双跑验证编排（独立端口 18098，绝不触碰生产 18097）
+name: virtual-library-rs-shadow
+services:
+  vl-rs:
+    image: virtual-library-rs:3.5.90
+    container_name: vl-rs-shadow
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+      VL_API_TOKEN: ${VL_API_TOKEN}
+      VL_EMBY_USERNAME: ${VL_EMBY_USERNAME:-TheOne}
+      VL_EMBY_SERVER_NAME: ${VL_EMBY_SERVER_NAME:-Virtual Library}
+      VL_POSTER_DIR: /data/posters
+      VL_BACKUP_DIR: /data/backups
+      VL_SECRET_DIR: /data/secrets
+    volumes:
+      - /volume2/docker/virtual-library/cache/posters:/data/posters:ro
+      - /volume2/docker/virtual-library/secrets:/data/secrets:ro
+    ports:
+      - "18098:8000"
+    networks:
+      - vl_default
+
+networks:
+  vl_default:
+    external: true
+    name: virtual-library_default

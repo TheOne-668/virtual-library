@@ -1,0 +1,11 @@
+[package]
+name = "vl-domain"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+moka.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+vl-core.workspace = true

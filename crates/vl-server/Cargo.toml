@@ -1,0 +1,20 @@
+[package]
+name = "vl-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axum.workspace = true
+http.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+vl-api-emby.workspace = true
+vl-api-web.workspace = true
+vl-core.workspace = true
+vl-db.workspace = true
+vl-domain.workspace = true
+vl-jobs.workspace = true

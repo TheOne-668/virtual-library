@@ -1,0 +1,13 @@
+[package]
+name = "vl-connectors"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+dashmap.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+vl-core.workspace = true

@@ -1,0 +1,36 @@
+# Rust build artifacts
+target/
+**/*.rs.bk
+
+# Frontend dependencies
+frontend/node_modules/
+frontend/.vite/
+frontend/dist/
+
+# Environment & secrets
+.env
+.env.*
+*.key
+*.pem
+secrets/
+data/
+posters/
+backups/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Logs & temp
+*.log
+*.tmp
+*.bak*

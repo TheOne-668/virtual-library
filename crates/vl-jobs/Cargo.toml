@@ -1,0 +1,18 @@
+[package]
+name = "vl-jobs"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+vl-connectors.workspace = true
+vl-core.workspace = true
+vl-db.workspace = true
+vl-domain.workspace = true

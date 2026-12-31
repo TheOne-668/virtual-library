@@ -1,0 +1,23 @@
+[package]
+name = "vl-api-web"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+axum.workspace = true
+chrono.workspace = true
+dashmap.workspace = true
+futures-util.workspace = true
+http.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+reqwest.workspace = true
+vl-connectors.workspace = true
+vl-core.workspace = true
+vl-db.workspace = true
+vl-domain.workspace = true
+sqlx.workspace = true
