@@ -10,7 +10,7 @@ Virtual Library 是一个专为自建 NAS 与多片源玩家打造的**虚拟 Em
 
 ### 1. Rust 全栈重构，极致轻量与稳定
 - 后端由 Python 完整重构为 **Rust**（`Axum` + `Tokio` + `SQLx` + `PostgreSQL 18`），生产镜像仅 **~185 MB**，内存占用极低，高并发下响应丝滑。
-- 严格保留并兼容 **Emby 协议 (`4.9.1.0`)**，目前已实测适配 **Vidora**、**SenPlayer**（Infuse、VidHub 等其他 Emby 客户端暂未测试；后续也将深度联动自研 **VeLa 播放器**）。
+- 严格保留并兼容 **Emby 协议 (`4.9.1.0`)**，目前已实测适配 **Vidora**（**现阶段推荐，体验更好**）、**SenPlayer**（Infuse、VidHub 等其他 Emby 客户端暂未测试；后续也将深度联动自研 **VeLa 播放器**）。
 - 前端采用 **Vue 3 + TypeScript + Vite** 构建，支持暗色沉浸式海报墙、动态 Hero 推荐与全局快捷键（`Esc` 秒回常规空间）。
 
 ### 2. 三空间硬隔离（全站与协议级联动）
@@ -49,7 +49,7 @@ Virtual Library 是一个专为自建 NAS 与多片源玩家打造的**虚拟 Em
 
 | 玩法 | 操作方式 |
 | :--- | :--- |
-| **把 VL 当成统一 Emby 服挂进播放器** | 在已适配的 **Vidora / SenPlayer**（其他客户端暂未测试）添加地址：`http://<你的NAS-IP>:18097/regular/emby`（常规）、`/midnight/emby`（午夜）、`/AV/emby`（AV） |
+| **把 VL 当成统一 Emby 服挂进播放器** | 在已适配的 **Vidora（现阶段推荐）** / **SenPlayer**（其他客户端暂未测试）添加地址：`http://<你的NAS-IP>:18097/regular/emby`（常规）、`/midnight/emby`（午夜）、`/AV/emby`（AV） |
 | **给孩子看动画/科普** | 点击 Web 左下角 **`儿童模式`** → 选年龄档（`0-6` / `7-12` / `13+`）进入；想锁定退出/升龄，在「设置与维护 → 多用户与权限」设置 4~6 位家长 PIN 即可 |
 | **导入高分儿童经典（不虚增已拥有数）** | 运行内置脚本 `scripts/seed_kids_classics.py --dry-run` 预演，确认后 `--apply` 通过 TMDB 实时核验导入 66 部全年龄经典并自动绑定「儿童殿堂精选」 |
 | **用 AI 帮我挑今晚看什么** | 点击侧栏 **`AI 影视助手`**，直接说「帮我找几部 90 分钟内的治愈动画」或「整理一个适合周末刷的高分悬疑片单」 |
