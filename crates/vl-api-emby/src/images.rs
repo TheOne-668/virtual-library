@@ -189,7 +189,7 @@ pub async fn get_item_image(
                 return Ok(serve_image_maybe_resized(bytes, ct, width_hint, &headers).await);
             }
         } else if let Some((bytes, ct)) =
-            read_work_in_dir(&dir, wid, &kind, None, width_hint).await
+            read_work_in_dir(&dir, wid, &kind, None, width_hint, false).await
         {
             return Ok(serve_image_maybe_resized(bytes, ct, width_hint, &headers).await);
         }
@@ -197,7 +197,7 @@ pub async fn get_item_image(
         // 3b. AV 请求适配画幅且盘上已有原图（或同目录 backdrop/其他变体）：原生高斯模糊无损合成并落盘
         if matches!(scope, SpaceScope::Av) {
             if let Some(code) = eff_code {
-                if let Some((raw, _)) = read_work_in_dir(&dir, wid, "primary", None, None).await {
+                if let Some((raw, _)) = read_work_in_dir(&dir, wid, "primary", None, None, true).await {
                     let code_s = code.to_string();
                     if let Ok(Some(adapted)) =
                         tokio::task::spawn_blocking(move || adapt_av_aspect(&raw, &code_s)).await
@@ -220,10 +220,24 @@ pub async fn get_item_image(
         };
 
         // 3d. 仅 Regular / Midnight 兼容读取历史扁平缓存 `/data/posters/{wid|hex}_*`（11,940 张存量）
+        //     优先匹配严格同类型（避免 regular/_backdrop 抢先遮蔽扁平库真实竖版 _primary）
         //     AV 空间严禁读取扁平目录！
         if !matches!(scope, SpaceScope::Av) {
             if let Some((bytes, ct)) =
-                read_work_in_dir(poster_root, wid, &kind, None, width_hint).await
+                read_work_in_dir(poster_root, wid, &kind, None, width_hint, false).await
+            {
+                return Ok(serve_image_maybe_resized(bytes, ct, width_hint, &headers).await);
+            }
+        }
+        // 3d-fallback. 两处均无严格同类型时，才允许回退跨类型图（如仅有 _backdrop 的旧条目）
+        if let Some((bytes, ct)) =
+            read_work_in_dir(&dir, wid, &kind, None, width_hint, true).await
+        {
+            return Ok(serve_image_maybe_resized(bytes, ct, width_hint, &headers).await);
+        }
+        if !matches!(scope, SpaceScope::Av) {
+            if let Some((bytes, ct)) =
+                read_work_in_dir(poster_root, wid, &kind, None, width_hint, true).await
             {
                 return Ok(serve_image_maybe_resized(bytes, ct, width_hint, &headers).await);
             }
@@ -357,7 +371,7 @@ pub async fn get_item_image(
         if let Some(entry) = by_hash.get(shash) {
             for w in &entry.works {
                 if let Some((b, ct)) =
-                    read_work_in_dir(&dir, w.work_id, &kind, adapted_code, width_hint).await
+                    read_work_in_dir(&dir, w.work_id, &kind, adapted_code, width_hint, true).await
                 {
                     return Ok(serve_image_maybe_resized(b, ct, width_hint, &headers).await);
                 }
@@ -559,6 +573,7 @@ async fn read_work_in_dir(
     kind: &str,
     adapted_code: Option<&str>,
     width_hint: Option<u32>,
+    allow_fallback: bool,
 ) -> Option<(Vec<u8>, &'static str)> {
     let wid_s = wid.to_string();
     let hex_s = wid.simple().to_string();
@@ -600,24 +615,26 @@ async fn read_work_in_dir(
         candidates.push(dir.join(format!("{wid_s}.{ext}")));
         candidates.push(dir.join(format!("{hex_s}.{ext}")));
     }
-    if kind != "primary" {
-        if let Some(w) = width_hint {
-            candidates.push(dir.join(format!("{wid_s}_primary_w{w}.jpg")));
-            candidates.push(dir.join(format!("{hex_s}_primary_w{w}.jpg")));
-        }
-        for ext in ["jpg", "webp", "png"] {
-            candidates.push(dir.join(format!("{wid_s}_primary.{ext}")));
-            candidates.push(dir.join(format!("{hex_s}_primary.{ext}")));
-        }
-    } else if adapted_code.is_none() {
-        // primary 缺失时复用同作品已落盘的 backdrop / 适配变体（如历史仅存了 _backdrop.jpg 或 _primary_avl169.jpg）
-        for ext in ["jpg", "webp", "png"] {
-            candidates.push(dir.join(format!("{wid_s}_backdrop.{ext}")));
-            candidates.push(dir.join(format!("{hex_s}_backdrop.{ext}")));
-        }
-        for code in ["avl169", "avl32", "avp23"] {
-            candidates.push(dir.join(format!("{wid_s}_primary_{code}.jpg")));
-            candidates.push(dir.join(format!("{hex_s}_primary_{code}.jpg")));
+    if allow_fallback {
+        if kind != "primary" {
+            if let Some(w) = width_hint {
+                candidates.push(dir.join(format!("{wid_s}_primary_w{w}.jpg")));
+                candidates.push(dir.join(format!("{hex_s}_primary_w{w}.jpg")));
+            }
+            for ext in ["jpg", "webp", "png"] {
+                candidates.push(dir.join(format!("{wid_s}_primary.{ext}")));
+                candidates.push(dir.join(format!("{hex_s}_primary.{ext}")));
+            }
+        } else if adapted_code.is_none() {
+            // primary 缺失时复用同作品已落盘的 backdrop / 适配变体（如历史仅存了 _backdrop.jpg 或 _primary_avl169.jpg）
+            for ext in ["jpg", "webp", "png"] {
+                candidates.push(dir.join(format!("{wid_s}_backdrop.{ext}")));
+                candidates.push(dir.join(format!("{hex_s}_backdrop.{ext}")));
+            }
+            for code in ["avl169", "avl32", "avp23"] {
+                candidates.push(dir.join(format!("{wid_s}_primary_{code}.jpg")));
+                candidates.push(dir.join(format!("{hex_s}_primary_{code}.jpg")));
+            }
         }
     }
 
@@ -641,11 +658,19 @@ async fn read_work_poster_verified(
     width_hint: Option<u32>,
 ) -> Option<(Vec<u8>, &'static str)> {
     let dir = scope.poster_dir(poster_root);
-    if let Some(hit) = read_work_in_dir(&dir, wid, kind, adapted_code, width_hint).await {
+    if let Some(hit) = read_work_in_dir(&dir, wid, kind, adapted_code, width_hint, false).await {
         return Some(hit);
     }
     if !matches!(scope, SpaceScope::Av) {
-        if let Some(hit) = read_work_in_dir(poster_root, wid, kind, None, width_hint).await {
+        if let Some(hit) = read_work_in_dir(poster_root, wid, kind, None, width_hint, false).await {
+            return Some(hit);
+        }
+    }
+    if let Some(hit) = read_work_in_dir(&dir, wid, kind, adapted_code, width_hint, true).await {
+        return Some(hit);
+    }
+    if !matches!(scope, SpaceScope::Av) {
+        if let Some(hit) = read_work_in_dir(poster_root, wid, kind, None, width_hint, true).await {
             return Some(hit);
         }
     }

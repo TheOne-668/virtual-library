@@ -50,10 +50,15 @@ export function resolveAvContainerLayout(
 }
 
 export function thumbUrl(url: string | null | undefined, width = 360): string {
-  const u = String(url || '')
+  let u = String(url || '')
   if (!u || !u.includes('/Images/')) return u
-  if (/[?&]w=\d+/.test(u)) return u
-  return `${u}${u.includes('?') ? '&' : '?'}w=${width}`
+  if (!/[?&]w=\d+/.test(u)) {
+    u = `${u}${u.includes('?') ? '&' : '?'}w=${width}`
+  }
+  if (!/[?&]v=/.test(u) && u.includes('/Images/Primary')) {
+    u = `${u}${u.includes('?') ? '&' : '?'}v=p2`
+  }
+  return u
 }
 
 export function posterUrlWithAspect(
