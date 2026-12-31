@@ -1,0 +1,130 @@
+name: Publish Docker Image to GHCR
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '可选版本号标签（如 3.6.2，留空则仅推 latest）'
+        required: false
+        default: ''
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build-push-by-digest:
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            arch_slug: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch_slug: arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Lowercase image name
+        id: repo
+        run: echo "image=${IMAGE_NAME,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push (${{ matrix.platform }}) by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ steps.repo.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.arch_slug }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch_slug }}
+
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch_slug }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-manifest:
+    needs: build-push-by-digest
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Lowercase image name & compute tags
+        id: meta
+        run: |
+          IMAGE="${IMAGE_NAME,,}"
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+          RAW_TAG=""
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            RAW_TAG="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            RAW_TAG="${{ inputs.tag }}"
+            RAW_TAG="${RAW_TAG#v}"
+          fi
+          TAGS=("-t" "${REGISTRY}/${IMAGE}:latest")
+          if [[ -n "${RAW_TAG}" ]]; then
+            TAGS+=("-t" "${REGISTRY}/${IMAGE}:${RAW_TAG}" "-t" "${REGISTRY}/${IMAGE}:v${RAW_TAG}")
+            MAJOR_MINOR="$(echo "${RAW_TAG}" | awk -F. '{if(NF>=2) print $1"."$2}')"
+            if [[ -n "${MAJOR_MINOR}" ]]; then
+              TAGS+=("-t" "${REGISTRY}/${IMAGE}:${MAJOR_MINOR}")
+            fi
+          fi
+          echo "tags=${TAGS[*]}" >> "$GITHUB_OUTPUT"
+          echo "Will publish tags: ${TAGS[*]}"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Create multi-arch manifest list & push tags
+        working-directory: /tmp/digests
+        run: |
+          IMAGE="${{ steps.meta.outputs.image }}"
+          SOURCES=$(printf "${REGISTRY}/${IMAGE}@sha256:%s " *)
+          echo "Merging sources: ${SOURCES}"
+          docker buildx imagetools create ${{ steps.meta.outputs.tags }} ${SOURCES}
+          docker buildx imagetools inspect "${REGISTRY}/${IMAGE}:latest"
