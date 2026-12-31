@@ -2651,7 +2651,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vl-api-emby"
-version = "3.6.2"
+version = "3.6.3"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2677,7 +2677,7 @@ dependencies = [
 
 [[package]]
 name = "vl-api-web"
-version = "3.6.2"
+version = "3.6.3"
 dependencies = [
  "axum",
  "chrono",
@@ -2700,7 +2700,7 @@ dependencies = [
 
 [[package]]
 name = "vl-connectors"
-version = "3.6.2"
+version = "3.6.3"
 dependencies = [
  "chrono",
  "dashmap",
@@ -2713,7 +2713,7 @@ dependencies = [
 
 [[package]]
 name = "vl-core"
-version = "3.6.2"
+version = "3.6.3"
 dependencies = [
  "ab_glyph",
  "axum",
@@ -2737,7 +2737,7 @@ dependencies = [
 
 [[package]]
 name = "vl-db"
-version = "3.6.2"
+version = "3.6.3"
 dependencies = [
  "chrono",
  "hex",
@@ -2752,7 +2752,7 @@ dependencies = [
 
 [[package]]
 name = "vl-domain"
-version = "3.6.2"
+version = "3.6.3"
 dependencies = [
  "moka",
  "regex",
@@ -2763,7 +2763,7 @@ dependencies = [
 
 [[package]]
 name = "vl-jobs"
-version = "3.6.2"
+version = "3.6.3"
 dependencies = [
  "chrono",
  "reqwest",
@@ -2781,7 +2781,7 @@ dependencies = [
 
 [[package]]
 name = "vl-server"
-version = "3.6.2"
+version = "3.6.3"
 dependencies = [
  "axum",
  "http",

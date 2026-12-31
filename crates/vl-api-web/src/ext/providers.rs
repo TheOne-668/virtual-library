@@ -24,8 +24,7 @@ use vl_core::{AppConfig, VlError, VlResult};
 use vl_db::repo::app_state::{get_state, set_state};
 
 use crate::ext::common::{
-    hex_decode, hex_encode, hmac_sha256, now_unix_secs, parse_uuid, random_token_hex,
-    require_admin, sha256_hex,
+    hex_decode, hex_encode, hmac_sha256, now_unix_secs, parse_uuid, require_admin, sha256_hex,
 };
 use crate::WebState;
 
@@ -303,59 +302,25 @@ struct LineHourlyRow {
 // 密钥加密与凭据解析（密钥与密文分离，绝不日志打印或回显明文）
 // ---------------------------------------------------------------------------
 
-fn load_or_create_secret_key(secret_dir: &Path) -> VlResult<Vec<u8>> {
+fn load_existing_secret_key_bytes(secret_dir: &Path) -> Option<Vec<u8>> {
     if let Ok(env_key) = std::env::var("VL_PROVIDER_SECRET_KEY") {
         let trimmed = env_key.trim();
         if !trimmed.is_empty() {
-            return Ok(trimmed.as_bytes().to_vec());
+            return Some(trimmed.as_bytes().to_vec());
         }
-    }
-    let _ = std::fs::create_dir_all(secret_dir);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(secret_dir, std::fs::Permissions::from_mode(0o700));
     }
     let key_path = secret_dir.join("provider-password.key");
-    if let Ok(raw) = std::fs::read(&key_path) {
-        let trimmed = raw
-            .iter()
-            .copied()
-            .skip_while(|b| b.is_ascii_whitespace())
-            .collect::<Vec<u8>>();
-        if !trimmed.is_empty() {
-            return Ok(trimmed);
-        }
+    let raw = std::fs::read(&key_path).ok()?;
+    let trimmed = raw
+        .iter()
+        .copied()
+        .skip_while(|b| b.is_ascii_whitespace())
+        .collect::<Vec<u8>>();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
     }
-    let new_key = random_token_hex(true);
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&key_path)
-        {
-            Ok(mut f) => {
-                let _ = f.write_all(new_key.as_bytes());
-                return Ok(new_key.into_bytes());
-            }
-            Err(_) => {
-                if let Ok(raw) = std::fs::read(&key_path) {
-                    if !raw.is_empty() {
-                        return Ok(raw);
-                    }
-                }
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = std::fs::write(&key_path, new_key.as_bytes());
-    }
-    Ok(new_key.into_bytes())
 }
 
 fn encrypt_secret_value(secret_dir: &Path, plaintext: &str) -> VlResult<String> {
@@ -380,7 +345,7 @@ fn decrypt_secret_value(secret_dir: &Path, ciphertext: &str) -> Option<String> {
     if nonce.len() != 16 {
         return None;
     }
-    let master = load_or_create_secret_key(secret_dir).ok()?;
+    let master = load_existing_secret_key_bytes(secret_dir)?;
     let enc_key = hmac_sha256(&master, b"vl-rs-provider-enc-v1");
     let mac_key = hmac_sha256(&master, b"vl-rs-provider-mac-v1");
     let mut mac_in = Vec::with_capacity(6 + 16 + ct.len());
@@ -942,6 +907,15 @@ async fn list_provider_sources(pool: &PgPool, cfg: &AppConfig) -> VlResult<Vec<V
         circuit_map.insert(sid, (st, until));
     }
 
+    // 读取运行时覆盖中的 emby_new_apikey（兼容页面重填/旧库迁移密文检测）
+    let rt_emby_key_state = match get_state(pool, "runtime_config").await.ok().flatten() {
+        Some(v) => match v.get("emby_new_apikey").and_then(Value::as_str) {
+            Some(raw) => vl_core::vault::inspect_secret_status(Some(&cfg.secret_dir), raw),
+            None => vl_core::vault::SecretDecodeState::Empty,
+        },
+        None => vl_core::vault::SecretDecodeState::Empty,
+    };
+
     let now = Utc::now();
     let mut out = Vec::with_capacity(rows.len());
     for (i, r) in rows.iter().enumerate() {
@@ -972,6 +946,13 @@ async fn list_provider_sources(pool: &PgPool, cfg: &AppConfig) -> VlResult<Vec<V
         } else {
             r.base_url.trim().trim_end_matches('/').to_string()
         };
+        let is_primary_emby = r.secret_ref.trim() == "env:EMBY_NEW_APIKEY"
+            || r.name == SOURCE_NAME_PRIMARY
+            || (r.kind == "emby"
+                && !cfg.emby_new_host.is_empty()
+                && eff_base
+                    .trim_end_matches('/')
+                    .eq_ignore_ascii_case(cfg.emby_new_host.trim_end_matches('/')));
         let tok_present = resolve_provider_token(
             cfg,
             &r.name,
@@ -983,7 +964,9 @@ async fn list_provider_sources(pool: &PgPool, cfg: &AppConfig) -> VlResult<Vec<V
             &r.secret_ref,
             &r.config_json,
         )
-        .is_some();
+        .is_some()
+            || (is_primary_emby
+                && matches!(rt_emby_key_state, vl_core::vault::SecretDecodeState::Ok(_)));
         let public_url = r
             .config_json
             .get("public_url")
@@ -1071,6 +1054,40 @@ async fn list_provider_sources(pool: &PgPool, cfg: &AppConfig) -> VlResult<Vec<V
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
+        let raw_tok_enc = r
+            .config_json
+            .get("access_token_enc")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let raw_pw_enc = r
+            .config_json
+            .get("password_enc")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let tok_decrypt_failed = !tok_present
+            && ((!raw_tok_enc.is_empty()
+                && decrypt_secret_value(&cfg.secret_dir, raw_tok_enc).is_none())
+                || (is_primary_emby
+                    && matches!(
+                        rt_emby_key_state,
+                        vl_core::vault::SecretDecodeState::DecryptFailed
+                    )));
+        let pw_decrypt_failed = !raw_pw_enc.is_empty()
+            && decrypt_secret_value(&cfg.secret_dir, raw_pw_enc).is_none();
+        let secret_decrypt_failed = tok_decrypt_failed || pw_decrypt_failed;
+        let secret_error = if secret_decrypt_failed {
+            Some("密钥丢失，需要重新填写 Emby API Key".to_string())
+        } else {
+            None
+        };
+        let eff_last_error = if secret_decrypt_failed && r.last_error.trim().is_empty() {
+            "密钥丢失，需要重新填写 Emby API Key".to_string()
+        } else {
+            r.last_error.clone()
+        };
+
         out.push(json!({
             "source_id": sid_str,
             "name": display_source_name(&r.name, &r.config_json),
@@ -1085,6 +1102,8 @@ async fn list_provider_sources(pool: &PgPool, cfg: &AppConfig) -> VlResult<Vec<V
             "effective_public_url": effective_public_url,
             "needs_public_url": needs_public_url,
             "configured": !eff_base.is_empty() && tok_present,
+            "secret_decrypt_failed": secret_decrypt_failed,
+            "secret_error": secret_error,
             "enabled": r.enabled,
             "provider_enabled": provider_enabled,
             "provider_priority": priority,
@@ -1101,7 +1120,7 @@ async fn list_provider_sources(pool: &PgPool, cfg: &AppConfig) -> VlResult<Vec<V
             "category_scope": scope,
             "manual_locked": manual_locked,
             "last_latency_ms": r.config_json.get("last_latency_ms").cloned().unwrap_or(Value::Null),
-            "last_error": r.last_error,
+            "last_error": eff_last_error,
             "username": r.config_json.get("username").and_then(Value::as_str).unwrap_or(""),
             "has_saved_password": has_saved_password,
             "remote_server_name": r.config_json.get("remote_server_name").and_then(Value::as_str).unwrap_or(""),

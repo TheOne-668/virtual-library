@@ -1,3 +1,5 @@
+use axum::extract::{ConnectInfo, Extension};
+use std::net::SocketAddr;
 use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
@@ -281,9 +283,10 @@ struct MissingWorkRow {
 async fn list_smart_playlists(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(q): Query<SpaceQuery>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let scope = parse_space(q.space.as_deref(), q.adult_mode.as_deref());
     enforce_space(&user, scope)?;
 
@@ -419,9 +422,10 @@ async fn load_all_smart_playlists(st: &WebState) -> VlResult<Vec<Value>> {
 async fn create_smart_playlist(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<SmartPlaylistBody>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let name = body.name.trim();
     if name.is_empty() || name.chars().count() > 100 {
         return Err(VlError::BadRequest("片单名称长度须在 1~100 字之间".into()));
@@ -462,10 +466,11 @@ async fn create_smart_playlist(
 async fn update_smart_playlist(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(sp_id): Path<String>,
     Json(body): Json<SmartPlaylistBody>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let name = body.name.trim();
     if name.is_empty() || name.chars().count() > 100 {
         return Err(VlError::BadRequest("片单名称长度须在 1~100 字之间".into()));
@@ -503,9 +508,10 @@ async fn update_smart_playlist(
 async fn delete_smart_playlist(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(sp_id): Path<String>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let items: Vec<Value> = load_all_smart_playlists(&st)
         .await?
         .into_iter()
@@ -519,9 +525,10 @@ async fn delete_smart_playlist(
 async fn reorder_smart_playlists(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<ReorderBody>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let items = load_all_smart_playlists(&st).await?;
     let mut by_id: std::collections::HashMap<String, Value> = items
         .iter()
@@ -1274,9 +1281,10 @@ fn builtin_smart_playlist_templates() -> Vec<(&'static str, &'static str, &'stat
 async fn list_smart_playlist_templates(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(q): Query<SpaceQuery>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let scope = parse_space(q.space.as_deref(), q.adult_mode.as_deref());
     enforce_space(&user, scope)?;
 
@@ -1351,9 +1359,10 @@ async fn list_smart_playlist_templates(
 async fn preview_smart_playlist(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<SmartPlaylistPreviewBody>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let rule = normalize_smart_rule(body.rule.as_ref());
     let scope = if rule.is_midnight() {
         SpaceScope::Midnight
@@ -1417,8 +1426,9 @@ async fn preview_smart_playlist(
 async fn get_base_sources(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let rows: Vec<BaseSourceRow> = sqlx::query_as(
         "SELECT b.id, b.source_key, b.name, b.kind, b.role, b.visible, b.enabled, \
                 b.ref_source_id, COALESCE(b.config_json, '{}'::jsonb) AS config_json, \
@@ -1597,9 +1607,10 @@ async fn get_base_sources(
 async fn set_initial_visibility(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<BaseVisibilityBody>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let res = sqlx::query(
         "UPDATE base_sources SET visible = $1, updated_at = NOW() \
          WHERE role = 'initial' AND deleted_at IS NULL",
@@ -1615,8 +1626,9 @@ async fn set_initial_visibility(
 async fn delete_initial_source(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let res = sqlx::query(
         "UPDATE base_sources SET deleted_at = NOW(), visible = FALSE, enabled = FALSE, updated_at = NOW() \
          WHERE role = 'initial' AND deleted_at IS NULL",
@@ -1631,9 +1643,10 @@ async fn delete_initial_source(
 async fn select_base_source(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<BaseSelectBody>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let kind = body.kind.trim();
     if !matches!(kind, "emby" | "trakt_collection" | "none") {
         return Err(VlError::BadRequest("kind 仅支持 emby|trakt_collection|none".into()));
@@ -1681,9 +1694,10 @@ async fn select_base_source(
 async fn list_mp_subscriptions(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(q): Query<SpaceQuery>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let scope = parse_space(q.space.as_deref(), q.adult_mode.as_deref());
 
     let mp_status = get_state(&st.pool, "mp_sync_status")
@@ -2069,8 +2083,9 @@ async fn record_mp_sync_state(
 async fn sync_mp_subscriptions_route(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let base_url = st.cfg.mp_base_url.trim().trim_end_matches('/');
     let token = st.cfg.mp_api_token.trim();
     if base_url.is_empty() || token.is_empty() {
@@ -2398,9 +2413,10 @@ async fn sync_mp_subscriptions_route(
 async fn list_review_queue(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(q): Query<SpaceQuery>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let scope = parse_space(q.space.as_deref(), q.adult_mode.as_deref());
     enforce_space(&user, scope)?;
 
@@ -2521,10 +2537,11 @@ async fn list_review_queue(
 async fn confirm_review_item(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(work_id): Path<Uuid>,
     Json(body): Json<ReviewConfirmBody>,
 ) -> VlResult<Json<Value>> {
-    let user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let target_space = match body.space.trim().to_ascii_lowercase().as_str() {
         "regular" => SpaceScope::Regular,
         "midnight" => SpaceScope::Midnight,
@@ -2642,9 +2659,10 @@ async fn confirm_review_item(
 async fn undo_review_item(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(work_id): Path<Uuid>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let dec: Option<(Uuid, String, String)> = sqlx::query_as(
         "SELECT decision_id, previous_space, previous_category \
          FROM classification_decisions \
@@ -3720,8 +3738,9 @@ async fn sync_avdb_subscriptions_inner(st: &WebState) -> VlResult<Value> {
 async fn get_avdb_config(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let src = load_avdb_source_row(&st.pool).await?;
     Ok(Json(avdb_public_config_json(src.as_ref())))
 }
@@ -3729,9 +3748,10 @@ async fn get_avdb_config(
 async fn save_avdb_config(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<AvdbConfigBody>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let existing = load_avdb_source_row(&st.pool).await?;
     let mut cfg_map = existing
         .as_ref()
@@ -3924,8 +3944,9 @@ async fn save_avdb_config(
 async fn list_avdb_subscriptions(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     enforce_space(&user, SpaceScope::Av)?;
     let src = load_avdb_source_row(&st.pool).await?;
     let pub_cfg = avdb_public_config_json(src.as_ref());
@@ -3959,8 +3980,9 @@ async fn list_avdb_subscriptions(
 async fn sync_avdb_subscriptions_route(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let res = sync_avdb_subscriptions_inner(&st).await?;
     Ok(Json(res))
 }
@@ -3968,9 +3990,10 @@ async fn sync_avdb_subscriptions_route(
 async fn push_avdb_subscription_route(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<AvdbPushSubBody>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let code = body.number.trim().to_ascii_uppercase();
     if code.is_empty() {
         return Err(VlError::BadRequest("番号不能为空".into()));
@@ -4149,9 +4172,10 @@ async fn push_avdb_subscription_route(
 async fn cancel_avdb_subscription_route(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(id_or_number): Path<String>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let key = id_or_number.trim();
     if key.is_empty() {
         return Err(VlError::BadRequest("番号或订阅 ID 不能为空".into()));
@@ -4251,9 +4275,10 @@ async fn cancel_avdb_subscription_route(
 async fn push_avdb_actor_subscription_route(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<AvdbPushActorSubBody>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let mut nm = body.actor_name.as_deref().unwrap_or("").trim().to_string();
     let mut eff_aid = body.actor_id.as_deref().unwrap_or("").trim().to_string();
     let mut eff_avatar = body.avatar_url.as_deref().unwrap_or("").trim().to_string();
@@ -4424,9 +4449,10 @@ async fn push_avdb_actor_subscription_route(
 async fn cancel_avdb_actor_subscription_route(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(target): Path<String>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let key = target.trim();
     if key.is_empty() {
         return Err(VlError::BadRequest("人物订阅标识不能为空".into()));
@@ -4545,8 +4571,9 @@ async fn cancel_avdb_actor_subscription_route(
 async fn ping_avdb(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let base_url = load_avdb_source_row(&st.pool)
         .await?
         .map(|s| s.base_url)
@@ -4569,8 +4596,9 @@ async fn ping_avdb(
 async fn emby_webhook_status(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let secret_configured = tokio::fs::read_to_string(&st.cfg.emby_webhook_secret_file)
         .await
         .map(|s| !s.trim().is_empty())
@@ -4596,9 +4624,10 @@ async fn emby_webhook_status(
 async fn get_missing_center(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(q): Query<SpaceQuery>,
 ) -> VlResult<Json<Value>> {
-    let user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let scope = parse_space(q.space.as_deref(), q.adult_mode.as_deref());
     let is_av = matches!(scope, SpaceScope::Av);
 
@@ -5478,9 +5507,10 @@ async fn batch_intake_items_impl(
 async fn intake_import_text(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<TextImportBody>,
 ) -> VlResult<Json<Value>> {
-    let user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let scope = parse_space(body.space.as_deref(), body.adult_mode.as_deref());
     if matches!(scope, SpaceScope::Av) {
         return Err(VlError::Forbidden(
@@ -5518,9 +5548,10 @@ async fn intake_import_text(
 async fn intake_import_url(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<UrlImportBody>,
 ) -> VlResult<Json<Value>> {
-    let user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let scope = parse_space(body.space.as_deref(), body.adult_mode.as_deref());
     if matches!(scope, SpaceScope::Av) {
         return Err(VlError::Forbidden(

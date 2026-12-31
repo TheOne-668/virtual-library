@@ -87,13 +87,109 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let cfg = AppConfig::from_env();
+    let mut cfg = AppConfig::from_env();
     info!("启动 Virtual Library RS v{}", VERSION);
+
+    // 密钥目录权限加固（目录 700 / 密钥文件 600）与存量密文启动自检
+    let key_present = vl_core::vault::ensure_secret_permissions(&cfg.secret_dir);
+    if !key_present {
+        warn!(
+            secret_dir = %cfg.secret_dir.display(),
+            "未检测到 provider-password.key（请确认已挂载 ./data/secrets:/data/secrets；首次运行保存凭据时将自动生成）"
+        );
+    }
 
     let pool = create_pool(&cfg.database_url, cfg.db_max_connections).await?;
     match check_schema_version(&pool).await {
         Ok((alembic, schema)) => info!(?alembic, ?schema, "数据库 Schema 自检通过"),
         Err(e) => warn!("数据库 Schema 自检告警（继续运行）：{e}"),
+    }
+
+    // 启动时从 app_state['runtime_config'] 回填页面持久化的运行时配置与解密后的密钥，并扫描失密密文
+    let mut broken: Vec<String> = Vec::new();
+    if let Ok(Some(rt_val)) = vl_db::repo::app_state::get_state(&pool, "runtime_config").await {
+        if let Some(obj) = rt_val.as_object() {
+            let get_str = |k: &str| {
+                obj.get(k)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            };
+            if let Some(v) = get_str("emby_new_host") {
+                cfg.emby_new_host = v;
+            }
+            if let Some(v) = get_str("mp_base_url") {
+                cfg.mp_base_url = v;
+            }
+            if let Some(v) = get_str("emby_server_name") {
+                cfg.emby_server_name = v;
+            }
+            if let Some(v) = get_str("emby_username") {
+                cfg.emby_username = v;
+            }
+            if let Some(v) = get_str("mount_lan_host") {
+                cfg.mount_lan_host = v;
+            }
+            if let Some(v) = get_str("mount_tailscale_host") {
+                cfg.mount_tailscale_host = v;
+            }
+            if let Some(v) = obj.get("sync_interval_hours").and_then(|v| v.as_u64()) {
+                if (1..=168).contains(&v) {
+                    cfg.sync_interval_hours = v;
+                }
+            }
+            if let Some(v) = obj.get("mp_sync_interval_minutes").and_then(|v| v.as_u64()) {
+                if (5..=1440).contains(&v) {
+                    cfg.mp_sync_interval_minutes = v;
+                }
+            }
+            for (k, dst) in [
+                ("emby_new_apikey", &mut cfg.emby_new_apikey),
+                ("mp_api_token", &mut cfg.mp_api_token),
+                ("emby_password", &mut cfg.emby_password),
+            ] {
+                if let Some(raw) = get_str(k) {
+                    match vl_core::vault::inspect_secret_status(Some(&cfg.secret_dir), &raw) {
+                        vl_core::vault::SecretDecodeState::Ok(plain) => {
+                            *dst = plain;
+                        }
+                        vl_core::vault::SecretDecodeState::DecryptFailed => {
+                            broken.push(format!("runtime_config({k})"));
+                        }
+                        vl_core::vault::SecretDecodeState::Empty => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // 检查数据库中已存在的媒体源加密凭据是否能被当前密钥正常解密（失败时明确告警提示重填，绝不静默丢配置）
+    if let Ok(rows) = vl_db::sqlx::query_as::<_, (String, serde_json::Value)>(
+        "SELECT name, COALESCE(config_json, '{}'::jsonb) FROM sources WHERE enabled = TRUE",
+    )
+    .fetch_all(&pool)
+    .await
+    {
+        for (name, cjson) in rows {
+            for field in ["access_token_enc", "password_enc"] {
+                if let Some(raw) = cjson.get(field).and_then(|v| v.as_str()) {
+                    if matches!(
+                        vl_core::vault::inspect_secret_status(Some(&cfg.secret_dir), raw),
+                        vl_core::vault::SecretDecodeState::DecryptFailed
+                    ) {
+                        broken.push(format!("{name}({field})"));
+                    }
+                }
+            }
+        }
+    }
+    if !broken.is_empty() {
+        tracing::error!(
+            secret_dir = %cfg.secret_dir.display(),
+            affected = ?broken,
+            "检测到旧加密凭据无法解密（密钥丢失或不匹配）：请检查 ./data/secrets:/data/secrets 挂载，或在页面重新填写 Emby API Key"
+        );
     }
 
     // P1 幂等启动迁移：存量「已收藏且未看过」平滑同步标为 watch_status='want'，实现想看与收藏彻底解耦

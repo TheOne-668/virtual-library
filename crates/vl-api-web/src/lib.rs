@@ -3,14 +3,15 @@
 pub mod core_routes;
 pub mod ext;
 
-use axum::extract::{Query, State};
+use std::net::SocketAddr;
+
+use axum::extract::{ConnectInfo, Extension, Query, State};
 use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
-use vl_core::security::{constant_time_eq, extract_emby_token};
+use vl_core::security::constant_time_eq;
 use vl_core::{AppConfig, VlError, VlResult, SCHEMA_VERSION, VERSION};
-use vl_db::repo::auth::resolve_token;
 use vl_db::PgPool;
 use vl_domain::SharedCache;
 
@@ -30,15 +31,27 @@ pub fn router(state: WebState) -> Router {
         .merge(ext::router(state))
 }
 
-async fn health(State(st): State<WebState>, headers: HeaderMap) -> Json<Value> {
+async fn health(
+    State(st): State<WebState>,
+    headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Json<Value> {
     let db_ok = vl_db::ping(&st.pool).await;
-    // 严格 1:1 对齐 v3.5.90：未登录只回最小健康信息，不泄露作品数/服务器名
-    let authed = match extract_token_from_web(&headers) {
-        Some(raw) => {
-            (!st.cfg.api_token.is_empty() && constant_time_eq(&raw, &st.cfg.api_token))
-                || matches!(resolve_token(&st.pool, &raw).await, Ok(Some(_)))
-        }
-        None => false,
+    // 严格 1:1 对齐 v3.5.90：与 /api/v1/auth/me 及核心接口共享同一套鉴权口径（含局域网 trusted_super）；
+    // 非可信未登录只回最小健康信息，不泄露作品数/服务器名。
+    let authed = if db_ok {
+        matches!(
+            ext::common::resolve_request_auth(
+                &st.pool,
+                &st.cfg,
+                &headers,
+                conn.as_ref().map(|e| &e.0),
+            )
+            .await,
+            Ok((Some(_), _, _, _))
+        )
+    } else {
+        false
     };
     if !authed {
         return Json(json!({
@@ -127,19 +140,4 @@ async fn emby_webhook(
     st.cache.invalidate_all();
     tracing::info!(event = %event, "收到 Emby webhook 事件，已刷新共享缓存");
     Ok(Json(json!({ "ok": true, "event": event })))
-}
-
-fn extract_token_from_web(headers: &HeaderMap) -> Option<String> {
-    if let Some(t) = extract_emby_token(headers, None) {
-        return Some(t);
-    }
-    let cookie = headers.get("cookie").and_then(|v| v.to_str().ok())?;
-    for part in cookie.split(';') {
-        if let Some((k, v)) = part.trim().split_once('=') {
-            if k == "vl_session" && !v.trim().is_empty() {
-                return Some(v.trim().to_string());
-            }
-        }
-    }
-    None
 }

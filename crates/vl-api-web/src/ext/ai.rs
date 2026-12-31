@@ -443,7 +443,7 @@ fn relaxed_safety_settings() -> Value {
     ])
 }
 
-async fn load_gemini_cfg(pool: &sqlx::PgPool) -> VlResult<GeminiCfgState> {
+async fn load_gemini_cfg(pool: &sqlx::PgPool, secret_dir: &std::path::Path) -> VlResult<GeminiCfgState> {
     let raw = get_state(pool, STATE_KEY).await?.unwrap_or_else(|| json!({}));
     let obj = raw.as_object();
     let stored_raw = obj
@@ -451,7 +451,7 @@ async fn load_gemini_cfg(pool: &sqlx::PgPool) -> VlResult<GeminiCfgState> {
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
-    let stored_key = vl_core::vault::decrypt_value(None, stored_raw);
+    let stored_key = vl_core::vault::decrypt_value(Some(secret_dir), stored_raw);
     let env_key = std::env::var("VL_GEMINI_API_KEY")
         .unwrap_or_default()
         .trim()
@@ -1423,7 +1423,7 @@ async fn ai_status(
     conn: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> VlResult<Json<Value>> {
     let auth = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
-    let cfg = load_gemini_cfg(&st.pool).await?;
+    let cfg = load_gemini_cfg(&st.pool, &st.cfg.secret_dir).await?;
     let any_ready = ai_providers::any_ai_provider_ready(&st.pool).await;
     let mut out = public_status_json(&cfg, auth.is_admin());
     if any_ready {
@@ -1489,7 +1489,7 @@ async fn ai_save_config(
     set_state(&st.pool, STATE_KEY, &Value::Object(cur)).await?;
     reset_gemini_circuit();
 
-    let cfg = load_gemini_cfg(&st.pool).await?;
+    let cfg = load_gemini_cfg(&st.pool, &st.cfg.secret_dir).await?;
     ai_providers::sync_legacy_gemini_to_provider(
         &st.pool,
         &st.cfg,
@@ -1513,7 +1513,7 @@ async fn ai_test_connection(
     Json(body): Json<GeminiTestReq>,
 ) -> VlResult<Json<Value>> {
     let _auth = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
-    let cfg = load_gemini_cfg(&st.pool).await?;
+    let cfg = load_gemini_cfg(&st.pool, &st.cfg.secret_dir).await?;
     let eff_key = body
         .api_key
         .as_deref()

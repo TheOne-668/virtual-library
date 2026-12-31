@@ -1,3 +1,5 @@
+use axum::extract::{ConnectInfo, Extension};
+use std::net::SocketAddr;
 use std::collections::HashSet;
 use std::path::Path as FsPath;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,7 +26,7 @@ use super::{
     require_admin, require_auth, resolve_source_token, source_public_json, SourcePublicRow,
 };
 use crate::ext::common::{
-    hex_decode, hex_encode, hmac_sha256, parse_uuid, random_token_hex, sha256_hex,
+    hex_decode, hex_encode, hmac_sha256, parse_uuid, sha256_hex,
 };
 use crate::WebState;
 
@@ -220,95 +222,44 @@ fn default_provider_mode() -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 密钥加密/解密与辅助函数（与 ext/providers.rs 保持同格式 rs:v1:）
+// 密钥加密/解密与辅助函数（统一使用 vl_core::vault Fernet，兼容历史 rs:v1: 密文）
 // ---------------------------------------------------------------------------
 
-fn load_or_create_secret_key(secret_dir: &FsPath) -> VlResult<Vec<u8>> {
+fn load_existing_secret_key_bytes(secret_dir: &FsPath) -> Option<Vec<u8>> {
     if let Ok(env_key) = std::env::var("VL_PROVIDER_SECRET_KEY") {
         let trimmed = env_key.trim();
         if !trimmed.is_empty() {
-            return Ok(trimmed.as_bytes().to_vec());
+            return Some(trimmed.as_bytes().to_vec());
         }
-    }
-    let _ = std::fs::create_dir_all(secret_dir);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(secret_dir, std::fs::Permissions::from_mode(0o700));
     }
     let key_path = secret_dir.join("provider-password.key");
-    if let Ok(raw) = std::fs::read(&key_path) {
-        let trimmed: Vec<u8> = raw
-            .into_iter()
-            .skip_while(|b| b.is_ascii_whitespace())
-            .collect();
-        if !trimmed.is_empty() {
-            return Ok(trimmed);
-        }
+    let raw = std::fs::read(&key_path).ok()?;
+    let trimmed: Vec<u8> = raw
+        .into_iter()
+        .skip_while(|b| b.is_ascii_whitespace())
+        .collect();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
     }
-    let new_key = random_token_hex(true);
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&key_path)
-        {
-            let _ = f.write_all(new_key.as_bytes());
-            return Ok(new_key.into_bytes());
-        }
-        if let Ok(raw) = std::fs::read(&key_path) {
-            if !raw.is_empty() {
-                return Ok(raw);
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = std::fs::write(&key_path, new_key.as_bytes());
-    }
-    Ok(new_key.into_bytes())
 }
 
 fn encrypt_secret_value(secret_dir: &FsPath, plaintext: &str) -> VlResult<String> {
-    let master = load_or_create_secret_key(secret_dir)?;
-    let enc_key = hmac_sha256(&master, b"vl-rs-provider-enc-v1");
-    let mac_key = hmac_sha256(&master, b"vl-rs-provider-mac-v1");
-    let nonce = *Uuid::new_v4().as_bytes();
-    let pt = plaintext.as_bytes();
-    let mut ct = Vec::with_capacity(pt.len());
-    let mut block_idx = 0u32;
-    let mut offset = 0usize;
-    while offset < pt.len() {
-        let mut ctr_in = [0u8; 20];
-        ctr_in[..16].copy_from_slice(&nonce);
-        ctr_in[16..20].copy_from_slice(&block_idx.to_be_bytes());
-        let ks = hmac_sha256(&enc_key, &ctr_in);
-        let take = (pt.len() - offset).min(32);
-        for i in 0..take {
-            ct.push(pt[offset + i] ^ ks[i]);
-        }
-        offset += take;
-        block_idx = block_idx.wrapping_add(1);
-    }
-    let mut mac_in = Vec::with_capacity(6 + 16 + ct.len());
-    mac_in.extend_from_slice(b"rs:v1:");
-    mac_in.extend_from_slice(&nonce);
-    mac_in.extend_from_slice(&ct);
-    let tag = hmac_sha256(&mac_key, &mac_in);
-    Ok(format!(
-        "rs:v1:{}:{}:{}",
-        hex_encode(&nonce),
-        hex_encode(&ct),
-        hex_encode(&tag)
-    ))
+    vl_core::vault::encrypt_password(Some(secret_dir), plaintext)
+        .map_err(|e| VlError::Internal(format!("加密媒体源凭据失败: {e}")))
 }
 
 fn decrypt_secret_value(secret_dir: &FsPath, ciphertext: &str) -> Option<String> {
-    let rest = ciphertext.trim().strip_prefix("rs:v1:")?;
+    let trimmed = ciphertext.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("gAAAAA") || trimmed.starts_with("enc:v1:") {
+        let dec = vl_core::vault::decrypt_value(Some(secret_dir), trimmed);
+        return if dec.is_empty() { None } else { Some(dec) };
+    }
+    let rest = trimmed.strip_prefix("rs:v1:")?;
     let mut parts = rest.splitn(3, ':');
     let nonce = hex_decode(parts.next()?)?;
     let ct = hex_decode(parts.next()?)?;
@@ -316,7 +267,7 @@ fn decrypt_secret_value(secret_dir: &FsPath, ciphertext: &str) -> Option<String>
     if nonce.len() != 16 {
         return None;
     }
-    let master = load_or_create_secret_key(secret_dir).ok()?;
+    let master = load_existing_secret_key_bytes(secret_dir)?;
     let enc_key = hmac_sha256(&master, b"vl-rs-provider-enc-v1");
     let mac_key = hmac_sha256(&master, b"vl-rs-provider-mac-v1");
     let mut mac_in = Vec::with_capacity(6 + 16 + ct.len());
@@ -1062,8 +1013,9 @@ async fn run_progress_sync_round(
 async fn list_sources_full(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let rows: Vec<SourcePublicRow> = sqlx::query_as(
         "SELECT source_id, kind, role, default_sync_domain, name, base_url, enabled, \
                 scan_enabled, playback_enabled, is_default_base, config_json, health_status, \
@@ -1085,8 +1037,9 @@ async fn list_sources_full(
 async fn list_source_roles(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let rows: Vec<SourcePublicRow> = sqlx::query_as(
         "SELECT source_id, kind, role, default_sync_domain, name, base_url, enabled, \
                 scan_enabled, playback_enabled, is_default_base, config_json, health_status, \
@@ -1108,9 +1061,10 @@ async fn list_source_roles(
 async fn source_health(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(source_id): Path<String>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let sid = parse_uuid(&source_id, "source_id")?;
     let row: SourcePublicRow = sqlx::query_as(
         "SELECT source_id, kind, role, default_sync_domain, name, base_url, enabled, \
@@ -1161,9 +1115,10 @@ async fn source_health(
 async fn probe_source(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(source_id): Path<String>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let sid = parse_uuid(&source_id, "source_id")?;
 
     let meta: SourceProbeMeta = sqlx::query_as(
@@ -1254,10 +1209,11 @@ async fn probe_source(
 async fn update_source_role(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(source_id): Path<String>,
     Json(body): Json<RoleUpdateBody>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let sid = parse_uuid(&source_id, "source_id")?;
 
     let row: SourceCalibrateRow = sqlx::query_as(
@@ -1420,10 +1376,11 @@ async fn update_source_role(
 async fn update_display_name(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(source_id): Path<String>,
     Json(body): Json<DisplayNameBody>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let sid = parse_uuid(&source_id, "source_id")?;
     let cfg_opt: Option<Value> = sqlx::query_scalar(
         "SELECT COALESCE(config_json, '{}'::jsonb) FROM sources WHERE source_id = $1",
@@ -1458,10 +1415,11 @@ async fn update_display_name(
 async fn toggle_progress_sync(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(source_id): Path<String>,
     Json(body): Json<ProgressSyncBody>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let sid = parse_uuid(&source_id, "source_id")?;
     let row: Option<(String, String, Value)> = sqlx::query_as(
         "SELECT kind, name, COALESCE(config_json, '{}'::jsonb) FROM sources WHERE source_id = $1",
@@ -1510,9 +1468,10 @@ async fn toggle_progress_sync(
 async fn add_emby_source(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<EmbySourceCreateBody>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let name = body.name.trim().to_string();
     let base_url = body.base_url.trim().trim_end_matches('/').to_string();
     let username = body.username.trim().to_string();
@@ -1780,9 +1739,10 @@ async fn add_emby_source(
 async fn delete_source(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(source_id): Path<String>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let sid = parse_uuid(&source_id, "source_id")?;
 
     let name_opt: Option<String> =
@@ -1823,9 +1783,10 @@ async fn delete_source(
 async fn sync_single_source(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(source_id): Path<String>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let sid = parse_uuid(&source_id, "source_id")?;
 
     let row: Option<(String, String, Value)> = sqlx::query_as(
@@ -1864,9 +1825,10 @@ async fn sync_single_source(
 async fn calibrate_sources(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     body: Option<Json<CalibrateBody>>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let dry_run = body.map(|Json(b)| b.dry_run).unwrap_or(true);
 
     let rows: Vec<SourceCalibrateRow> = sqlx::query_as(
@@ -2166,8 +2128,9 @@ async fn calibrate_sources(
 async fn get_progress_sync_status(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
 
     let state_val = get_state(&st.pool, PROGRESS_SYNC_STATE_KEY)
         .await
@@ -2270,8 +2233,9 @@ async fn get_progress_sync_status(
 async fn run_progress_sync_now(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
 
     let rows: Vec<ProgressSourceRow> = sqlx::query_as(
         "SELECT source_id, name, kind, default_sync_domain, \
@@ -2316,9 +2280,10 @@ async fn run_progress_sync_now(
 async fn run_single_source_progress_sync(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(source_id): Path<String>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let sid = parse_uuid(&source_id, "source_id")?;
 
     let row: Option<(String, String, Value)> = sqlx::query_as(
@@ -2366,8 +2331,9 @@ async fn run_single_source_progress_sync(
 async fn sync_base_source(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
 
     let base_row: Option<(Uuid, String, Option<Uuid>)> = sqlx::query_as(
         "SELECT id, kind, ref_source_id FROM base_sources \
@@ -2468,8 +2434,9 @@ async fn sync_base_source(
 async fn trigger_sync_emby_new_async(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let res =
         spawn_emby_async_sync(&st, None, SOURCE_NAME_PRIMARY.to_string(), "manual").await?;
     Ok(Json(res))

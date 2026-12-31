@@ -374,21 +374,53 @@ pub fn extract_web_token(headers: &HeaderMap) -> Option<(String, &'static str)> 
     None
 }
 
-pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> Option<IpAddr> {
+pub fn client_ip_with_cfg(
+    cfg: &AppConfig,
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+) -> Option<IpAddr> {
     let peer_ip = peer.map(|p| p.ip())?;
-    // 仅当直连 peer 本身是回环/内网可信代理时才采信 X-Real-IP / X-Forwarded-For 首位
-    if let Some(ip) = headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<IpAddr>().ok())
-    {
-        if peer_ip.is_loopback() {
+    let proxy_nets = parse_trusted_nets(&cfg.trusted_proxy_cidrs);
+    let from_trusted_proxy = is_trusted_ip(peer_ip, &proxy_nets);
+    // 仅当直连 TCP Peer 属于显式配置的 VL_TRUSTED_PROXY_CIDRS（默认仅回环）时，
+    // 才采信 X-Real-IP / X-Forwarded-For 首位，彻底防止公网伪造代理头绕过鉴权。
+    if from_trusted_proxy {
+        if let Some(ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        {
             return Some(ip);
         }
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            if let Some(first) = xff
+                .split(',')
+                .next()
+                .and_then(|s| s.trim().parse::<IpAddr>().ok())
+            {
+                return Some(first);
+            }
+        }
     }
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if peer_ip.is_loopback() {
-            if let Some(first) = xff.split(',').next().and_then(|s| s.trim().parse::<IpAddr>().ok()) {
+    Some(peer_ip)
+}
+
+pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> Option<IpAddr> {
+    let peer_ip = peer.map(|p| p.ip())?;
+    if peer_ip.is_loopback() {
+        if let Some(ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        {
+            return Some(ip);
+        }
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            if let Some(first) = xff
+                .split(',')
+                .next()
+                .and_then(|s| s.trim().parse::<IpAddr>().ok())
+            {
                 return Some(first);
             }
         }
@@ -402,7 +434,7 @@ pub fn is_trusted_request(
     headers: &HeaderMap,
     conn: Option<&ConnectInfo<SocketAddr>>,
 ) -> bool {
-    let Some(ip) = client_ip(headers, conn.map(|c| c.0)) else {
+    let Some(ip) = client_ip_with_cfg(cfg, headers, conn.map(|c| c.0)) else {
         return false;
     };
     let nets = parse_trusted_nets(&cfg.trusted_cidrs);
@@ -579,6 +611,36 @@ pub async fn resolve_request_auth(
                     super_meta,
                 ));
             }
+        } else {
+            // 兼容刚从旧库升级且 vl_users 尚无 super_admin 记录、且无密码的场景：与 auth/me 同口径放行局域网超管
+            let uname = if cfg.emby_username.trim().is_empty() {
+                ADMIN_USERNAME_DEFAULT.to_string()
+            } else {
+                cfg.emby_username.trim().to_string()
+            };
+            return Ok((
+                Some(RequestAuth {
+                    user: AuthUser {
+                        user_id: Uuid::nil(),
+                        username: uname.clone(),
+                        display_name: uname,
+                        role: "super_admin".into(),
+                        allowed_spaces: vec!["regular".into(), "midnight".into(), "av".into()],
+                        token_kind: "trusted_super".into(),
+                        mode_scope: None,
+                        is_kids: false,
+                        kids_policy: Value::Null,
+                        kids_mode_source: None,
+                        active_kids_profile_id: None,
+                        session_token_hash: None,
+                    },
+                    source: "trusted_super",
+                    explicit_session: false,
+                }),
+                trusted,
+                trusted_super_available,
+                super_meta,
+            ));
         }
     }
 
@@ -765,5 +827,52 @@ mod tests {
         assert!(validate_backup_filename("foo..bar.jsonl", true).is_err());
         assert!(validate_backup_filename("vl-full-20261230.jsonl", true).is_ok());
         assert!(validate_backup_filename("vl-full-20261230.txt", true).is_err());
+    }
+
+    #[test]
+    fn trusted_ip_and_proxy_header_spoof_protection() {
+        let mut cfg = AppConfig::from_env();
+        cfg.trusted_cidrs = vec![
+            "127.0.0.0/8".into(),
+            "192.168.0.0/16".into(),
+            "100.64.0.0/10".into(),
+            "::1/128".into(),
+        ];
+        cfg.trusted_proxy_cidrs = vec!["127.0.0.0/8".into(), "::1/128".into()];
+
+        let empty_hdrs = HeaderMap::new();
+        // 1. 局域网直连 -> 放行
+        let lan_conn = ConnectInfo(SocketAddr::from(([192, 168, 31, 88], 54321)));
+        assert!(is_trusted_request(&cfg, &empty_hdrs, Some(&lan_conn)));
+
+        // 2. 无 ConnectInfo -> fail-closed 拒绝
+        assert!(!is_trusted_request(&cfg, &empty_hdrs, None));
+
+        // 3. 公网直连 -> 拒绝
+        let pub_conn = ConnectInfo(SocketAddr::from(([203, 0, 113, 5], 54321)));
+        assert!(!is_trusted_request(&cfg, &empty_hdrs, Some(&pub_conn)));
+
+        // 4. 公网直连伪造 X-Forwarded-For / X-Real-IP -> 必须忽略代理头并拒绝！
+        let mut spoof_hdrs = HeaderMap::new();
+        spoof_hdrs.insert("x-forwarded-for", "192.168.31.10".parse().unwrap());
+        spoof_hdrs.insert("x-real-ip", "127.0.0.1".parse().unwrap());
+        assert!(!is_trusted_request(&cfg, &spoof_hdrs, Some(&pub_conn)));
+
+        // 5. 可信反代（127.0.0.1）转发公网客户端 -> 提取真实公网 IP -> 拒绝！
+        let loop_conn = ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 54321)));
+        let mut proxy_pub_hdrs = HeaderMap::new();
+        proxy_pub_hdrs.insert("x-forwarded-for", "203.0.113.5, 127.0.0.1".parse().unwrap());
+        assert!(!is_trusted_request(&cfg, &proxy_pub_hdrs, Some(&loop_conn)));
+
+        // 6. 可信反代（127.0.0.1）转发局域网客户端 -> 放行！
+        let mut proxy_lan_hdrs = HeaderMap::new();
+        proxy_lan_hdrs.insert("x-forwarded-for", "192.168.31.20".parse().unwrap());
+        assert!(is_trusted_request(&cfg, &proxy_lan_hdrs, Some(&loop_conn)));
+
+        // 7. 显式配置反代容器网段（如 172.18.0.2/32）-> 仅信任该反代传来的真实 IP
+        cfg.trusted_proxy_cidrs.push("172.18.0.2/32".into());
+        let docker_proxy = ConnectInfo(SocketAddr::from(([172, 18, 0, 2], 40000)));
+        assert!(is_trusted_request(&cfg, &proxy_lan_hdrs, Some(&docker_proxy)));
+        assert!(!is_trusted_request(&cfg, &proxy_pub_hdrs, Some(&docker_proxy)));
     }
 }

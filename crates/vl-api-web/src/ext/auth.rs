@@ -15,7 +15,7 @@ use vl_db::repo::works::hash_token_sha256;
 use crate::WebState;
 
 use super::common::{
-    clear_login_failures, client_ip, ensure_super_admin_row, extract_cookie, hash_password,
+    clear_login_failures, client_ip_with_cfg, ensure_super_admin_row, extract_cookie, hash_password,
     json_error, login_rate_limited, note_login_failure, random_token_hex, require_admin,
     resolve_request_auth, verify_password, SESSION_COOKIE, SESSION_DAYS,
 };
@@ -248,7 +248,7 @@ async fn auth_login(
     Json(body): Json<LoginReq>,
 ) -> Response {
     let conn_ref = conn.as_ref().map(|e| &e.0);
-    let ip_str = client_ip(&headers, conn_ref.map(|c| c.0))
+    let ip_str = client_ip_with_cfg(&st.cfg, &headers, conn_ref.map(|c| c.0))
         .map(|i| i.to_string())
         .unwrap_or_default();
     let uname_trim = body.username.trim();
@@ -654,7 +654,7 @@ async fn kids_mode_enter(
             .and_then(Value::as_str)
             .unwrap_or("7-12");
         if vl_db::models::kids_age_tier_rank(new_tier) > vl_db::models::kids_age_tier_rank(cur_tier) {
-            let ip_str = client_ip(&headers, conn_ref.map(|c| c.0))
+            let ip_str = client_ip_with_cfg(&st.cfg, &headers, conn_ref.map(|c| c.0))
                 .map(|i| i.to_string())
                 .unwrap_or_default();
             let rate_key = format!("kids_tier:{ip_str}");
@@ -805,7 +805,7 @@ async fn kids_mode_update_tier(
     };
 
     let conn_ref = conn.as_ref().map(|e| &e.0);
-    let ip_str = client_ip(&headers, conn_ref.map(|c| c.0))
+    let ip_str = client_ip_with_cfg(&st.cfg, &headers, conn_ref.map(|c| c.0))
         .map(|i| i.to_string())
         .unwrap_or_default();
     let rate_key = format!("kids_tier:{ip_str}");
@@ -905,7 +905,7 @@ async fn kids_mode_exit(
     Json(body): Json<KidsModeExitReq>,
 ) -> Response {
     let conn_ref = conn.as_ref().map(|e| &e.0);
-    let ip_str = client_ip(&headers, conn_ref.map(|c| c.0))
+    let ip_str = client_ip_with_cfg(&st.cfg, &headers, conn_ref.map(|c| c.0))
         .map(|i| i.to_string())
         .unwrap_or_default();
     let rate_key = format!("kids_exit:{ip_str}");

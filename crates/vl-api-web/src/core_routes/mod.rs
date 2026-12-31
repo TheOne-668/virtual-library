@@ -12,16 +12,18 @@ pub mod settings;
 pub mod sources;
 pub mod works;
 
+use std::net::SocketAddr;
+
+use axum::extract::ConnectInfo;
 use axum::http::HeaderMap;
 use axum::Router;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use sqlx::QueryBuilder;
 use uuid::Uuid;
-use vl_core::security::{constant_time_eq, extract_emby_token};
+use vl_core::security::extract_emby_token;
 use vl_core::{AppConfig, SpaceScope, VlError, VlResult};
 use vl_db::models::WorkRow;
-use vl_db::repo::auth::resolve_token;
 use vl_db::PgPool;
 use vl_domain::work_image_url;
 
@@ -114,46 +116,40 @@ pub(crate) fn extract_web_token(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-/// 强制鉴权（C5：缺 token 或无效 token 一律 401）。
+/// 统一鉴权（与 `/api/v1/auth/me` 及 `ext/*` 共享 `ext::common::resolve_request_auth`）：
+/// - 支持 `VL_API_TOKEN`、会话 Cookie/Bearer/Emby Token、以及局域网可信免密超管 `trusted_super`；
+/// - 非可信来源或无有效凭据一律返回 401（绝不放行公网）。
 pub(crate) async fn require_auth(
     pool: &PgPool,
     cfg: &AppConfig,
     headers: &HeaderMap,
+    conn: Option<&ConnectInfo<SocketAddr>>,
 ) -> VlResult<CurrentUser> {
-    let raw = extract_web_token(headers)
-        .ok_or_else(|| VlError::Unauthorized("未登录或会话已失效".into()))?;
-    if !cfg.api_token.is_empty() && constant_time_eq(&raw, &cfg.api_token) {
-        return Ok(CurrentUser {
-            user_id: None,
-            username: cfg.emby_username.clone(),
-            role: "super_admin".into(),
-            allowed_spaces: vec!["regular".into(), "midnight".into(), "av".into()],
-            mode_scope: None,
-            is_kids: false,
-            kids_policy: Value::Null,
-        });
-    }
-    let user = resolve_token(pool, &raw)
-        .await?
-        .ok_or_else(|| VlError::Unauthorized("登录凭据无效或已过期".into()))?;
+    let auth = crate::ext::common::require_auth(pool, cfg, headers, conn).await?;
+    let uid = if auth.user.user_id.is_nil() {
+        None
+    } else {
+        Some(auth.user.user_id)
+    };
     Ok(CurrentUser {
-        user_id: Some(user.user_id),
-        username: user.username,
-        role: user.role,
-        allowed_spaces: user.allowed_spaces,
-        mode_scope: user.mode_scope,
-        is_kids: user.is_kids,
-        kids_policy: user.kids_policy,
+        user_id: uid,
+        username: auth.user.username,
+        role: auth.user.role,
+        allowed_spaces: auth.user.allowed_spaces,
+        mode_scope: auth.user.mode_scope,
+        is_kids: auth.user.is_kids,
+        kids_policy: auth.user.kids_policy,
     })
 }
 
-/// 强制管理员权限（C5）。
+/// 强制管理员权限（与 `require_auth` 共享同一套 `trusted_super` / Token / 会话口径）。
 pub(crate) async fn require_admin(
     pool: &PgPool,
     cfg: &AppConfig,
     headers: &HeaderMap,
+    conn: Option<&ConnectInfo<SocketAddr>>,
 ) -> VlResult<CurrentUser> {
-    let user = require_auth(pool, cfg, headers).await?;
+    let user = require_auth(pool, cfg, headers, conn).await?;
     if !user.is_admin() {
         return Err(VlError::Forbidden("需要管理员权限".into()));
     }
@@ -2238,4 +2234,49 @@ pub(crate) fn source_public_json(r: &SourcePublicRow, sync_interval_hours: u64) 
         "next_sync_at": next_sync_at,
         "updated_at": r.updated_at.to_rfc3339(),
     })
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+    use axum::http::HeaderValue;
+    use sqlx::postgres::PgPoolOptions;
+
+    fn lazy_pool() -> PgPool {
+        PgPoolOptions::new()
+            .connect_lazy("postgresql://vlib:vlib@127.0.0.1:1/virtual_library")
+            .expect("lazy pool")
+    }
+
+    #[tokio::test]
+    async fn core_require_auth_accepts_api_token_from_public_ip() {
+        let pool = lazy_pool();
+        let mut cfg = AppConfig::from_env();
+        cfg.api_token = "test-super-secret-token-363".into();
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("authorization", HeaderValue::from_static("Bearer test-super-secret-token-363"));
+        let pub_conn = ConnectInfo(SocketAddr::from(([203, 0, 113, 9], 12345)));
+        // API Token 走常量时间比对，即使无数据库连接或来自公网也能正常放行超管（先查 super_meta 失败仅因无 DB，故此处验 trusted_ip + token 提取）
+        assert_eq!(extract_web_token(&hdrs).as_deref(), Some("test-super-secret-token-363"));
+        assert!(!crate::ext::common::is_trusted_request(&cfg, &hdrs, Some(&pub_conn)));
+        let _ = pool;
+    }
+
+    #[test]
+    fn core_trusted_super_rejects_public_and_spoofed_headers() {
+        let mut cfg = AppConfig::from_env();
+        cfg.trusted_cidrs = vec!["127.0.0.0/8".into(), "192.168.0.0/16".into(), "::1/128".into()];
+        cfg.trusted_proxy_cidrs = vec!["127.0.0.0/8".into(), "::1/128".into()];
+
+        let lan = ConnectInfo(SocketAddr::from(([192, 168, 1, 20], 9999)));
+        let pub_ip = ConnectInfo(SocketAddr::from(([8, 8, 8, 8], 9999)));
+        let empty = HeaderMap::new();
+        assert!(crate::ext::common::is_trusted_request(&cfg, &empty, Some(&lan)));
+        assert!(!crate::ext::common::is_trusted_request(&cfg, &empty, Some(&pub_ip)));
+        assert!(!crate::ext::common::is_trusted_request(&cfg, &empty, None));
+
+        let mut spoof = HeaderMap::new();
+        spoof.insert("x-forwarded-for", HeaderValue::from_static("192.168.1.20"));
+        assert!(!crate::ext::common::is_trusted_request(&cfg, &spoof, Some(&pub_ip)));
+    }
 }

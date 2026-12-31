@@ -1,0 +1,55 @@
+# Virtual Library (Rust 单二进制版) 官方生产部署编排
+# 升级提醒：从 v3.5.90 升级前请先执行 ./scripts/pre-upgrade-check.sh 备份数据库、.env、compose 与 data/secrets！
+services:
+  vl-db:
+    image: postgres:18-alpine
+    container_name: vl-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-virtual_library}
+      POSTGRES_USER: ${POSTGRES_USER:-vlib}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_strong_password}
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-vlib} -d ${POSTGRES_DB:-virtual_library}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  vl-rs:
+    image: ghcr.io/theone-668/virtual-library:3.6.3
+    container_name: vl-rs
+    restart: unless-stopped
+    depends_on:
+      vl-db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://vlib:change_me_strong_password@vl-db:5432/virtual_library}
+      VL_BIND_ADDR: 0.0.0.0:8000
+      # 必配：持久化加密密钥目录（存放 provider-password.key，目录 700 / 文件 600）
+      VL_SECRET_DIR: /data/secrets
+      VL_POSTER_DIR: /data/posters
+      VL_BACKUP_DIR: /data/backups
+      # 虚拟服身份与可选管理员 Token
+      VL_EMBY_SERVER_NAME: ${VL_EMBY_SERVER_NAME:-Virtual Library}
+      VL_EMBY_USERNAME: ${VL_EMBY_USERNAME:-TheOne}
+      VL_EMBY_PASSWORD: ${VL_EMBY_PASSWORD:-}
+      VL_API_TOKEN: ${VL_API_TOKEN:-}
+      # 局域网免密可信网段（仅对未设管理员密码时的 trusted_super 生效，绝不放行公网）
+      VL_TRUSTED_CIDRS: ${VL_TRUSTED_CIDRS:-127.0.0.0/8,192.168.0.0/16,100.64.0.0/10,::1/128}
+      # 仅当直连来源属于此网段时才采信 X-Real-IP / X-Forwarded-For（默认仅回环，防公网伪造；如经反代容器可追加反代内网 IP/32）
+      VL_TRUSTED_PROXY_CIDRS: ${VL_TRUSTED_PROXY_CIDRS:-127.0.0.0/8,::1/128}
+    volumes:
+      # ⚠️ 必须挂载：防止重建/升级容器后 provider-password.key 丢失导致 Emby API Key 无法解密
+      - ./data/secrets:/data/secrets
+      - ./data/posters:/data/posters
+      - ./data/backups:/data/backups
+    ports:
+      - "${VL_PORT:-18097}:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/v1/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3

@@ -17,6 +17,16 @@ const adding = ref(false)
 const showAddForm = ref(false)
 const sources = ref<SourceItem[]>([])
 const providerMetaMap = ref<Record<string, any>>({})
+const rtEmbyKeyDecryptFailed = ref(false)
+const rtConfigRev = ref<number | undefined>(undefined)
+const recoveryEmbyApiKey = ref('')
+const savingRecoveryKey = ref(false)
+const decryptFailedProviders = computed(() =>
+  Object.values(providerMetaMap.value).filter((p: any) => Boolean(p?.secret_decrypt_failed)),
+)
+const showSecretLostBanner = computed(
+  () => rtEmbyKeyDecryptFailed.value || decryptFailedProviders.value.length > 0,
+)
 const calibrateSummary = ref('')
 
 // 全服进度同步实时状态轮询（#19 + V3.5.5 逐服进展/结束时间/耗时）
@@ -267,11 +277,12 @@ function lineStatusMeta(ln: DraftLine): { text: string; cls: string; tip: string
 async function loadSources(silent = false) {
   if (!silent && !loadedOnce.value) loading.value = true
   try {
-    const [res, prov, bs, ps] = await Promise.all([
+    const [res, prov, bs, ps, rtCfg] = await Promise.all([
       vlApi.listSourceRoles(),
       vlApi.getProvidersOverview().catch(() => null),
       vlApi.getBaseSources().catch(() => null),
       showSec('nodes') ? vlApi.getProgressSyncStatus().catch(() => null) : Promise.resolve(null),
+      showSec('nodes') ? vlApi.getRuntimeConfig().catch(() => null) : Promise.resolve(null),
     ])
     sources.value = res.items || []
     const pmap: Record<string, any> = {}
@@ -279,6 +290,16 @@ async function loadSources(silent = false) {
       pmap[p.source_id] = p
     }
     providerMetaMap.value = pmap
+    if (rtCfg) {
+      rtConfigRev.value = typeof rtCfg.rev === 'number' ? rtCfg.rev : undefined
+      let embyFailed = false
+      for (const grp of rtCfg.groups || []) {
+        for (const it of grp.items || []) {
+          if (it?.key === 'emby_new_apikey' && it?.decrypt_failed) embyFailed = true
+        }
+      }
+      rtEmbyKeyDecryptFailed.value = embyFailed
+    }
     syncOpenDrawerLines()
     if (prov?.settings) {
       providerPolicy.enabled = prov.settings.enabled !== false
@@ -306,6 +327,25 @@ async function loadSources(silent = false) {
     store.toast(err?.message || '读取媒体源失败', 'error')
   } finally {
     loading.value = false
+  }
+}
+
+async function onSaveRecoveryEmbyKey() {
+  const key = recoveryEmbyApiKey.value.trim()
+  if (!key) {
+    store.toast('请先输入新的 Emby API Key', 'error')
+    return
+  }
+  savingRecoveryKey.value = true
+  try {
+    await vlApi.saveRuntimeConfig({ emby_new_apikey: key }, [], rtConfigRev.value)
+    recoveryEmbyApiKey.value = ''
+    store.toast('Emby API Key 已加密保存，正在刷新节点状态', 'info')
+    await loadSources(true)
+  } catch (err: any) {
+    store.toast(err?.message || '保存 Emby API Key 失败', 'error')
+  } finally {
+    savingRecoveryKey.value = false
   }
 }
 
@@ -1117,6 +1157,38 @@ onMounted(() => loadSources(false))
         {{ calibrateSummary }}
       </div>
 
+      <div
+        v-if="showSecretLostBanner"
+        class="alert-banner"
+        style="border-color:rgba(248,113,113,.55);background:rgba(239,68,68,.14);color:#fecaca;margin-bottom:12px"
+      >
+        <div style="font-weight:700;margin-bottom:4px">⚠️ 密钥丢失，需要重新填写 Emby API Key</div>
+        <div style="font-size:12.5px;line-height:1.55;margin-bottom:8px">
+          检测到数据库中存在旧的加密凭据，但当前 <code>data/secrets/provider-password.key</code> 缺失或不匹配无法解密
+          <template v-if="decryptFailedProviders.length > 0">
+            （受影响节点：<strong>{{ decryptFailedProviders.map((p: any) => p.custom_name || p.name).join('、') }}</strong>）
+          </template>。
+          请先确认 docker-compose 已持久化挂载 <code>./data/secrets:/data/secrets</code>（<code>VL_SECRET_DIR=/data/secrets</code>），然后在下方重新填写 Emby API Key 保存（供源节点也可展开编辑重新登录）。
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <input
+            v-model="recoveryEmbyApiKey"
+            type="password"
+            class="input"
+            placeholder="粘贴新的主 Emby API Key（使用当前密钥重新加密保存）"
+            style="min-width:260px;flex:1"
+          />
+          <button
+            type="button"
+            class="btn primary sm"
+            :disabled="savingRecoveryKey || !recoveryEmbyApiKey.trim()"
+            @click="onSaveRecoveryEmbyKey"
+          >
+            {{ savingRecoveryKey ? '保存中…' : '保存 Emby API Key' }}
+          </button>
+        </div>
+      </div>
+
       <!-- 统一添加外部 Emby 表单 -->
       <div v-if="showAddForm" class="sub-box" style="margin-bottom:14px;border-color:var(--border-hi)">
         <div style="font-weight:700;margin-bottom:10px">新增外部 Emby 节点</div>
@@ -1216,6 +1288,9 @@ onMounted(() => loadSources(false))
                       </span>
                       <span v-if="(providerMetaMap[s.source_id]?.bad_line_count || 0) > 0" class="pill red">
                         异常 {{ providerMetaMap[s.source_id].bad_line_count }} 条
+                      </span>
+                      <span v-if="providerMetaMap[s.source_id]?.secret_decrypt_failed" class="pill red" title="密钥丢失，需要重新填写 Emby API Key">
+                        密钥丢失，需重填 API Key
                       </span>
                       <span v-if="providerMetaMap[s.source_id]?.has_saved_password" class="pill" title="401 失效时自动静默重登">
                         已存密码

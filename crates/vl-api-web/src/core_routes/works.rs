@@ -1,3 +1,5 @@
+use axum::extract::{ConnectInfo, Extension};
+use std::net::SocketAddr;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1797,9 +1799,10 @@ fn build_identity_fingerprint(w: &WorkRow, av_meta: Option<&AvWorkMetaRow>) -> S
 async fn list_works(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(q): Query<WorksListQuery>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let scope = parse_space(q.space.as_deref(), q.adult_mode.as_deref());
     enforce_space(&user, scope)?;
 
@@ -2863,10 +2866,11 @@ fn empty_works_list_response(scope: SpaceScope, page: i64, page_size: i64) -> Va
 async fn get_work_detail(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(work_id): Path<Uuid>,
     Query(q): Query<SpaceOnlyQuery>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
 
     // 先凭 work_id 查出作品（排除已合并和活跃 work 墓碑），再按真实空间做权限校验
     let w: WorkRow = sqlx::query_as(
@@ -3457,10 +3461,11 @@ struct WatchStatusBody {
 async fn toggle_favorite(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(work_id): Path<Uuid>,
     Json(body): Json<FavoriteToggleBody>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let (w, ws) = load_work_and_check_space(&st.pool, &user, work_id).await?;
     if body.adult_mode.is_some() || headers.get("x-vela-space").is_some() {
         let req_sc = parse_space_with_headers(&headers, None, body.adult_mode.as_deref());
@@ -3605,10 +3610,11 @@ async fn toggle_favorite(
 async fn set_watch_status(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(work_id): Path<Uuid>,
     Json(body): Json<WatchStatusBody>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let (w, ws) = load_work_and_check_space(&st.pool, &user, work_id).await?;
     if body.adult_mode.is_some() || headers.get("x-vela-space").is_some() {
         let req_sc = parse_space_with_headers(&headers, None, body.adult_mode.as_deref());
@@ -3841,10 +3847,11 @@ async fn set_watch_status(
 async fn toggle_played(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(work_id): Path<Uuid>,
     Json(body): Json<FlagToggleBody>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let (w, _ws) = load_work_and_check_space(&st.pool, &user, work_id).await?;
     let mut tx = st
         .pool
@@ -4129,10 +4136,11 @@ async fn apply_rating_and_review(
 async fn quick_rate_work(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(work_id): Path<Uuid>,
     Json(body): Json<QuickRateBody>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let res = apply_rating_and_review(
         &st,
         &user,
@@ -4152,10 +4160,11 @@ async fn quick_rate_work(
 async fn update_review(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(work_id): Path<Uuid>,
     Json(body): Json<ReviewBody>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let res = apply_rating_and_review(
         &st,
         &user,
@@ -4175,10 +4184,11 @@ async fn update_review(
 async fn update_category(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(work_id): Path<Uuid>,
     Json(body): Json<CategoryBody>,
 ) -> VlResult<Json<Value>> {
-    let user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let target_cat = body.primary_category.trim();
     if target_cat.is_empty() {
         return Err(VlError::BadRequest("primary_category 不能为空".into()));
@@ -4304,10 +4314,11 @@ async fn update_category(
 async fn patch_metadata(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(work_id): Path<Uuid>,
     Json(body): Json<MetadataPatchBody>,
 ) -> VlResult<Json<Value>> {
-    let user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let (_w, ws) = load_work_and_check_space(&st.pool, &user, work_id).await?;
 
     let mut qb = QueryBuilder::new("UPDATE works SET updated_at = NOW()");
@@ -4359,10 +4370,11 @@ async fn patch_metadata(
 async fn set_work_midnight_tier(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(work_id): Path<Uuid>,
     Json(body): Json<MidnightTierBody>,
 ) -> VlResult<Json<Value>> {
-    let user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let val = body.tier.trim().to_ascii_lowercase();
     if !matches!(val.as_str(), "art" | "adult" | "auto") {
         return Err(VlError::BadRequest(
@@ -4397,10 +4409,11 @@ async fn set_work_midnight_tier(
 async fn create_work_tombstone(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(work_id): Path<Uuid>,
     body: Option<Json<TombstoneCreateBody>>,
 ) -> VlResult<Json<Value>> {
-    let user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let (w, ws) = load_work_and_check_space(&st.pool, &user, work_id).await?;
 
     let reason = body
@@ -4504,10 +4517,11 @@ async fn create_work_tombstone(
 async fn push_work_mp_subscribe(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(work_id): Path<Uuid>,
     body: Option<Json<MpSubscribeBody>>,
 ) -> VlResult<Json<Value>> {
-    let user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let (w, ws) = load_work_and_check_space(&st.pool, &user, work_id).await?;
     if matches!(ws, SpaceScope::Av) {
         return Err(VlError::BadRequest(
@@ -4657,9 +4671,10 @@ async fn push_work_mp_subscribe(
 async fn cancel_work_mp_subscribe(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(work_id): Path<Uuid>,
 ) -> VlResult<Json<Value>> {
-    let user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let (_w, _ws) = load_work_and_check_space(&st.pool, &user, work_id).await?;
 
     let rows: Vec<(Uuid, Value)> = sqlx::query_as(
@@ -4736,10 +4751,11 @@ async fn cancel_work_mp_subscribe(
 async fn get_work_streams(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(work_id): Path<Uuid>,
     Query(q): Query<StreamsQuery>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let (w, ws) = load_work_and_check_space(&st.pool, &user, work_id).await?;
     let is_av = matches!(ws, SpaceScope::Av);
     let url_prefix = match ws {
@@ -5137,10 +5153,11 @@ async fn get_work_streams(
 async fn set_work_preferred_stream(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(work_id): Path<Uuid>,
     Json(body): Json<PreferredStreamBody>,
 ) -> VlResult<Json<Value>> {
-    let user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let (w, _ws) = load_work_and_check_space(&st.pool, &user, work_id).await?;
     let sk = body.stream_key.trim().to_string();
     let mut meta = w.meta_json.as_object().cloned().unwrap_or_default();
@@ -5167,10 +5184,11 @@ async fn set_work_preferred_stream(
 async fn add_work_backup_stream(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(work_id): Path<Uuid>,
     Json(body): Json<CustomBackupLineBody>,
 ) -> VlResult<Json<Value>> {
-    let user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let (w, _ws) = load_work_and_check_space(&st.pool, &user, work_id).await?;
 
     let mut url = body.url.trim().to_string();
@@ -5264,9 +5282,10 @@ async fn add_work_backup_stream(
 async fn delete_work_backup_stream(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path((work_id, stream_id)): Path<(Uuid, String)>,
 ) -> VlResult<Json<Value>> {
-    let user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let (w, _ws) = load_work_and_check_space(&st.pool, &user, work_id).await?;
 
     let mut meta = w.meta_json.as_object().cloned().unwrap_or_default();
@@ -5300,10 +5319,11 @@ async fn delete_work_backup_stream(
 async fn get_tmdb_candidates(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(work_id): Path<Uuid>,
     Query(q): Query<TmdbCandidatesQuery>,
 ) -> VlResult<Json<Value>> {
-    let user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let (w, ws) = load_work_and_check_space(&st.pool, &user, work_id).await?;
     if matches!(ws, SpaceScope::Av) {
         return Err(VlError::BadRequest(
@@ -5577,10 +5597,11 @@ async fn get_tmdb_candidates(
 async fn bind_work_tmdb(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(work_id): Path<Uuid>,
     Json(body): Json<BindTmdbBody>,
 ) -> VlResult<Json<Value>> {
-    let user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let tid = body.tmdb_id.trim().to_string();
     if tid.is_empty() || !tid.chars().all(|c| c.is_ascii_digit()) {
         return Err(VlError::BadRequest("TMDB ID 必须是纯数字".into()));
@@ -5764,10 +5785,11 @@ async fn bind_work_tmdb(
 async fn merge_work_into(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(work_id): Path<Uuid>,
     Json(body): Json<MergeIntoBody>,
 ) -> VlResult<Json<Value>> {
-    let user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let into_id = Uuid::parse_str(body.into_work_id.trim())
         .map_err(|_| VlError::BadRequest("into_work_id 不是合法的 UUID".into()))?;
     if work_id == into_id {
@@ -6108,9 +6130,10 @@ async fn merge_work_into(
 async fn batch_works_action(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<BatchWorksActionBody>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let wids: Vec<Uuid> = body
         .work_ids
         .iter()
@@ -6547,8 +6570,9 @@ async fn compute_tmdb_missing_stats(st: &WebState) -> VlResult<Value> {
 async fn tmdb_enrich_status(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let stats = compute_tmdb_missing_stats(&st).await?;
     Ok(Json(stats))
 }
@@ -6557,8 +6581,9 @@ async fn tmdb_enrich_status(
 async fn run_tmdb_enrich(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let stats = compute_tmdb_missing_stats(&st).await?;
 
     let Some(api_key) = resolve_tmdb_api_key(&st).await else {
@@ -6755,9 +6780,10 @@ async fn run_tmdb_enrich(
 async fn probe_works_providers_batch(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<BatchProviderProbeBody>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let targets: Vec<Uuid> = body
         .work_ids
         .iter()
@@ -6874,9 +6900,10 @@ async fn probe_works_providers_batch(
 async fn reclassify_av_library(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(q): Query<AvReclassifyQuery>,
 ) -> VlResult<Json<Value>> {
-    let user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let clean_empty_shells = q.clean_empty_shells.unwrap_or(true);
 
     let av_works: Vec<WorkRow> = sqlx::query_as(
@@ -7099,9 +7126,10 @@ fn urlencode_param(s: &str) -> String {
 async fn search_external_catalog(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(q): Query<SearchExternalQuery>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let scope = parse_space(q.space.as_deref(), q.adult_mode.as_deref());
     enforce_space(&user, scope)?;
     let kw = q.q.as_deref().unwrap_or("").trim().to_string();

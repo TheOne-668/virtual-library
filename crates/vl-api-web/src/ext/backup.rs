@@ -1374,6 +1374,7 @@ const WEBDAV_PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?><d:p
 
 async fn resolve_webdav_creds(
     pool: &sqlx::PgPool,
+    secret_dir: &std::path::Path,
     body: &WebDavBrowseReq,
 ) -> VlResult<(reqwest::Url, String, String, bool)> {
     let mut target = body.target.trim().to_string();
@@ -1411,13 +1412,13 @@ async fn resolve_webdav_creds(
                                 .and_then(Value::as_str)
                                 .filter(|s| !s.is_empty())
                             {
-                                password = vl_core::vault::decrypt_value(None, pw);
+                                password = vl_core::vault::decrypt_value(Some(secret_dir), pw);
                             } else if let Some(enc) = d
                                 .get("password_enc")
                                 .and_then(Value::as_str)
                                 .filter(|s| !s.trim().is_empty())
                             {
-                                let dec = vl_core::vault::decrypt_value(None, enc);
+                                let dec = vl_core::vault::decrypt_value(Some(secret_dir), enc);
                                 if !dec.is_empty() {
                                     password = dec;
                                 } else {
@@ -1719,7 +1720,7 @@ async fn webdav_list_dir(
 ) -> VlResult<Json<Value>> {
     let _auth = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let (mut cur_url, username, password, has_encrypted_only) =
-        resolve_webdav_creds(&st.pool, &body).await?;
+        resolve_webdav_creds(&st.pool, &st.cfg.secret_dir, &body).await?;
     let client = webdav_client()?;
     let method = reqwest::Method::from_bytes(b"PROPFIND")
         .map_err(|e| VlError::Internal(format!("构造 PROPFIND 方法失败: {e}")))?;
@@ -1792,7 +1793,7 @@ async fn webdav_mkdir(
 ) -> VlResult<Json<Value>> {
     let _auth = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let (cur_url, username, password, has_encrypted_only) =
-        resolve_webdav_creds(&st.pool, &body).await?;
+        resolve_webdav_creds(&st.pool, &st.cfg.secret_dir, &body).await?;
 
     let folder = body.name.trim();
     if folder.is_empty()

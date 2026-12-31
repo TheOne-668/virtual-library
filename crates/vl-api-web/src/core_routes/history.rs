@@ -1,3 +1,5 @@
+use axum::extract::{ConnectInfo, Extension};
+use std::net::SocketAddr;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
@@ -403,9 +405,10 @@ struct QueueUserEpStateRow {
 async fn list_history(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(q): Query<HistoryQuery>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let mut scope = parse_space(q.space.as_deref(), q.adult_mode.as_deref());
     if q.hide_adult == Some(true) && matches!(scope, SpaceScope::Midnight) {
         scope = SpaceScope::Regular;
@@ -1389,9 +1392,10 @@ fn wq_group_label(g: &str) -> &'static str {
 async fn get_watch_queue(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(q): Query<WatchQueueQuery>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let scope = parse_space(q.space.as_deref(), q.adult_mode.as_deref());
     enforce_space(&user, scope)?;
 
@@ -2308,10 +2312,11 @@ async fn get_watch_queue(
 async fn post_watch_queue_action(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(work_id): Path<Uuid>,
     Json(body): Json<WatchQueueActionBody>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let action = body.action.trim();
     let (queue_manual, queue_override, next_ws) = match action {
         "add" | "enqueue" | "join" => (true, "", Some("want")),

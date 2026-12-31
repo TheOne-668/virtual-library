@@ -55,7 +55,7 @@ async fn load_raw(pool: &sqlx::PgPool) -> VlResult<serde_json::Map<String, Value
         .unwrap_or_default())
 }
 
-fn public_status(cfg: &serde_json::Map<String, Value>) -> Value {
+fn public_status(cfg: &serde_json::Map<String, Value>, secret_dir: &std::path::Path) -> Value {
     let builtin_cid = std::env::var("VL_TRAKT_CLIENT_ID")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -63,7 +63,7 @@ fn public_status(cfg: &serde_json::Map<String, Value>) -> Value {
         .unwrap_or_default();
     let cfg_cid = cfg.get("client_id").and_then(Value::as_str).unwrap_or("").trim();
     let cfg_sec_raw = cfg.get("client_secret").and_then(Value::as_str).unwrap_or("").trim();
-    let cfg_sec = vl_core::vault::decrypt_value(None, cfg_sec_raw);
+    let cfg_sec = vl_core::vault::decrypt_value(Some(secret_dir), cfg_sec_raw);
     let builtin_sec = std::env::var("VL_TRAKT_CLIENT_SECRET")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -81,7 +81,7 @@ fn public_status(cfg: &serde_json::Map<String, Value>) -> Value {
     let authorized = cfg
         .get("access_token")
         .and_then(Value::as_str)
-        .map(|s| !vl_core::vault::decrypt_value(None, s).is_empty())
+        .map(|s| !vl_core::vault::decrypt_value(Some(secret_dir), s).is_empty())
         .unwrap_or(false);
 
     // 严禁回显 client_secret / access_token / refresh_token
@@ -108,7 +108,7 @@ async fn trakt_status(
 ) -> VlResult<Json<Value>> {
     let _auth = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let cfg = load_raw(&st.pool).await?;
-    Ok(Json(public_status(&cfg)))
+    Ok(Json(public_status(&cfg, &st.cfg.secret_dir)))
 }
 
 async fn save_trakt_config(
@@ -136,7 +136,7 @@ async fn save_trakt_config(
         cfg.insert("sync_lists".into(), Value::Bool(sl));
     }
     set_state(&st.pool, STATE_KEY, &Value::Object(cfg.clone())).await?;
-    Ok(Json(public_status(&cfg)))
+    Ok(Json(public_status(&cfg, &st.cfg.secret_dir)))
 }
 
 async fn trakt_device_start(
@@ -207,5 +207,5 @@ async fn trakt_disconnect(
         cfg.remove(k);
     }
     set_state(&st.pool, STATE_KEY, &Value::Object(cfg.clone())).await?;
-    Ok(Json(public_status(&cfg)))
+    Ok(Json(public_status(&cfg, &st.cfg.secret_dir)))
 }

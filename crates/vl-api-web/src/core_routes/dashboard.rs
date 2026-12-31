@@ -59,7 +59,7 @@ async fn dashboard(
     conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(q): Query<DashboardQuery>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let scope = parse_space(q.space.as_deref(), q.adult_mode.as_deref());
     enforce_space(&user, scope)?;
     let trusted_network =

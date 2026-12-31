@@ -1,3 +1,5 @@
+use axum::extract::{ConnectInfo, Extension};
+use std::net::SocketAddr;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
@@ -3495,9 +3497,10 @@ async fn load_mapping_ctx(
 async fn get_view_mode(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(q): Query<SpaceQuery>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let stored = get_state(&st.pool, &personal_state_key_for(&user, "emby_views_settings"))
         .await?
         .unwrap_or_else(|| json!({}));
@@ -3519,9 +3522,10 @@ async fn get_view_mode(
 async fn get_emby_views(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(q): Query<SpaceQuery>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let stored = get_state(&st.pool, &personal_state_key_for(&user, "emby_views_settings"))
         .await?
         .unwrap_or_else(|| json!({}));
@@ -4298,10 +4302,11 @@ fn assemble_emby_views_state(
 async fn save_emby_views(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(q): Query<SpaceQuery>,
     Json(body): Json<EmbyViewsSaveBody>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let skey = personal_state_key_for(&user, "emby_views_settings");
     let stored = get_state(&st.pool, &skey)
         .await?
@@ -4445,17 +4450,19 @@ async fn save_emby_views(
 async fn get_sync_policy(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     build_sync_policy_response(&st).await
 }
 
 async fn save_sync_policy(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<SyncPolicyBody>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
 
     if let Some(days) = body.watch_interval_days {
         let mut ps = get_state(&st.pool, "provider_settings")
@@ -4528,8 +4535,9 @@ async fn build_sync_policy_response(st: &WebState) -> VlResult<Json<Value>> {
 async fn get_backup_settings(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let val = get_state(&st.pool, "backup_settings")
         .await?
         .unwrap_or_else(|| {
@@ -4546,9 +4554,10 @@ async fn get_backup_settings(
 async fn save_backup_settings(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<Value>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let patch = body
         .as_object()
         .ok_or_else(|| VlError::BadRequest("请求体必须是 JSON 对象".into()))?;
@@ -4617,8 +4626,9 @@ async fn save_backup_settings(
 async fn get_av_display(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let val = get_state(&st.pool, "av_display_settings")
         .await?
         .unwrap_or_else(|| json!({}));
@@ -4634,9 +4644,10 @@ async fn get_av_display(
 async fn save_av_display(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<Value>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let patch = body
         .as_object()
         .ok_or_else(|| VlError::BadRequest("请求体必须是 JSON 对象".into()))?;
@@ -4662,8 +4673,9 @@ async fn save_av_display(
     Ok(Json(Value::Object(out)))
 }
 
-async fn get_vms(State(st): State<WebState>, headers: HeaderMap) -> VlResult<Json<Value>> {
-    let _user = require_auth(&st.pool, &st.cfg, &headers).await?;
+async fn get_vms(State(st): State<WebState>, headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>) -> VlResult<Json<Value>> {
+    let _user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let enabled = get_state(&st.pool, "virtual_media_source")
         .await?
         .and_then(|v| v.get("enabled").and_then(Value::as_bool))
@@ -4674,9 +4686,10 @@ async fn get_vms(State(st): State<WebState>, headers: HeaderMap) -> VlResult<Jso
 async fn save_vms(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<ToggleBody>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     set_state(
         &st.pool,
         "virtual_media_source",
@@ -4690,8 +4703,9 @@ async fn save_vms(
 async fn get_cover_style(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let val = get_state(&st.pool, "cover_style_settings")
         .await?
         .unwrap_or_else(|| json!({}));
@@ -4726,9 +4740,10 @@ async fn get_cover_style(
 async fn save_cover_style(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<Value>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     set_state(&st.pool, "cover_style_settings", &body).await?;
     st.cache.invalidate_all();
     Ok(Json(json!({ "ok": true, "cover_style": body })))
@@ -4737,9 +4752,10 @@ async fn save_cover_style(
 async fn get_mapping_sublists(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(q): Query<SpaceQuery>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let stored = get_state(&st.pool, &personal_state_key_for(&user, "emby_views_settings"))
         .await?
         .unwrap_or_else(|| json!({}));
@@ -5015,11 +5031,12 @@ async fn get_mapping_sublists(
 async fn save_mapping_sublist(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(container_key): Path<String>,
     Query(q): Query<SpaceQuery>,
     Json(body): Json<SublistSaveBody>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let ckey = container_key.trim().to_string();
     if ckey != "my"
         && !VALID_SUBLIST_CONTAINERS.contains(&ckey.as_str())
@@ -5188,9 +5205,10 @@ async fn save_mapping_sublist(
 async fn promote_boxset(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<PromoteBoxsetBody>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let bid = body.id.trim().to_string();
     if bid.is_empty() {
         return Err(VlError::BadRequest("boxset_id required".into()));
@@ -5515,35 +5533,62 @@ fn build_runtime_item(
 ) -> Value {
     let spec = runtime_field_spec(key).expect("known runtime field");
     let env_val = runtime_env_original(cfg, key);
-    let overridden = overrides
-        .get(key)
+    let override_raw = overrides.get(key);
+    let overridden = override_raw
         .map(|v| match v {
             Value::Null => false,
             Value::String(s) => !s.trim().is_empty(),
             _ => true,
         })
         .unwrap_or(false);
+    let mut decrypt_failed = false;
+    if spec.secret && overridden {
+        if let Some(raw_s) = override_raw.and_then(Value::as_str) {
+            if matches!(
+                vl_core::vault::inspect_secret_status(Some(&cfg.secret_dir), raw_s),
+                vl_core::vault::SecretDecodeState::DecryptFailed
+            ) {
+                decrypt_failed = true;
+            }
+        }
+    }
     let eff = if overridden {
-        overrides.get(key).cloned().unwrap_or(env_val.clone())
+        override_raw.cloned().unwrap_or(env_val.clone())
     } else {
         env_val.clone()
-    };
-    let configured = match &eff {
-        Value::Null => false,
-        Value::String(s) => !s.trim().is_empty(),
-        _ => true,
     };
     let env_non_empty = match &env_val {
         Value::Null => false,
         Value::String(s) => !s.trim().is_empty(),
         _ => true,
     };
-    let source = if overridden {
+    let configured = if decrypt_failed {
+        env_non_empty
+    } else {
+        match &eff {
+            Value::Null => false,
+            Value::String(s) => !s.trim().is_empty(),
+            _ => true,
+        }
+    };
+    let source = if decrypt_failed {
+        "密钥丢失，需重填"
+    } else if overridden {
         "页面覆盖"
     } else if env_non_empty {
         "环境变量"
     } else {
         "未配置"
+    };
+    let secret_error = if decrypt_failed {
+        Some(format!("密钥丢失，需要重新填写 {label}"))
+    } else {
+        None
+    };
+    let eff_note = if decrypt_failed {
+        format!("⚠️ 密钥丢失，需要重新填写 {label}（旧密文无法解密，请确认已挂载 ./data/secrets:/data/secrets 后重新保存）")
+    } else {
+        note.to_string()
     };
     json!({
         "key": key,
@@ -5553,9 +5598,11 @@ fn build_runtime_item(
         "kind": runtime_kind_label(spec.kind),
         "value": if spec.secret { Value::Null } else { eff },
         "configured": configured,
+        "decrypt_failed": decrypt_failed,
+        "secret_error": secret_error,
         "overridden": overridden,
         "source": source,
-        "note": note,
+        "note": eff_note,
         "placeholder": placeholder,
     })
 }
@@ -5808,17 +5855,19 @@ async fn build_runtime_config_response(st: &WebState) -> VlResult<Value> {
 async fn get_runtime_config(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     Ok(Json(build_runtime_config_response(&st).await?))
 }
 
 async fn save_runtime_config(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<RuntimeConfigBody>,
 ) -> Response {
-    let user = match require_admin(&st.pool, &st.cfg, &headers).await {
+    let user = match require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await {
         Ok(u) => u,
         Err(e) => return e.into_response(),
     };
@@ -5918,12 +5967,33 @@ async fn save_runtime_config(
         }
     }
 
+    let new_emby_apikey_enc = overrides
+        .get("emby_new_apikey")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && body.values.contains_key("emby_new_apikey"))
+        .map(ToString::to_string);
+
     let new_rev = actual_rev + 1;
     let mut wrapped = overrides;
     wrapped.insert("_vl_envelope".into(), json!(1));
     wrapped.insert("_rev".into(), json!(new_rev));
     if let Err(e) = set_state(&st.pool, "runtime_config", &Value::Object(wrapped)).await {
         return e.into_response();
+    }
+
+    // 重填 Emby API Key 时同步落盘到主 Emby 源，保证不重启立即生效且 providers.configured=true
+    if let Some(enc) = new_emby_apikey_enc {
+        let _ = sqlx::query(
+            "UPDATE sources \
+             SET config_json = jsonb_set(COALESCE(config_json, '{}'::jsonb), '{access_token_enc}', to_jsonb($1::text), true), \
+                 last_error = CASE WHEN last_error LIKE '%密钥丢失%' THEN '' ELSE last_error END, \
+                 updated_at = NOW() \
+             WHERE kind = 'emby' AND (secret_ref = 'env:EMBY_NEW_APIKEY' OR name = 'emby-new' OR is_default_base = TRUE)",
+        )
+        .bind(&enc)
+        .execute(&st.pool)
+        .await;
     }
 
     st.cache.invalidate_all();
@@ -5940,9 +6010,10 @@ async fn save_runtime_config(
 async fn save_tmdb_settings(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(body): Json<TmdbSettingsBody>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let trimmed = body.api_key.trim();
     let mut cur = get_state(&st.pool, "tmdb_settings")
         .await?
@@ -6024,9 +6095,10 @@ fn find_custom_cover_file(
 async fn get_custom_cover_status(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(q): Query<CustomCoverStatusQuery>,
 ) -> VlResult<Json<Value>> {
-    let user = require_auth(&st.pool, &st.cfg, &headers).await?;
+    let user = require_auth(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let scope_raw = q.scope.as_deref().unwrap_or("shared").trim();
     let mapped_scope = match scope_raw {
         "shared" => "shared",
@@ -6230,8 +6302,9 @@ fn find_local_work_poster(poster_dir: &std::path::Path, space: &str, work_id: Uu
 async fn get_poster_hd_upgrade_status(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let snap = HD_UPGRADE_STATE
         .lock()
         .map(|g| g.clone())
@@ -6242,9 +6315,10 @@ async fn get_poster_hd_upgrade_status(
 async fn start_poster_hd_upgrade(
     State(st): State<WebState>,
     headers: HeaderMap,
+    conn: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(q): Query<PosterHdUpgradeQuery>,
 ) -> VlResult<Json<Value>> {
-    let _user = require_admin(&st.pool, &st.cfg, &headers).await?;
+    let _user = require_admin(&st.pool, &st.cfg, &headers, conn.as_ref().map(|e| &e.0)).await?;
     let space = match q
         .space
         .as_deref()

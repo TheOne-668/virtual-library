@@ -1,6 +1,6 @@
 # Virtual Library (`vl-rs`)
 
-**私人虚拟影院与跨源媒体聚合中枢（Rust 高性能重构版 · `v3.6.2`）**
+**私人虚拟影院与跨源媒体聚合中枢（Rust 高性能重构版 · `v3.6.3`）**
 
 Virtual Library 是一个专为自建 NAS 与多片源玩家打造的**虚拟 Emby 聚合服务与 Web 管理台**。它不直接存储视频文件，而是将你的自建 Emby、网盘/公益服、MoviePilot、Trakt、TMDB 等多源媒体元数据统一聚合，再通过标准 **Emby 协议** 与现代化 **Web UI** 对外输出纯净、可控、支持多空间硬隔离与 AI 选片的私人影院体验。
 
@@ -57,6 +57,36 @@ Virtual Library 是一个专为自建 NAS 与多片源玩家打造的**虚拟 Em
 
 ---
 
+## 从 v3.5.90 升级到 v3.6.3（安全迁移与防丢密钥必读）
+
+> **核心原则**：**只换镜像，绝不删数据库与 `./data` 目录**；正式 `docker-compose.yml` 必须配置 `VL_SECRET_DIR=/data/secrets` 并挂载 `./data/secrets:/data/secrets`。
+
+1. **升级前强校验与备份（强烈建议先执行）**
+   ```bash
+   chmod +x ./scripts/pre-upgrade-check.sh
+   ./scripts/pre-upgrade-check.sh
+   ```
+   - 脚本会强制检查宿主机 `./data/secrets/provider-password.key` 是否存在（缺失时会**阻断重建**并给出从旧容器 `docker cp` 导出命令），自动校正目录权限 `700`、密钥文件权限 `600`，并一次性备份 PostgreSQL、`.env`、`docker-compose.yml` 与 `./data/secrets`。
+   - 若旧版 v3.5.90 未挂载 `data/secrets`，请务必在停止/重建旧容器前先导出密钥：
+     ```bash
+     mkdir -p ./data/secrets && chmod 700 ./data/secrets
+     docker cp vl-app:/data/secrets/provider-password.key ./data/secrets/provider-password.key
+     chmod 600 ./data/secrets/provider-password.key
+     ```
+2. **更新编排并切换正式镜像**
+   - 使用仓库根目录提供的正式 [`docker-compose.yml`](./docker-compose.yml)，确认包含：
+     - `image: ghcr.io/theone-668/virtual-library:3.6.3`（或 `:latest`）
+     - `VL_SECRET_DIR: /data/secrets` 与卷挂载 `./data/secrets:/data/secrets`
+     - 若经独立反代容器访问，按需设置 `VL_TRUSTED_PROXY_CIDRS`（默认仅信任回环 `127.0.0.0/8,::1/128`，防公网伪造 `X-Forwarded-For`）。
+   - 执行升级：
+     ```bash
+     docker compose pull && docker compose up -d
+     ```
+3. **如旧密钥已遗失**
+   - v3.6.3 启动日志与设置页会明确提示 **「密钥丢失，需要重新填写 Emby API Key」**，不会伪装成空白未配置；在确认挂载 `./data/secrets:/data/secrets` 后重新填入保存，重启/重建容器均持久有效。
+
+---
+
 ## 快速部署（Docker Compose）
 
 ### 环境要求
@@ -67,7 +97,7 @@ Virtual Library 是一个专为自建 NAS 与多片源玩家打造的**虚拟 Em
 
 ```bash
 # 1. 构建镜像
-docker build -t virtual-library-rs:3.6.2 .
+docker build -t virtual-library-rs:3.6.3 .
 
 # 2. 准备环境变量与 compose（请按需修改数据库密码、VL_API_TOKEN 等）
 docker compose up -d
@@ -79,7 +109,7 @@ docker compose up -d
 
 ```bash
 curl http://127.0.0.1:18097/api/v1/health
-# {"db":true,"project":"Virtual Library","status":"ok","version":"3.6.2"}
+# {"db":true,"project":"Virtual Library","status":"ok","version":"3.6.3"}
 ```
 
 ---

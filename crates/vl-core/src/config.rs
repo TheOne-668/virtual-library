@@ -1,7 +1,7 @@
 use std::env;
 use std::path::PathBuf;
 
-pub const VERSION: &str = "3.6.2";
+pub const VERSION: &str = "3.6.3";
 pub const SCHEMA_VERSION: i32 = 6;
 pub const SOURCE_NAME_PRIMARY: &str = "TheOne（New）";
 
@@ -31,6 +31,8 @@ pub struct AppConfig {
     pub mp_sync_interval_minutes: u64,
     pub tmdb_api_key: String,
     pub trusted_cidrs: Vec<String>,
+    /// 仅当直连 TCP Peer 属于此可信反代网段时，才采信 `X-Real-IP` / `X-Forwarded-For`（默认仅回环，防公网伪造）。
+    pub trusted_proxy_cidrs: Vec<String>,
 }
 
 impl AppConfig {
@@ -57,6 +59,18 @@ impl AppConfig {
                     "::1/128".into(),
                 ]
             });
+
+        let trusted_proxy_cidrs = env::var("VL_TRUSTED_PROXY_CIDRS")
+            .ok()
+            .map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec!["127.0.0.0/8".into(), "::1/128".into()]);
 
         Self {
             bind_addr: env::var("VL_BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8000".into()),
@@ -112,6 +126,7 @@ impl AppConfig {
                 .unwrap_or(60),
             tmdb_api_key: env::var("TMDB_API_KEY").unwrap_or_default(),
             trusted_cidrs,
+            trusted_proxy_cidrs,
         }
     }
 }

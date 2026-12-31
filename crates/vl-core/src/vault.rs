@@ -386,21 +386,68 @@ pub fn encrypt_value(secret_dir: Option<&Path>, plaintext: &str) -> Result<Strin
     Ok(format!("{VAULT_PREFIX}{token}"))
 }
 
+/// 密文解码状态：明确区分「未配置」「解密成功」与「密钥丢失/不匹配导致的解密失败」。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretDecodeState {
+    Empty,
+    Ok(String),
+    DecryptFailed,
+}
+
+/// 统一检查任意配置项/凭据密文状态：
+/// - 空串 -> `Empty`
+/// - `enc:v1:...` / `gAAAAA...` -> 尝试 Fernet 解密，失败返回 `DecryptFailed`（绝不伪装成未配置！）
+/// - 存量明文 -> `Ok(plaintext)`
+pub fn inspect_secret_status(secret_dir: Option<&Path>, value: &str) -> SecretDecodeState {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return SecretDecodeState::Empty;
+    }
+    if let Some(rest) = trimmed.strip_prefix(VAULT_PREFIX) {
+        return match decrypt_password(secret_dir, rest) {
+            Ok(plain) if !plain.trim().is_empty() => SecretDecodeState::Ok(plain),
+            _ => SecretDecodeState::DecryptFailed,
+        };
+    }
+    if trimmed.starts_with("gAAAAA") {
+        return match decrypt_password(secret_dir, trimmed) {
+            Ok(plain) if !plain.trim().is_empty() => SecretDecodeState::Ok(plain),
+            _ => SecretDecodeState::DecryptFailed,
+        };
+    }
+    SecretDecodeState::Ok(trimmed.to_string())
+}
+
+/// 确保 secrets 目录为 `700`、`provider-password.key` 为 `600`，返回密钥文件是否已存在且非空。
+pub fn ensure_secret_permissions(secret_dir: &Path) -> bool {
+    let _ = fs::create_dir_all(secret_dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(secret_dir, fs::Permissions::from_mode(0o700));
+    }
+    let key_path = secret_dir.join(KEY_FILENAME);
+    if !key_path.exists() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+    }
+    fs::read_to_string(&key_path)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+}
+
 /// 1:1 兼容 `secret_vault.decrypt_value`：
 /// - `enc:v1:...` 或 `gAAAAA...` 走 Fernet 解密，解密失败 fail-closed 返回空串（绝不把密文当明文外发！）；
 /// - 存量明文原样返回。
 pub fn decrypt_value(secret_dir: Option<&Path>, value: &str) -> String {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return String::new();
+    match inspect_secret_status(secret_dir, value) {
+        SecretDecodeState::Ok(s) => s,
+        SecretDecodeState::Empty | SecretDecodeState::DecryptFailed => String::new(),
     }
-    if let Some(rest) = trimmed.strip_prefix(VAULT_PREFIX) {
-        return decrypt_password(secret_dir, rest).unwrap_or_default();
-    }
-    if trimmed.starts_with("gAAAAA") {
-        return decrypt_password(secret_dir, trimmed).unwrap_or_default();
-    }
-    trimmed.to_string()
 }
 
 #[cfg(test)]
@@ -433,5 +480,40 @@ mod tests {
         // 错误密钥必须校验失败
         let bad_key = URL_SAFE.encode([0x99u8; 32]);
         assert!(fernet_decrypt_with_key(&bad_key, &enc).is_err());
+    }
+
+    #[test]
+    fn inspect_secret_distinguishes_empty_ok_and_decrypt_failed() {
+        let dir = std::env::temp_dir().join(format!("vl_vault_test_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(inspect_secret_status(Some(&dir), ""), SecretDecodeState::Empty);
+        assert_eq!(
+            inspect_secret_status(Some(&dir), "plain-key"),
+            SecretDecodeState::Ok("plain-key".into())
+        );
+
+        let enc = encrypt_value(Some(&dir), "emby-secret-123").unwrap();
+        assert_eq!(
+            inspect_secret_status(Some(&dir), &enc),
+            SecretDecodeState::Ok("emby-secret-123".into())
+        );
+        assert!(ensure_secret_permissions(&dir));
+
+        // 模拟重建容器密钥丢失或换错密钥 -> 必须明确报告 DecryptFailed
+        let wrong_dir = std::env::temp_dir().join(format!("vl_vault_wrong_{}", Uuid::new_v4()));
+        fs::create_dir_all(&wrong_dir).unwrap();
+        assert_eq!(
+            inspect_secret_status(Some(&wrong_dir), &enc),
+            SecretDecodeState::DecryptFailed
+        );
+        let _ = encrypt_value(Some(&wrong_dir), "other-key").unwrap();
+        assert_eq!(
+            inspect_secret_status(Some(&wrong_dir), &enc),
+            SecretDecodeState::DecryptFailed
+        );
+        assert_eq!(decrypt_value(Some(&wrong_dir), &enc), "");
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&wrong_dir);
     }
 }
